@@ -42,6 +42,8 @@ _modules = [
     "skin_layers_tools",
     "sequencer",
     "spreadsheet",
+    "toolkit_character",
+    "toolkit_curves",
     "userpref",
     "uv_tools",
     "uv_tools_texel_pack",

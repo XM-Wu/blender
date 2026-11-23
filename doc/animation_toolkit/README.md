@@ -1,5 +1,12 @@
 # XBlender 动画工具箱
 
+- [第二阶段：角色与动作复用](character-reuse.md) 包括姿势快照、选择集、镜像、片段剪贴板和键时刻传递。每项附 animBot 对照与按钮截图。
+- [第三阶段：曲线精修](curve-refinement.md) 包括参考采样、减键、切线、错峰、拼接和主曲线。每项附操作条件和按钮截图。
+
+第二、三阶段的实机回归脚本为 `tests/python/bl_animation_toolkit_reuse_refine.py`。从源码根目录运行 `blender --factory-startup --python-exit-code 1 --python tests/python/bl_animation_toolkit_reuse_refine.py`；末尾增加 `-- doc/animation_toolkit` 可重新生成两个面板全景。
+
+## 第一阶段 · 姿势与节奏
+
 在 **曲线编辑器（Graph Editor）** 中打开一段动画，选中要修改的关键点，按 **N → Animation → Animation Toolkit**。面板用于 F-Curve 模式。可直接点击比例预设，也可使用前三组的 **Adjust** 按钮进入 Blender 原生交互调整。
 
 下列编号沿用 animBot 调研工作簿的目录顺序。四张图均由 Blender 从实际编辑器帧缓冲生成。示例使用 X 位移曲线，每次从同样的三个键开始：第 1 帧值为 0，第 5 帧值为 8，第 9 帧值为 4；仅选中中间键。

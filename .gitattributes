@@ -118,3 +118,5 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 /release/datafiles/startup.blend -filter -diff -merge -text
 /scripts/presets/workspaces/sdf_paint.blend -filter -diff -merge -text
 /scripts/presets/workspaces/rigging.blend -filter -diff -merge -text
+doc/animation_toolkit/**/*.png !text !filter !merge !diff
+doc/animation_toolkit/*.png !text !filter !merge !diff

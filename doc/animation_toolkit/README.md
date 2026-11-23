@@ -17,6 +17,10 @@
 
 图中点击 **50%** 后，第 5 帧的值变为 2，即左右邻键 0 和 4 的中点。连续选择多个键时，Blender 会按整段两侧邻键计算同一个目标值。[animBot 原功能](https://animbot.ca/tooltips/zh/#tweener)
 
+**animBot 官方按钮**　[![Tweener](animbot-icons/yellow-tw.png)](https://animbot.ca/tooltips/icons/yellow/tw.png)
+
+**XBlender 入口**
+
 ![Tweener 位于第一组。右侧显示比例预设，左侧曲线在第 5 帧通过值 2。](tweener.png)
 
 ## 048 · Blend to Neighbors → Blend to Neighbors
@@ -24,6 +28,10 @@
 **位置**　面板第二组。**Half to Left / Half to Right** 从每个所选键的现有值出发，向所在选段的左邻键或右邻键靠近一半。**Adjust Blend** 可连续控制方向与强度。
 
 图中点击 **Half to Right** 后，第 5 帧从 8 向右邻键的 4 靠近一半，得到 6。与上一组的 50% 补间相比，这个操作保留了当前姿势对结果的影响。[animBot 原功能](https://animbot.ca/tooltips/zh/#blendto_neighbors)
+
+**animBot 官方按钮**　[![Blend to Neighbors](animbot-icons/yellow-bn.png)](https://animbot.ca/tooltips/icons/yellow/bn.png)
+
+**XBlender 入口**
 
 ![Blend to Neighbors 位于第二组。右邻混合后，第 5 帧的曲线峰值为 6。](neighbors.png)
 
@@ -33,6 +41,10 @@
 
 第 5 帧对应的两端连线值为 2，原始偏差为 6。图中点击 **Soften** 后得到 5；从原始状态点击 **Exaggerate** 则得到 11。[animBot 原功能](https://animbot.ca/tooltips/zh/#pull_push)
 
+**animBot 官方按钮**　[![Pull Push](animbot-icons/green-pp.png)](https://animbot.ca/tooltips/icons/green/pp.png)
+
+**XBlender 入口**
+
 ![Pull / Push 位于第三组。Soften 将第 5 帧的峰值从 8 降至 5。](pull-push.png)
 
 ## 002 · Nudge Left Right → Nudge Keys
@@ -40,6 +52,10 @@
 **位置**　面板第四组。选中关键点后点击 **−1 Frame / +1 Frame**，在时间轴方向平移一个场景帧。此入口面向曲线编辑器的显式选区；animBot 在空帧自动捕获邻键的行为尚未接入。
 
 图中点击 **+1 Frame** 后，选中键从第 5 帧移至第 6 帧，值仍为 8。蓝色播放头留在第 5 帧，可直接对照位移量。[animBot 原功能](https://animbot.ca/tooltips/zh/#nudge_left_right)
+
+**animBot 官方按钮**　[![Nudge Left Right](animbot-icons/green-nudge_left.png)](https://animbot.ca/tooltips/icons/green/nudge_left.png)
+
+**XBlender 入口**
 
 ![Nudge Keys 位于第四组。选中峰值位于蓝色播放头右侧一帧。](nudge.png)
 

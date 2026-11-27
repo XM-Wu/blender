@@ -131,6 +131,11 @@ class MeshContact:
             tri = self.old[faces] + motion * t1
             before = self.old[faces] + motion * t0
             old_normal, old_area, _, _ = face_normal(before)
+        lo, hi = tri.min(axis=1), tri.max(axis=1)
+        if self.moving:
+            lo, hi = np.minimum(lo, before.min(axis=1)), np.maximum(hi, before.max(axis=1))
+        overlaps = box_hits(np.minimum(previous[ids], points[ids]), np.maximum(previous[ids], points[ids]),
+                            lo - self.margin, hi + self.margin)
         normal, area, ab, ac = face_normal(tri)
         if self.moving:
             d0 = dot(previous[ids] - before[:, 0], old_normal)
@@ -140,23 +145,44 @@ class MeshContact:
         side = np.ones_like(d0) if self.culling else np.where(d0 < 0., -1., 1.)
         d0, d1 = d0 * side, d1 * side
         depth = self.margin - d1
-        valid = (area > 1e-16) & (depth > 0.)
+        valid = overlaps & (area > 1e-16) & (depth > 0.)
         if self.moving:
             valid &= old_area > 1e-16
+        epsilon = 1e-9 * np.maximum(self.margin, np.sqrt(area))
         if self.culling:
-            valid &= d0 >= -self.margin
+            valid &= d0 >= -epsilon
         if not valid.any():
             return
-        # Intersect the trajectory with the finite face, not its infinite supporting plane.
-        toi = np.clip(np.divide(d0 - self.margin, d0 - d1, out=np.zeros_like(d0),
-                                where=d0 > d1 + 1e-12), 0., 1.)
-        hit = previous[ids] + toi[:, None] * (points[ids] - previous[ids])
-        test_tri = before + (tri - before) * toi[:, None, None] if self.moving else tri
-        hn, ha, hab, hac = face_normal(test_tri) if self.moving else (normal, area, ab, ac)
-        bary = face_coordinates(hit, test_tri[:, 0], hab, hac, hn, np.maximum(ha, 1e-20))
+
+        # The offset plane and the actual triangle need separate tests. A
+        # diagonal path can miss a finite face at shell entry but cross its
+        # interior later, especially at a seam between two triangles.
+        def footprint(time):
+            hit = previous[ids] + time[:, None] * (points[ids] - previous[ids])
+            if self.moving:
+                at = before + (tri - before) * time[:, None, None]
+                hn, ha, hab, hac = face_normal(at)
+                return face_coordinates(hit, at[:, 0], hab, hac, hn, np.maximum(ha, 1e-20))
+            return face_coordinates(hit, tri[:, 0], ab, ac, normal, np.maximum(area, 1e-20))
+
+        closing = d0 - d1
+        toi = np.clip(np.divide(d0 - self.margin, closing, out=np.zeros_like(d0),
+                                where=closing > 1e-12), 0., 1.)
+        bary = footprint(toi)
         face_hit = np.all(bary >= -1e-8, axis=1)
+        crossing_time = np.clip(np.divide(d0, closing, out=np.zeros_like(d0), where=closing > 1e-12), 0., 1.)
+        crossing = (d0 >= -epsilon) & (d1 <= 0.) & (closing > 1e-12)
+        if crossing.any():
+            at_crossing = footprint(crossing_time)
+            crossing &= np.all(at_crossing >= -1e-8, axis=1)
+            bary[crossing] = at_crossing[crossing]
+            face_hit |= crossing
+        if not face_hit.all():
+            end_bary = face_coordinates(points[ids], tri[:, 0], ab, ac, normal, np.maximum(area, 1e-20))
+            end_hit = ~face_hit & (d1 >= 0.) & np.all(end_bary >= -1e-8, axis=1)
+            bary[end_hit] = end_bary[end_hit]
+            face_hit |= end_hit
         n = normal * side[:, None]
-        # Points entering the collision shell around a finite edge or corner.
         if not face_hit.all():
             best = np.full(len(ids), self.margin ** 2)
             for j, k in ((0, 1), (1, 2), (2, 0)):
@@ -164,7 +190,7 @@ class MeshContact:
                 along = np.clip(dot(points[ids] - tri[:, j], edge) / np.maximum(dot(edge, edge), 1e-20), 0., 1.)
                 delta = points[ids] - (tri[:, j] + along[:, None] * edge)
                 dist2 = dot(delta, delta)
-                use = (~face_hit) & (dist2 < best) & (dist2 > 1e-24)
+                use = (~face_hit) & (d1 >= -epsilon) & (dist2 < best) & (dist2 > 1e-24)
                 best[use] = dist2[use]
                 length = np.sqrt(dist2[use])
                 n[use] = delta[use] / length[:, None]
@@ -172,6 +198,8 @@ class MeshContact:
                 bary[use] = 0.
                 bary[use, j], bary[use, k] = 1. - along[use], along[use]
             valid &= face_hit | (best < self.margin ** 2)
+        # A real crossing takes precedence over a nearby edge's contact shell.
+        toi = np.where(crossing, crossing_time, toi + np.where(face_hit, 2., 4.))
         indices = np.flatnonzero(valid)
         if not len(indices):
             return
@@ -269,9 +297,10 @@ class SceneContacts:
                         at = mesh.target if mesh.separated else old
                         mesh.update(at, at, mesh.margin)
             try:
-                return advance(refinement)
+                return advance(refinement, fraction)
             except (_ContactStepRejected, FloatingPointError):
                 gel.x[:], gel.v[:] = initial_x, initial_v
+                gel.mesh_phase = None
                 if fraction == 0.:
                     raise
 

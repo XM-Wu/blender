@@ -84,7 +84,7 @@ class PHYSICS_PT_add(PhysicButtonsPanel, Panel):
         if obj.type == 'MESH':
             if hasattr(obj, "volumetric_gel"):
                 enabled = obj.volumetric_gel.enabled
-                op = col.operator("object.volumetric_gel_edit", text="Volumetric Gel",
+                op = col.operator("object.volumetric_gel_edit", text="Volumetric Soft Body",
                                   icon='X' if enabled else 'MOD_SOFT')
                 op.action = 'REMOVE' if enabled else 'ADD'
 

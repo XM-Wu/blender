@@ -61,7 +61,7 @@ class _ColliderMesh(ct.Structure):
 @lru_cache(maxsize=1)
 def mesh_contact_kernel():
     lib = _library()
-    fn = getattr(lib, 'gel_scene_contacts_v1', None) if lib else None
+    fn = getattr(lib, 'gel_scene_contacts_v2', None) if lib else None
     if fn is None:
         return None
     vectors = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))

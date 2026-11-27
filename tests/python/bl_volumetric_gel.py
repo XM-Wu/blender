@@ -121,6 +121,7 @@ def bake_test():
     assert op(action='ADD') == {'FINISHED'}
     cfg = obj.volumetric_gel
     cfg.settle_frames = 3
+    cfg.timeline_samples = 1  # This fixture checks interpolation between integer-only samples.
     cfg.resolution = '2'
     col = bpy.data.objects.new("Press", None)
     scene.collection.objects.link(col)
@@ -461,6 +462,70 @@ def fast_collider_test():
             gel_ui.stop_live()
 
 
+def thin_shell_sweep_test():
+    from _xblender_mesh_collision import MeshContact
+
+    tri = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    verts = np.concatenate((tri, tri - [0., 0., .008]))
+    mesh = MeshContact(verts, np.array([[0, 1, 2], [5, 4, 3]], dtype=np.int32))
+    mesh.culling, mesh.friction = True, .5
+    mask = np.ones(3, dtype=bool)
+    # Resting within the inner face's margin, oblique face crossing (shell
+    # entry is outside its edge), and a clean miss of the whole finite shell.
+    before = np.array([[.2, .2, .003], [-.04, .3, .04], [-.3, .2, .03]])
+    predicted = np.array([[.2, .2, .001], [.06, .3, -.06], [-.3, .2, -.06]])
+    for dz in (0., .035):
+        mesh.update(verts, verts if dz == 0. else verts + [0., 0., dz], .02)
+        for method in (mesh.project_numpy, mesh.project):
+            points = predicted + [0., 0., dz]
+            velocity = points - before
+            method(before, points, velocity, mask, 0., 1., 1., .5)
+            np.testing.assert_allclose(points[:2, 2], .02 + dz, atol=1e-8)
+            np.testing.assert_allclose(velocity[:2, 2], dz, atol=1e-8)
+            np.testing.assert_allclose(points[2], predicted[2] + [0., 0., dz])
+
+
+def subframe_collider_test():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_end = 3
+    scene.use_gravity = False
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=.3, location=(0., 0., .33))
+    ball = bpy.context.object
+    bpy.ops.object.volumetric_gel_edit(action='ADD')
+    cfg = ball.volumetric_gel
+    cfg.timeline_samples = 4
+    bpy.ops.mesh.primitive_plane_add(size=3)
+    plane = bpy.context.object
+    plane.modifiers.new("Collision", 'COLLISION')
+    plane.collision.thickness_outer = .01
+    # Integer samples of this animation are identical. Only the true
+    # intermediate pose can lift the ball.
+    for f, z in ((1., 0.), (1.5, .12), (2., 0.)):
+        plane.location.z = z
+        plane.keyframe_insert(data_path="location", frame=f)
+    bpy.context.view_layer.objects.active = ball
+    scene.frame_set(1)
+    cfg.simulation_mode = 'TIMELINE'
+    session = gel_ui._live
+    expected = {}
+    for sub in (.5, .625, .75, .25, .5):
+        scene.frame_set(1, subframe=sub)
+        for _ in range(100):
+            session.tick()
+            if session.displayed == (1, sub):
+                break
+        assert session.displayed == (1, sub)
+        expected[sub] = coordinates(ball)
+    assert expected[.5][:, 2].min() + ball.location.z >= .129
+    np.testing.assert_allclose(expected[.625], (expected[.5] + expected[.75]) / 2., atol=2e-6)
+    assert bpy.ops.object.volumetric_gel_edit(action='BAKE') == {'FINISHED'}
+    for sub, sample in expected.items():
+        scene.frame_set(1, subframe=sub)
+        np.testing.assert_allclose(coordinates(ball), sample, atol=2e-6)
+    print("PASS finite thin-shell CCD, subframe-only collider motion and baked interpolation")
+
+
 def native_scene_timeline_test():
     from _xblender_mesh_collision import MeshContact
 
@@ -536,10 +601,326 @@ def native_scene_timeline_test():
         assert gel_ui.cache_modifier(obj) is None
 
 
+def regional_soft_body_test():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_end = 12
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=7, y_subdivisions=7, size=1.)
+    obj = bpy.context.object
+    rest = coordinates(obj)
+    region = obj.vertex_groups.new(name="Soft patch")
+    ids = np.flatnonzero(np.max(np.abs(rest[:, :2]), axis=1) < .36)
+    region.add(ids.tolist(), 1., 'REPLACE')
+    outside = np.ones(len(rest), dtype=bool)
+    outside[ids] = False
+
+    # Sample animation before the regional solver; preserve downstream subdivision.
+    deform = obj.modifiers.new("Animated surface", 'DISPLACE')
+    deform.direction, deform.mid_level = 'Z', 0.
+    for frame, amount in ((1, 0.), (8, .12)):
+        deform.strength = amount
+        deform.keyframe_insert(data_path="strength", frame=frame)
+    sub = obj.modifiers.new("Display subdivisions", 'SUBSURF')
+    sub.subdivision_type = 'SIMPLE'
+    sub.levels = sub.render_levels = 1
+    sub.show_viewport = False
+    scene.frame_set(1)
+    edit = bpy.ops.object.volumetric_gel_edit
+    edit(action='ADD')
+    cfg = obj.volumetric_gel
+    cfg.region_group, cfg.region_depth = region.name, .065
+    cfg.shear, cfg.bulk, cfg.ground_mode = 350., 3000., 'OFF'
+    cfg.simulation_mode = 'TIMELINE'
+    session = gel_ui._live
+    assert isinstance(session, gel_ui.TimelineGel)
+    assert session.sim.region is not None and session.mod.name == "Live Volumetric Soft Body"
+    expected = {}
+    for frame in (4, 10, 4):
+        scene.frame_set(frame)
+        for _ in range(100):
+            session.tick()
+            if session.displayed == (frame, 0.):
+                break
+        assert session.displayed == (frame, 0.)
+        base = rest + [0., 0., deform.strength]
+        data = coordinates(obj)
+        np.testing.assert_allclose(data[outside], base[outside], atol=1e-6)
+        assert np.max(np.abs(data[ids] - base[ids])) > .0003
+        if frame in expected:
+            np.testing.assert_allclose(data, expected[frame], atol=1e-6)
+        expected[frame] = data
+
+    assert edit(action='BAKE') == {'FINISHED'}
+    cache = gel_ui.cache_modifier(obj)
+    assert obj.modifiers[:] == [deform, cache, sub]
+    for frame, data in expected.items():
+        scene.frame_set(frame)
+        np.testing.assert_allclose(coordinates(obj), data, atol=2e-6)
+
+    region.add(ids.tolist(), .5, 'REPLACE')
+    assert edit(action='BAKE') == {'FINISHED'}
+    scene.frame_set(10)
+    base = rest + [0., 0., deform.strength]
+    half = coordinates(obj)
+    np.testing.assert_allclose(half, .5 * (base + expected[10]), atol=2e-6)
+    cfg.simulation_mode = 'LIVE'
+    assert bpy.ops.object.volumetric_gel_live(running=True) == {'FINISHED'}
+    assert not cache.show_viewport and not gel_ui._live.grab_at((30., 30., 30.))
+    gel_ui._live.step(bpy.context, 1 / 60)
+    np.testing.assert_allclose(coordinates(obj)[outside], base[outside], atol=1e-6)
+    gel_ui.stop_live()
+    assert cache.show_viewport and not any(o.get(gel_ui.LIVE_TAG) for o in bpy.data.objects)
+
+    old_group = cache.node_group
+    cfg.region_group = "Missing region"
+    try:
+        edit(action='BAKE')
+    except RuntimeError:
+        pass
+    assert cache.node_group == old_group and not any(o.get(gel_ui.LIVE_TAG) for o in bpy.data.objects)
+    cfg.region_group = region.name
+    name = obj.name
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder) / "region.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        obj = bpy.data.objects[name]
+        assert obj.volumetric_gel.region_group == "Soft patch"
+        np.testing.assert_allclose(coordinates(obj), half, atol=2e-6)
+    print("PASS weighted open mesh region, upstream animation, modifier order, rewind and bake")
+
+
+def attached_damping_test():
+    # Coherent motion on one disconnected island must not bleed into another.
+    tet = np.array(((0., 0., 0.), (1., 0., 0.), (0., 1., 0.), (0., 0., 1.)))
+    rest = np.concatenate((tet, tet + [2., 0., 0.]))
+    gel = Gel(rest, np.arange(8).reshape(2, 4), [True, False, False, False] * 2,
+              80., 3200., 22000., 7.5, .38)
+    rigid = np.column_stack((-tet[:, 1], tet[:, 0], np.ones(4)))
+    gel.v[:4] = rigid
+    gel.v[4:] = (0., -.7, .3)
+    original = gel.v.copy()
+    gel.damp_strain_rate(1 / 30)
+    np.testing.assert_allclose(gel.v, original, atol=1e-12)
+    gel.v[3, 2] += 2.
+    energy = np.sum(gel.mass[:4, None] * (gel.v[:4] - rigid) ** 2)
+    gel.damp_strain_rate(1 / 30)
+    assert np.sum(gel.mass[:4, None] * (gel.v[:4] - rigid) ** 2) < energy
+    np.testing.assert_array_equal(gel.v[gel.pinned], original[gel.pinned])
+    np.testing.assert_array_equal(gel.v[4:], original[4:])
+
+    # A real pinned balloon should swing through its new equilibrium after a
+    # short stroke, rather than spending the entire hold creeping up to it.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.context.scene.use_gravity = False
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16)
+    obj = bpy.context.object
+    rest = coordinates(obj)
+    pin = obj.vertex_groups.new(name="Anchor")
+    pinned, tip = rest[:, 0] < -.70, rest[:, 0] > .65
+    pin.add(np.flatnonzero(pinned).tolist(), 1., 'REPLACE')
+    target = bpy.data.objects.new("Stroke", None)
+    bpy.context.scene.collection.objects.link(target)
+    bpy.ops.object.volumetric_gel_edit(action='ADD')
+    bpy.ops.object.volumetric_gel_preset(material='BALLOON')
+    cfg = obj.volumetric_gel
+    cfg.ground_mode, cfg.pin_group, cfg.pin_target = 'OFF', pin.name, target
+    assert bpy.ops.object.volumetric_gel_live(running=True) == {'FINISHED'}
+    try:
+        response = []
+        for tick in range(90):
+            target.location.y = min(1.15, 1.15 * (tick + 1) / 10)
+            bpy.context.view_layer.update()
+            gel_ui._live.step(bpy.context, 1 / 60)
+            displacement = coordinates(obj)[:, 1] - rest[:, 1]
+            np.testing.assert_allclose(displacement[pinned], target.location.y, atol=1e-5)
+            response.append(displacement[tip].mean() - target.location.y)
+        assert response[9] < -.1 and max(response[10:]) > .08
+        assert abs(response[-1]) < max(response[10:]) * .85
+    finally:
+        gel_ui.stop_live()
+    print("PASS attachment swing, tip overshoot, local damping and fixed vertices")
+
+
+def live_motion_continuity_test():
+    from mathutils import Matrix
+    from _xblender_mesh_collision import MeshContact
+
+    points = np.array([(0., 0., 0.), (.3, 0., 0.), (0., .3, 0.), (0., 0., .3)])
+    rest = np.concatenate((points, points + [0., .6, 0.]))
+    tets = np.array([[0, 1, 2, 3], [4, 5, 6, 7]])
+    gel = Gel(rest, tets, [True, True, True, False] * 2, 1000., 10000., 60000., 2., .5)
+    gel.x[[3, 7], 2] -= [.055, .028]
+    gel.v[:] = np.random.default_rng(260).normal(0., .24, gel.x.shape)
+    before, vel = gel.x.copy(), gel.v.copy()
+    ratios = gel._volume_ratios()
+    turn = np.array(Matrix.Rotation(2.1, 3, 'Z'))
+    target = gel.x[gel.pinned] @ turn.T + [2., .6, 0.]
+    sweep = gel_ui.LivePinSweep(gel, target, 1 / 60)
+    rotation, _ = sweep.carry(gel, -1., None, {}, None, None)
+    np.testing.assert_allclose(gel._volume_ratios(), ratios, atol=2e-6)
+    np.testing.assert_allclose(gel.x - gel.x[0], (before - before[0]) @ rotation.T, atol=1e-8)
+    mean = np.average(vel, axis=0, weights=gel.mass)
+    np.testing.assert_allclose(gel.v, mean + (vel - mean) @ rotation.T, atol=1e-8)
+    assert gel_ui.LivePinSweep(gel, target, 1 / 60).limit == 1.
+
+    # The contact-free portion can close distance to a thin wall, never skip it.
+    gel.x[:], gel.v[:] = before, vel
+    wall = np.array([[1., -3., -3.], [1., 3., -3.], [1., 0., 3.]])
+    mesh = MeshContact(wall, np.array([[0, 1, 2]], dtype=np.int32))
+    mesh.update(wall, wall, .012)
+    sweep = gel_ui.LivePinSweep(gel, gel.x[gel.pinned] + [4., 0., 0.], 1 / 60)
+    assert sweep.carry(gel, -1., None, {1: mesh}, None, None) is not None
+    assert .80 < gel.x[:, 0].max() <= .988 + 1e-8
+
+    # A folded element must not reset an independent moving piece of tissue.
+    gel.x[:], gel.v[:] = before, vel
+    gel.x[3, 2] = -.12
+    gel.relax_region(gel.strained_nodes())
+    assert gel._volume_ratios().min() > .1
+    np.testing.assert_array_equal(gel.x[4:], before[4:])
+    np.testing.assert_array_equal(gel.v[4:], vel[4:])
+    print("PASS moving-frame strain, momentum, thin wall and isolated region recovery")
+
+
+def pose_mode_skin_test():
+    from mathutils import Matrix
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.use_gravity = False
+    bpy.ops.object.armature_add()
+    rig = bpy.context.object
+    bone = rig.pose.bones[0]
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=.4)
+    obj = bpy.context.object
+    rest = coordinates(obj)
+    arm = obj.modifiers.new("Armature", 'ARMATURE')
+    arm.object = rig
+    joint = obj.vertex_groups.new(name=bone.name)
+    joint.add(list(range(len(rest))), 1., 'REPLACE')
+    pin = obj.vertex_groups.new(name="Anchor")
+    pinned = rest[:, 2] > .17
+    pin.add(np.flatnonzero(pinned).tolist(), 1., 'REPLACE')
+    edit = bpy.ops.object.volumetric_gel_edit
+    edit(action='ADD')
+    cfg = obj.volumetric_gel
+    cfg.ground_mode = 'OFF'
+    initial_frame = scene.frame_current
+
+    def activate(ob):
+        bpy.ops.object.select_all(action='DESELECT')
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+
+    for region, anchor in (("", pin.name), ("", ""), (pin.name, "")):
+        activate(obj)
+        cfg.region_group, cfg.pin_group = region, anchor
+        assert bpy.ops.object.volumetric_gel_live(running=True) == {'FINISHED'}
+        live = gel_ui._live
+        try:
+            assert obj.modifiers[:] == [arm, live.mod]
+            activate(rig)
+            bpy.ops.object.mode_set(mode='POSE')
+            # A manual translation and rotation without ever advancing scene time.
+            bone.matrix = Matrix.Translation((.035, 0., 0.)) @ Matrix.Rotation(.065, 4, 'Z') @ bone.matrix
+            skin = coordinates(live.source_obj)
+            assert np.max(np.abs(skin - rest)) > .03
+            live.step(bpy.context, 1 / 60)
+            sample = coordinates(obj)
+            if anchor:
+                np.testing.assert_allclose(sample[pinned], skin[pinned], atol=1e-6)
+            if region:
+                np.testing.assert_allclose(sample[~pinned], skin[~pinned], atol=1e-6)
+            assert np.linalg.norm(sample - skin, axis=1).max() > .001
+            for _ in range(5):
+                live.step(bpy.context, 1 / 60)
+            assert np.max(np.abs(coordinates(obj) - sample)) > .0001
+            assert scene.frame_current == initial_frame and rig.mode == 'POSE'
+
+            if anchor:
+                # Large clear-space moves must track the very first tick, with
+                # continuing free motion instead of a queue of old attachment poses.
+                for dx, angle in ((1.5, 0.), (-1.5, 0.), (.9, 2.8)):
+                    bone.matrix = Matrix.Translation((dx, 0., 0.)) @ Matrix.Rotation(angle, 4, 'Z') @ bone.bone.matrix_local
+                    bpy.context.view_layer.update()
+                    live.step(bpy.context, 1 / 60)
+                    skin = coordinates(live.source_obj)
+                    deformed = coordinates(obj)
+                    np.testing.assert_allclose(deformed[pinned], skin[pinned], atol=2e-6)
+                    assert np.max(np.abs(deformed[~pinned] - skin[~pinned])) > .001
+            # Reverse, rotate and push the anchor through the support plane.
+            # Also check catch-up: a running timer on a frozen mesh is a failure.
+            cfg.ground_mode, cfg.floor = 'ON', -.45
+            for x, z, angle, ticks in ((1.1, 0., 1.6, 2), (-1.4, .25, -2.95, 2),
+                                       (0., -1.1, .35, 45), (0., 0., 0., 100)):
+                bone.matrix = Matrix.Translation((x, 0., z)) @ Matrix.Rotation(angle, 4, 'Z') @ bone.bone.matrix_local
+                bpy.context.view_layer.update()
+                for _ in range(ticks):
+                    live.step(bpy.context, 1 / 60)
+                    gel = live.sim.gel
+                    assert gel._volume_ratios().min() > 0 and np.isfinite(gel.v).all()
+            np.testing.assert_allclose(gel.x[gel.pinned], gel.rest[gel.pinned], atol=2e-5)
+            if anchor:
+                # Cross a free vertex through its opposite face. The next tick
+                # must publish positive volumes and still accept another pose.
+                tet = next(t for t in gel.tets if not gel.pinned[t].all())
+                k = next(i for i in tet if not gel.pinned[i])
+                a, b, c = gel.x[tet[tet != k]]
+                normal = np.cross(b - a, c - a)
+                normal /= np.linalg.norm(normal)
+                gel.x[k] -= 1.8 * ((gel.x[k] - a) @ normal) * normal
+                assert gel._volume_ratios().min() < 0.
+                live.step(bpy.context, 1 / 60)
+                assert gel._volume_ratios().min() > 0.
+            recovered = gel.x[gel.pinned].copy()
+            cfg.ground_mode = 'OFF'
+            bone.matrix = Matrix.Translation((.015, 0., 0.)) @ bone.bone.matrix_local
+            bpy.context.view_layer.update()
+            live.step(bpy.context, 1 / 60)
+            assert np.max(np.abs(live.sim.gel.x[gel.pinned] - recovered)) > .009
+            assert gel_ui._live is live and scene.frame_current == initial_frame
+        finally:
+            gel_ui.stop_live()
+            bone.matrix_basis = Matrix.Identity(4)
+            bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.context.view_layer.update()
+
+    activate(obj)
+    cfg.region_group, cfg.pin_group = "", pin.name
+    scene.frame_end = 10
+    for frame, x in ((1, 0.), (5, .06)):
+        bone.location.x = x
+        bone.keyframe_insert(data_path='location', frame=frame)
+    scene.frame_set(1)
+    cfg.simulation_mode = 'TIMELINE'
+    live = gel_ui._live
+    scene.frame_set(7)
+    for _ in range(100):
+        live.tick()
+        if live.displayed == (7, 0.):
+            break
+    assert live.displayed == (7, 0.)
+    expected = coordinates(obj)
+    skin = coordinates(live.source_obj)
+    np.testing.assert_allclose(expected[pinned], skin[pinned], atol=1e-6)
+    assert np.linalg.norm(expected - skin, axis=1).max() > .001
+    assert edit(action='BAKE') == {'FINISHED'}
+    assert obj.modifiers[:] == [arm, gel_ui.cache_modifier(obj)]
+    np.testing.assert_allclose(coordinates(obj), expected, atol=2e-6)
+    print("PASS paused Pose Mode, skinned volume pins, moving core, region and timeline bake")
+
+
 if __name__ == "__main__":
     material_test()
+    regional_soft_body_test()
+    live_motion_continuity_test()
+    attached_damping_test()
+    pose_mode_skin_test()
     triangle_contact_test()
     native_kernel_test()
+    thin_shell_sweep_test()
+    subframe_collider_test()
     native_scene_timeline_test()
     bake_test()
     inclined_plane_test()

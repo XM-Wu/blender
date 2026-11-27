@@ -424,7 +424,7 @@ struct ColliderMesh {
 };
 
 struct MeshHit {
-  double toi = 2.0, depth = 0.0;
+  double rank = 6.0, depth = 0.0;
   Vec normal = Vec::Zero(), speed = Vec::Zero();
 };
 
@@ -462,6 +462,16 @@ void swept_face(const ColliderMesh &m,
       tri[j] = ref + t1 * motion[j];
     }
   }
+  Vec lo = tri[0].cwiseMin(tri[1]).cwiseMin(tri[2]);
+  Vec hi = tri[0].cwiseMax(tri[1]).cwiseMax(tri[2]);
+  if (m.moving) {
+    lo = lo.cwiseMin(old[0]).cwiseMin(old[1]).cwiseMin(old[2]);
+    hi = hi.cwiseMax(old[0]).cwiseMax(old[1]).cwiseMax(old[2]);
+  }
+  if ((start.cwiseMin(p).array() > hi.array() + m.margin).any() ||
+      (start.cwiseMax(p).array() < lo.array() - m.margin).any()) {
+    return;
+  }
   Vec normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
   const double area = normal.norm();
   if (area <= 1e-16)
@@ -478,31 +488,52 @@ void swept_face(const ColliderMesh &m,
   else {
     d0 = (start - tri[0]).dot(normal);
   }
-  if (m.culling && d0 < -m.margin)
+  auto at_time = [&](const double t, Vec &weights) {
+    Vec at[3];
+    for (int j = 0; j < 3; ++j) {
+      at[j] = m.moving ? Vec(old[j] + t * (tri[j] - old[j])) : tri[j];
+    }
+    return inside_face(start + t * (p - start), at, weights);
+  };
+
+  const double epsilon = 1e-9 * std::max(m.margin, std::sqrt(area));
+  if (m.culling && d0 < -epsilon) {
     return;
+  }
   if (!m.culling && d0 < 0.) {
     d0 = -d0;
     normal = -normal;
   }
   const double d1 = (p - tri[0]).dot(normal);
   double depth = m.margin - d1;
-  if (depth <= 0.)
+  if (depth <= 0.) {
     return;
-  const double toi = d0 > d1 + 1e-12 ? std::clamp((d0 - m.margin) / (d0 - d1), 0., 1.) : 0.;
-  if (toi > best.toi)
-    return;
-  Vec weights;
-  bool inside;
-  if (m.moving) {
-    Vec at[3];
-    for (int j = 0; j < 3; j++)
-      at[j] = old[j] + toi * (tri[j] - old[j]);
-    inside = inside_face(start + toi * (p - start), at, weights);
   }
-  else {
-    inside = inside_face(start + toi * (p - start), tri, weights);
+  const double closing = d0 - d1;
+  const double toi = closing > 1e-12 ? std::clamp((d0 - m.margin) / closing, 0., 1.) : 0.;
+  Vec weights;
+  bool inside = at_time(toi, weights);
+  const double crossing_time = closing > 1e-12 ? std::clamp(d0 / closing, 0., 1.) : 0.;
+  Vec actual_weights;
+  const bool crossing = d0 >= -epsilon && d1 <= 0. && closing > 1e-12 &&
+                        at_time(crossing_time, actual_weights);
+  if (crossing) {
+    weights = actual_weights;
+    inside = true;
+  }
+  else if (!inside && d1 >= 0.) {
+    inside = inside_face(p, tri, weights);
+  }
+  // A physical face crossing takes priority over the offset shells of
+  // adjacent triangles. A shell at an edge cannot push through its back.
+  const double rank = crossing ? crossing_time : toi + (inside ? 2. : 4.);
+  if (rank > best.rank) {
+    return;
   }
   if (!inside) {
+    if (d1 < -epsilon) {
+      return;
+    }
     double nearest = m.margin * m.margin;
     bool edge_hit = false;
     for (int j = 0; j < 3; ++j) {
@@ -526,9 +557,9 @@ void swept_face(const ColliderMesh &m,
     if (!edge_hit)
       return;
   }
-  if (toi == best.toi && depth <= best.depth)
+  if (rank == best.rank && depth <= best.depth)
     return;
-  best.toi = toi;
+  best.rank = rank;
   best.depth = depth;
   best.normal = normal;
   if (m.moving)
@@ -537,7 +568,7 @@ void swept_face(const ColliderMesh &m,
 }
 }  // namespace
 
-GEL_EXPORT void gel_scene_contacts_v1(const ColliderMesh &m,
+GEL_EXPORT void gel_scene_contacts_v2(const ColliderMesh &m,
                                       int count,
                                       const double *start,
                                       double *positions,
@@ -579,4 +610,19 @@ GEL_EXPORT void gel_scene_contacts_v1(const ColliderMesh &m,
       }
     }
   }
+}
+
+// Keep the entry point used by older installed Python scripts.
+GEL_EXPORT void gel_scene_contacts_v1(const ColliderMesh &m,
+                                      int count,
+                                      const double *start,
+                                      double *positions,
+                                      double *velocities,
+                                      const uint8_t *mobile,
+                                      double t0,
+                                      double t1,
+                                      double seconds,
+                                      double friction)
+{
+  gel_scene_contacts_v2(m, count, start, positions, velocities, mobile, t0, t1, seconds, friction);
 }

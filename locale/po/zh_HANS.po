@@ -168758,8 +168758,8 @@ msgid "325 nodes, 1280 tetrahedra"
 msgstr "325 个节点，1280 个四面体"
 
 
-msgid "Velocity decay per second"
-msgstr "每秒的速度衰减率"
+msgid "Damping per second; attached soft bodies damp local deformation more than swinging motion"
+msgstr "每秒的阻尼；有固定点时，局部形变的阻尼强于整体摆动的阻尼"
 
 
 msgid "World-space Z of the contact plane"
@@ -168974,3 +168974,114 @@ msgstr "开始时间轴预览"
 msgctxt "Operator"
 msgid "Baked Timeline"
 msgstr "时间轴已烘焙"
+
+
+msgid "Volumetric Soft Body"
+msgstr "体积软体"
+
+
+msgctxt "Operator"
+msgid "Volumetric Soft Body"
+msgstr "体积软体"
+
+
+msgid "Edit Volumetric Soft Body"
+msgstr "编辑体积软体"
+
+
+msgctxt "Operator"
+msgid "Edit Volumetric Soft Body"
+msgstr "编辑体积软体"
+
+
+msgid "Bake Soft Body"
+msgstr "烘焙软体"
+
+
+msgctxt "Operator"
+msgid "Bake Soft Body"
+msgstr "烘焙软体"
+
+
+msgid "Grab Soft Body"
+msgstr "抓取软体"
+
+
+msgctxt "Operator"
+msgid "Grab Soft Body"
+msgstr "抓取软体"
+
+
+msgid "Stop Soft Body Preview"
+msgstr "停止软体预览"
+
+
+msgctxt "Operator"
+msgid "Stop Soft Body Preview"
+msgstr "停止软体预览"
+
+
+msgid "Live Soft Body Simulation"
+msgstr "实时软体模拟"
+
+
+msgctxt "Operator"
+msgid "Live Soft Body Simulation"
+msgstr "实时软体模拟"
+
+
+msgid "Soft Body Material Preset"
+msgstr "软体材质预设"
+
+
+msgctxt "Operator"
+msgid "Soft Body Material Preset"
+msgstr "软体材质预设"
+
+
+msgid "Simulation Region"
+msgstr "模拟区域"
+
+
+msgid "Tissue Depth"
+msgstr "组织厚度"
+
+
+msgid "Simulate a weighted surface region attached to the mesh; leave empty to simulate the whole volume"
+msgstr "按顶点组权重模拟附着在网格上的局部区域；留空时模拟整个体积"
+
+
+msgid "Depth of the attached tissue beneath the selected surface"
+msgstr "所选表面至内部附着点的深度"
+
+
+msgid "The simulation region vertex group is missing"
+msgstr "找不到模拟区域顶点组"
+
+
+msgid "The simulation region needs weighted vertices on a face"
+msgstr "模拟区域需要至少一个位于面上且权重大于零的顶点"
+
+
+msgid "The simulation region contains a collapsed face"
+msgstr "模拟区域包含面积为零的面"
+
+
+msgid "The simulation region input topology changed"
+msgstr "模拟区域的输入拓扑已改变"
+
+
+msgid "Drag the soft body with the left mouse button"
+msgstr "按住鼠标左键拖动软体"
+
+
+msgid "Simulate a closed volume or a weighted region of a mesh using tetrahedral finite elements"
+msgstr "使用四面体有限元模拟封闭体积或由顶点组定义的网格区域"
+
+
+msgid "Timeline Samples per Frame"
+msgstr "时间轴每帧采样数"
+
+
+msgid "Evaluate animated inputs and record this many soft body samples per frame"
+msgstr "每帧按此次数求值动画输入，并记录软体模拟采样"

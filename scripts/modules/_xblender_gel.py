@@ -111,6 +111,15 @@ class Gel:
         self.orientation = np.sign(determinant)
         self.indices = tets.ravel()
         self.nodal_volume = np.bincount(self.indices, np.repeat(self.volume / 4, 4))
+        self.damping_edges = None
+        if np.any(self.pinned):
+            # Mass-lumped edge viscosity. Each tet contributes equally to its
+            # six pairs, so the exchange is symmetric and local to the material.
+            pairs = self.tets[:, ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))].reshape(-1, 2)
+            edges, inverse = np.unique(np.sort(pairs, axis=1), axis=0, return_inverse=True)
+            volume = np.bincount(inverse.ravel(), np.repeat(self.volume, 6))
+            a, b = edges.T
+            self.damping_edges = a, b, volume / 12., np.where(self.pinned, 0., 1. / self.nodal_volume)
         self.surface = np.unique(surface) if surface is not None else np.arange(len(rest))
         self.surface_mask = np.zeros(len(rest), dtype=bool)
         self.surface_mask[self.surface] = True
@@ -132,6 +141,20 @@ class Gel:
         self.stable_dt = .30 * self.min_altitude / wave_speed
         if self.kernels:
             self.kernels.material(self)
+
+    def damp_strain_rate(self, seconds):
+        """Dissipate changing edge lengths, leaving coherent swing and rotation intact."""
+        a, b, weights, mobility = self.damping_edges
+        edge = self.x[b] - self.x[a]
+        length2 = np.einsum('ij,ij->i', edge, edge)
+        rate = np.einsum('ij,ij->i', self.v[b] - self.v[a], edge)
+        along = np.divide(rate, length2, out=np.zeros_like(rate), where=length2 > 1e-30)
+        # Half an exchange bounds the update even at arbitrarily high damping.
+        impulse = edge * (weights * along * (-.5 * math.expm1(-4. * self.damping * seconds)))[:, None]
+        for axis in range(3):
+            delta = (np.bincount(a, impulse[:, axis], minlength=len(self.x)) -
+                     np.bincount(b, impulse[:, axis], minlength=len(self.x)))
+            self.v[:, axis] += delta * mobility
 
     def elastic_forces(self):
         if self.kernels:
@@ -329,7 +352,7 @@ class Gel:
                 if self._volume_ratios().min() >= .04:
                     if ends is None or self._contact_depth(ends, radius) <= allowed_depth:
                         return
-        raise _ContactStepRejected("Gel contact and pin positions could not be resolved in this substep")
+        raise _ContactStepRejected("Soft body contact and pin positions could not be resolved in this substep")
 
     def advance_live_collider(self, seconds, gravity, floor, previous, target, radius, pins, incline, grab, mesh_refinement=1):
         """Advance against a hand-driven tool, returning its accepted collision pose."""
@@ -380,6 +403,61 @@ class Gel:
                 if fraction == 0.:
                     raise
 
+    def strained_nodes(self):
+        """Restrict recovery damping to overstrained elements and outlier velocities."""
+        ratios = self._volume_ratios()
+        q = self.x[self.tets]
+        gradient = (q[:, 1:] - q[:, :1]).transpose(0, 2, 1) @ self.inverse
+        stretch2 = np.einsum('ijk,ijk->i', gradient, gradient)
+        bad = ~np.isfinite(ratios) | (ratios < .40) | (ratios > 2.5) | (stretch2 > 7.)
+        nodes = np.linalg.norm(self.v, axis=1) > self.contact_speed
+        nodes[self.tets[bad].ravel()] = True
+        return nodes
+
+    def relax_region(self, affected):
+        # Correct only the connected cells that need unloading. New rest
+        # elements were validated on construction, giving a feasible endpoint.
+        while affected.any():
+            original = self.x[affected].copy()
+            for keep in (.75, .5, .25, 0.):
+                self.x[affected] = self.rest[affected] + keep * (original - self.rest[affected])
+                ratio = self._volume_ratios()
+                bad = ~(ratio >= .12)
+                if not bad.any():
+                    self.v[affected] *= keep
+                    return
+            self.v[affected] = 0.
+            affected[self.tets[bad].ravel()] = True
+
+    def advance_live_region(self, seconds, acceleration, targets, grab):
+        # The regional rest shape is already the current skinned pose. Releasing
+        # excess strain here retains the attachment to the moving skeleton.
+        start = self.x.copy()
+        velocity = self.v.copy()
+        base = self.rest[self.pinned]
+        affected = np.zeros(len(start), dtype=bool)
+        for fraction, refinement in ((1., 1), (.5, 2), (.125, 4)):
+            if fraction < 1.:
+                self.x[:] = start
+                self.v[:] = velocity
+                self.x[affected] += (1. - fraction) * (self.rest[affected] - start[affected])
+                self.v[affected] *= fraction
+            pins = targets if fraction == 1. else base + fraction * (targets - base)
+            try:
+                self.advance(seconds, acceleration, -np.inf, None, None, 0., pins,
+                             grab=grab, interactive=True, refinement=refinement)
+                return fraction
+            except (_ContactStepRejected, FloatingPointError):
+                self.mesh_phase = None
+                with np.errstate(over='ignore', invalid='ignore'):
+                    affected |= self.strained_nodes()
+        # Preserve the rest of the moving patch. If correcting a shared vertex
+        # affects a neighbouring tet, include that tet before publishing.
+        self.x[:] = start
+        self.v[:] = velocity
+        self.relax_region(affected)
+        return 0.
+
     def advance(self, seconds, gravity, floor, previous, current, radius, pin_positions=None, incline=None,
                 grab=None, interactive=False, refinement=1):
         dt_limit = self.stable_dt
@@ -401,7 +479,11 @@ class Gel:
         if steps > 4096:
             raise ValueError("Simulation needs too many substeps: check scale, stiffness and collider motion")
         dt = seconds / steps
-        drag = math.exp(-self.damping * dt)
+        # For a driven body, most of the damping belongs to internal motion.
+        # Weak ambient drag still settles the low-frequency swing after release.
+        strain_damping = self.damping_edges is not None and self.damping > 0.
+        drag = math.exp(-self.damping * dt * (.45 if strain_damping else 1.))
+        damping_stride = max(1, int(1. / (120. * dt))) if strain_damping else 1
         tool_v = (current - previous) / seconds if current is not None else None
         if grab is not None:
             indices, goals, weight = grab
@@ -409,7 +491,7 @@ class Gel:
             # so even a single picked node can hold it with little static handle lag.
             patch_mass = self.mass[indices] @ weight
             extent = np.ptp(self.rest, axis=0).max()
-            response = max(100., np.linalg.norm(gravity) / (.025 * extent))
+            response = max(100., np.max(np.linalg.norm(gravity, axis=-1)) / (.025 * extent))
             stiffness = max(42. ** 2, response * self.mass.sum() / patch_mass)
             omega_dt = dt * np.sqrt(stiffness * weight[:, None])
             spring_gain = omega_dt ** 2 / dt
@@ -420,6 +502,9 @@ class Gel:
             self.mesh_phase = (start, i / steps, (i + 1) / steps, seconds) if meshes else None
             self.v += dt * (self.elastic_forces() / self.mass[:, None] + gravity)
             self.v *= drag
+            if strain_damping and (i % damping_stride == damping_stride - 1 or i + 1 == steps):
+                self.v[self.pinned] = pin_velocity if pin_positions is not None else 0.
+                self.damp_strain_rate((i % damping_stride + 1) * dt)
             if grab is not None:
                 # Implicit damped spring on free surface nodes. Releasing the
                 # handle removes this force while preserving their velocities.
@@ -449,7 +534,7 @@ class Gel:
                 self.x[self.pinned] = self.rest[self.pinned]
                 self.v[self.pinned] = 0.
             if not np.isfinite(self.x).all():
-                raise _ContactStepRejected("Gel simulation diverged: check the mesh and collider motion")
+                raise _ContactStepRejected("Soft body simulation diverged: check the mesh and collider motion")
         self.mesh_phase = None
         if np.any(self._volume_ratios() <= 0):
-            raise _ContactStepRejected("A gel element inverted: reduce impact depth or increase simulation resolution")
+            raise _ContactStepRejected("A soft body element inverted: reduce impact depth or increase simulation resolution")

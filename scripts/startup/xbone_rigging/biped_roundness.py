@@ -164,7 +164,9 @@ def build(rig, guide, bind_plan):
     # deep finger hierarchies to edit bones repeatedly accumulates float error.
     for name, (_, rest, *_) in bind_plan.items():
         edit[name].matrix = rest
+    hip_supports = xbiped_limb.create_hip_supports(arm, guide) if guide.get("xbiped") else []
     bpy.ops.object.mode_set(mode='POSE')
+    xbiped_limb.configure_hip_supports(rig, hip_supports)
     pose = rig.pose.bones
     relative_frames.configure(rig)
 

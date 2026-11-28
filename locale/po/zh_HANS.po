@@ -27828,6 +27828,22 @@ msgid "Place XBiped Landmarks"
 msgstr "放置 XBiped 标记"
 
 
+msgid "Hip Stretch Start (°)"
+msgstr "髋部开始拉伸角度 (°)"
+
+
+msgid "Hip Full Stretch (°)"
+msgstr "髋部完全拉伸角度 (°)"
+
+
+msgid "Hip Outward Max Scale"
+msgstr "臀外侧最大拉伸倍率"
+
+
+msgid "Full stretch angle must exceed start angle"
+msgstr "完全拉伸角度须大于开始角度"
+
+
 msgid "XBiped Landmarks"
 msgstr "XBiped 标记向导"
 

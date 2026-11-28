@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 import math
-from mathutils import Matrix, Quaternion
+from mathutils import Matrix, Quaternion, Vector
 
 from .limb_parameters import drive
 from .builder import copy_pose
@@ -47,6 +47,75 @@ def set_limb_defaults(guide):
             if bone["maxstretch"] == 1.5:
                 bone["maxstretch"] = 1.0
             ui.update(min=1, default=1.0)
+
+
+def create_hip_supports(arm, guide):
+    """Build lateral skin branches alongside the leg's existing solved femur pivots."""
+    legs = {b["ik_limb"]: b for b in guide.data.bones if b.get("ik_limb") in {"leg_L0", "leg_R0"}}
+    hips = {comp: tip.parent.parent for comp, tip in legs.items()}
+    lateral = (hips["leg_L0"].head_local - hips["leg_R0"].head_local).normalized()
+    if not lateral.length_squared:
+        lateral = Vector((1, 0, 0))
+    edit = arm.edit_bones
+    pelvis = edit["spine_C0_0_jnt"]
+    bindings = []
+
+    def joint(name, head, tail, parent, collection, deform=False):
+        bone = edit.new(name)
+        bone.head, bone.tail, bone.parent = head, tail, parent
+        bone.use_deform = deform
+        for group in list(bone.collections):
+            group.unassign(bone)
+        arm.collections[collection].assign(bone)
+        return bone
+
+    for comp, tip in legs.items():
+        hip = hips[comp]
+        side = comp[-2].lower()
+        down = tip.parent.head_local - hip.head_local
+        outward = lateral if side == 'l' else -lateral
+        length = .18 * down.length
+        start = hip.head_local
+        support = joint("hip_outward_" + side, start, start + outward * length, pelvis, "Skeleton", True)
+        # XBone draws between joint pivots; the endpoint also makes the driven length visible.
+        end = joint("MCH.HipOutwardEnd." + side, support.tail, support.tail + outward * length * .15,
+                    support, "Skeleton")
+        end.hide_select = True
+        frame = joint("MCH.HipRest." + side, start, start + down, pelvis, "Mechanism")
+        probe = joint("MCH.ThighDirection." + side, (0, 0, 0), (0, .01, 0), None, "Mechanism")
+        bindings.append((comp, tip.name, hip.name, support.name, frame.name, probe.name))
+
+    return bindings
+
+
+def configure_hip_supports(rig, bindings):
+    pose = rig.pose.bones
+    for comp, tip, hip, support, frame, probe in bindings:
+        for follower in (frame, support):
+            copy_pose(pose[follower], rig, hip, 'COPY_LOCATION')
+        # Use the femur end before knee glide. Its Y coordinate in the reference
+        # frame gives the cosine of the swing after dividing by the thigh length.
+        sample = copy_pose(pose[probe], rig, "MCH.Curve." + comp + ".femoralPivot", 'COPY_LOCATION')
+        sample.target_space = 'CUSTOM'
+        sample.space_object, sample.space_subtarget = rig, frame
+        control = pose["IK." + tip]
+        for key, value in (("hip_outward_start", 90.), ("hip_outward_full", 180.)):
+            control[key] = value
+            control.id_properties_ui(key).update(min=0., max=180., default=value)
+        control["hip_outward_max_scale"] = 1.5
+        control.id_properties_ui("hip_outward_max_scale").update(
+            min=1.0, soft_max=3.0, default=1.5,
+            description="Length multiplier at full hip extension; 1 disables extension")
+        angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
+        driver = drive(pose[support], "scale", f"1+max(0,m-1)*smoothstep(a,b,{angle}) if b>a else 1",
+                       {"m": (control, "hip_outward_max_scale"), "a": (control, "hip_outward_start"),
+                        "b": (control, "hip_outward_full")}, 1)
+        for axis in "XYZ":
+            var = driver.variables.new()
+            var.name, var.type = axis.lower(), 'TRANSFORMS'
+            target = var.targets[0]
+            target.id, target.bone_target = rig, probe
+            target.transform_space, target.transform_type = 'LOCAL_SPACE', 'LOC_' + axis
 
 
 def create_fk(edit, helper, comp, tip, pole_direction):

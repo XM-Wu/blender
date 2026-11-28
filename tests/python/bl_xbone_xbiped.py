@@ -280,7 +280,7 @@ skin = {b["xbiped_legacy_name"]: b.parent["xbiped_legacy_name"] if b.parent else
         for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" in b}
 assert skin == {name: entry[0] for name, entry in reference.items()}
 assert {b.name for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" not in b} == {
-    "hip_outward_l", "hip_outward_r", "hip_downward_l", "hip_downward_r"}
+    "hip_outward_l", "hip_outward_r", "hip_downward_l", "hip_downward_r", "hip_backward_l", "hip_backward_r"}
 for comp in ("leg_L0", "leg_R0"):
     check_leg(rig, comp)
     check_bend_control(rig, comp)
@@ -296,6 +296,7 @@ rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_full"] = 150.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_start"] = 45.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] = 110.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] = 2.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] = 1.8
 update(rig)
 saved = {n: rig.pose.bones[n].head.copy() for n in
          ("leg_L0_knee", "knee_l", "leg_R0_knee", "foot_r",
@@ -322,6 +323,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_start"] == 45.
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] == 110.
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] == 2.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] == 1.8
     assert rig.pose.bones["IK.leg_L0_ankle"]["maxstretch"] == 1.
     assert rig.pose.bones["IK.leg_R0_ankle"]["maxstretch"] == 1.25
     assert abs(rig.pose.bones["FK.leg_L0_knee_bend"].rotation_euler.x-math.radians(120)) < .0001
@@ -384,10 +386,14 @@ def check_hip_support(rig, side):
     end = pose["MCH.HipOutwardEnd." + suffix]
     lower = pose["hip_downward_" + suffix]
     lower_end = pose["MCH.HipDownwardEnd." + suffix]
+    back = pose["hip_backward_" + suffix]
+    back_end = pose["MCH.HipBackwardEnd." + suffix]
     thigh = pose["thigh_" + suffix]
     fold_rest_axis = Vector((0, -1, 0))
     close((lower.bone.tail_local - lower.bone.head_local).normalized(), fold_rest_axis, "fold rest axis")
     close((lower.tail - lower.head).normalized(), fold_rest_axis, "neutral fold direction")
+    close((back.bone.tail_local - back.bone.head_local).normalized(), Vector((0, 1, 0)), "+Y rest axis")
+    assert back.parent.name == "pelvis" and not back_end.bone.use_deform
     assert lower.parent.name == "pelvis" and not lower_end.bone.use_deform
     opposite = pose["hip_outward_" + ("r" if side == "L" else "l")]
     assert support.parent.name == "pelvis" and not end.bone.use_deform
@@ -398,12 +404,13 @@ def check_hip_support(rig, side):
     down = (pose["MCH.Curve." + comp + ".femoralPivot"].head - hip.head).normalized()
     axis = down.cross(outward).normalized()
     mesh = bpy.data.meshes.new("Outer hip skin")
-    mesh.from_pydata([support.bone.tail_local, lower.bone.tail_local], [], [])
+    mesh.from_pydata([support.bone.tail_local, lower.bone.tail_local, back.bone.tail_local], [], [])
     obj = bpy.data.objects.new(mesh.name, mesh)
     bpy.context.collection.objects.link(obj)
     obj.matrix_world = rig.matrix_world
     obj.vertex_groups.new(name=support.name).add([0], 1, 'REPLACE')
     obj.vertex_groups.new(name=lower.name).add([1], 1, 'REPLACE')
+    obj.vertex_groups.new(name=back.name).add([2], 1, 'REPLACE')
     obj.modifiers.new("Bind", 'ARMATURE').object = rig
 
     def check_thigh_follow(scale):
@@ -415,10 +422,15 @@ def check_hip_support(rig, side):
         assert abs(orientation.dot(lower.matrix.to_quaternion())) > .99999
         vertex = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[1]
         close(vertex.co, expected, "lower hip skin follows thigh")
+        expected_back = hip.head + rotation_delta @ Vector((0, 1, 0)) * (back.bone.length * back.scale.y)
+        close(back_end.head, expected_back, "+Y support follows thigh")
+        close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[2].co,
+              expected_back, "+Y weighted hip vertex")
 
     assert ctl["hip_outward_start"] == 90. and ctl["hip_outward_full"] == 180.
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
     ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
+    ctl["hip_backward_start"], ctl["hip_backward_full"], ctl["hip_backward_max_scale"] = 60., 135., 1.8
     for angle, scale in ((0, 1), (59, 1), (60, 1), (97.5, 1.25), (135, 1.5), (165, 1.5), (0, 1)):
         frame = Matrix.Rotation(math.radians(angle), 4, axis) @ rest_fk
         frame.translation = rest_fk.translation
@@ -430,6 +442,7 @@ def check_hip_support(rig, side):
         close(end.head, hip.head + outward * rest_length * scale, "outward extension")
         lower_scale = 1 if angle <= 80 else 2 if angle >= 115 else 1.5
         assert abs(lower.scale.y - lower_scale) < 1e-4
+        assert abs(back.scale.y - (1 + 1.6 * (scale - 1))) < 1e-4
         check_thigh_follow(lower_scale)
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
         close(vertices[0].co, end.head, "outer hip skin")
@@ -438,10 +451,12 @@ def check_hip_support(rig, side):
             update(rig)
             assert abs(support.scale.y - scale) < 1e-4
             assert abs(lower.scale.y - lower_scale) < 1e-4
+            assert abs(back.scale.y - 1.4) < 1e-4
             check_thigh_follow(lower_scale)
             ctl["hip_downward_max_scale"] = 1.
             update(rig)
             assert abs(lower.scale.y - 1) < 1e-4 and abs(support.scale.y - scale) < 1e-4
+            assert abs(back.scale.y - 1.4) < 1e-4
             check_thigh_follow(1.)
             ctl["hip_downward_max_scale"] = 2.
             ctl["hip_outward_max_scale"] = 1.

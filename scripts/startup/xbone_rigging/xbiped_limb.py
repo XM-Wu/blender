@@ -50,7 +50,7 @@ def set_limb_defaults(guide):
 
 
 def create_hip_supports(arm, guide):
-    """Build the lateral hip support and the thigh-following gluteal-fold support."""
+    """Build the lateral hip support and opposing thigh-following supports."""
     legs = {b["ik_limb"]: b for b in guide.data.bones if b.get("ik_limb") in {"leg_L0", "leg_R0"}}
     hips = {comp: tip.parent.parent for comp, tip in legs.items()}
     lateral = (hips["leg_L0"].head_local - hips["leg_R0"].head_local).normalized()
@@ -80,7 +80,7 @@ def create_hip_supports(arm, guide):
         length = .18 * down.length
         start = hip.head_local
         supports = []
-        for direction, axis in (("outward", outward), ("downward", fold_rest_axis)):
+        for direction, axis in (("outward", outward), ("downward", fold_rest_axis), ("backward", -fold_rest_axis)):
             support = joint(f"hip_{direction}_{side}", start, start + axis * length, pelvis, "Skeleton", True)
             # XBone draws between joint pivots; the endpoint also makes the driven length visible.
             end = joint(f"MCH.Hip{direction.title()}End.{side}", support.tail, support.tail + axis * length * .15,
@@ -107,7 +107,7 @@ def configure_hip_supports(rig, bindings):
         angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
         for prefix, support in supports:
             copy_pose(pose[support], rig, hip, 'COPY_LOCATION')
-            if prefix == "hip_downward":
+            if prefix in {"hip_downward", "hip_backward"}:
                 # Both skin joints are parented to the pelvis. Transfer the
                 # thigh's rotation in the support's rest axes, independently of scale.
                 follow = copy_pose(pose[support], rig, comp + "_0_jnt", 'COPY_ROTATION')

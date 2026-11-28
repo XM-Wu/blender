@@ -660,7 +660,9 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                 if "knee_glide" in control:
                     box.prop(control, '["knee_glide"]', text="Knee Glide", slider=True)
                     box.prop(control, '["knee_internal_rotation"]', text="Tibial Rotation (°)")
-                for prefix, title in (("hip_outward", "Outward Hip Support"), ("hip_downward", "Downward Hip Support")):
+                for prefix, title in (("hip_outward", "Outward Hip Support"),
+                                      ("hip_downward", "Downward Hip Support"),
+                                      ("hip_backward", "Hip Support (+Y)")):
                     if prefix + "_start" not in control:
                         continue
                     box.label(text=title)

@@ -27836,6 +27836,10 @@ msgid "Downward Hip Support"
 msgstr "臀下缘辅助骨"
 
 
+msgid "Hip Support (+Y)"
+msgstr "髋部辅助骨 (+Y)"
+
+
 msgid "Max Stretch Scale"
 msgstr "最大拉伸倍率"
 

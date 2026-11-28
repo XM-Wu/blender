@@ -254,9 +254,9 @@ def build(context, guide):
         from . import biped_endpoints
         biped_endpoints.build(rig, guide)
         from . import biped_roundness
-        biped_roundness.build(rig, guide, bind_plan)
+        bend_bind_points = biped_roundness.build(rig, guide, bind_plan)
         if guide.get("xbiped"):
-            biped_skeleton.bind_neutral_outputs(context, rig, bind_plan)
+            biped_skeleton.bind_neutral_outputs(context, rig, [*bind_plan, *bend_bind_points])
         for name, frame in widget_frames.items():
             p = rig.pose.bones[name]
             p.custom_shape.data.transform(p.bone.matrix_local.inverted_safe() @ frame)

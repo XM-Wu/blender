@@ -662,12 +662,13 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                     box.prop(control, '["knee_internal_rotation"]', text="Tibial Rotation (°)")
                 for prefix, title in (("hip_outward", "Outward Hip Support"),
                                       ("hip_downward", "Downward Hip Support"),
-                                      ("hip_backward", "Hip Support (+Y)")):
+                                      ("hip_backward", "Hip Support (+Y)"), ("hip_reverse", "Reverse Thigh Support"),
+                                      ("knee_outer", "Outer Knee Support"), ("elbow_outer", "Outer Elbow Support")):
                     if prefix + "_start" not in control:
                         continue
                     box.label(text=title)
-                    box.prop(control, f'["{prefix}_start"]', text="Hip Stretch Start (°)")
-                    box.prop(control, f'["{prefix}_full"]', text="Hip Full Stretch (°)")
+                    box.prop(control, f'["{prefix}_start"]', text="Stretch Start (°)")
+                    box.prop(control, f'["{prefix}_full"]', text="Full Stretch (°)")
                     box.prop(control, f'["{prefix}_max_scale"]', text="Max Stretch Scale")
                     if control[prefix + "_full"] <= control[prefix + "_start"]:
                         box.label(text="Full stretch angle must exceed start angle", icon='ERROR')

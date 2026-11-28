@@ -27828,6 +27828,38 @@ msgid "Place XBiped Landmarks"
 msgstr "放置 XBiped 标记"
 
 
+msgid "Reverse Thigh Support"
+msgstr "大腿反向辅助骨"
+
+
+msgid "Outer Knee Support"
+msgstr "膝盖外侧辅助骨"
+
+
+msgid "Outer Elbow Support"
+msgstr "肘尖辅助骨"
+
+
+msgid "Stretch Start (°)"
+msgstr "开始拉伸角度 (°)"
+
+
+msgid "Full Stretch (°)"
+msgstr "完全拉伸角度 (°)"
+
+
+msgid "Flip Both Sides"
+msgstr "交换两侧"
+
+
+msgid "Seam Width"
+msgstr "接缝宽度"
+
+
+msgid "Mirrored %d matched vertices; %d unmatched"
+msgstr "已镜像 %d 个配对顶点，%d 个顶点未匹配"
+
+
 msgid "Outward Hip Support"
 msgstr "臀外侧辅助骨"
 

@@ -83,16 +83,19 @@ controls remain available. XBiped arms also start with **Max Stretch = 1**.
 
 ### Hip supports
 
-Each XBiped leg has three pelvis-parented hip supports. Paint `hip_outward_l` or
+Each XBiped leg has four pelvis-parented hip supports. Paint `hip_outward_l` or
 `hip_outward_r` for the outer hip and `hip_downward_l` or `hip_downward_r` for the
 lower gluteal fold. Both start at the hip pivot. In Rest Pose the fold support on
 both sides points along the armature's local **−Y** axis. In Pose Mode this direction
 rotates with the same-side thigh, including twist and movement below the stretch
 threshold. Paint `hip_backward_l` or `hip_backward_r` for the opposing local **+Y**
 direction. This support follows the same thigh rotation and has independent stretch
-settings under **Hip Support (+Y)**. The outward support follows the pelvis.
-Under **Rigging → Pose Controls**, each leg and direction has its own **Hip Stretch
-Start (°)**, **Hip Full Stretch (°)** and **Max Stretch Scale**. The defaults are
+settings under **Hip Support (+Y)**. The fourth support, `hip_reverse_l` or
+`hip_reverse_r`, points directly away from the knee at rest and rotates with
+the thigh. All four start at the hip and are 12% of the fitted thigh length.
+The outward support follows the pelvis.
+Under **Rigging → Pose Controls**, each leg and direction has its own **Stretch
+Start (°)**, **Full Stretch (°)** and **Max Stretch Scale**. The defaults are
 90°, 180° and 1.5×. For example, a range of 60° to 135°
 reaches half its extension at 97.5° and holds its maximum above 135°. A maximum of 1
 or a full-stretch angle at or below the start angle gives the rest length.
@@ -100,6 +103,14 @@ or a full-stretch angle at or below the start angle gives the rest length.
 The driver measures the solved thigh direction relative to its rest direction in the
 pelvis frame, so FK and IK share the same response. For an existing rig use **Guide →
 Apply Guide and Rebuild**, then assign the new influences in Weight Paint.
+
+### Outer knee and elbow supports
+
+Paint `knee_outer_l/r` over the kneecap and `elbow_outer_l/r` over the elbow point.
+Each joint follows the midpoint between the two solved bend pivots. Its shaft
+bisects the outer bend angle in both FK and IK. At full extension, the bend plane
+is ambiguous, so the bone uses its inherited rest direction. Each limb has its own
+stretch settings in **Pose Controls**, defaulting to 60° start, 150° full and 1.5×.
 
 ### XBiped deform bone names
 

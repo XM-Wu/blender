@@ -280,7 +280,8 @@ skin = {b["xbiped_legacy_name"]: b.parent["xbiped_legacy_name"] if b.parent else
         for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" in b}
 assert skin == {name: entry[0] for name, entry in reference.items()}
 assert {b.name for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" not in b} == {
-    "hip_outward_l", "hip_outward_r", "hip_downward_l", "hip_downward_r", "hip_backward_l", "hip_backward_r"}
+    f"{support}_{side}" for side in "lr"
+    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "elbow_outer")}
 for comp in ("leg_L0", "leg_R0"):
     check_leg(rig, comp)
     check_bend_control(rig, comp)
@@ -431,6 +432,12 @@ def check_hip_support(rig, side):
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
     ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
     ctl["hip_backward_start"], ctl["hip_backward_full"], ctl["hip_backward_max_scale"] = 60., 135., 1.8
+    reverse = pose["hip_reverse_" + suffix]
+    reverse_axis = (hip.bone.head_local - pose[comp + "_knee"].bone.head_local).normalized()
+    close((reverse.bone.tail_local - reverse.bone.head_local).normalized(), reverse_axis, "reverse rest axis")
+    for bone in (support, lower, back, reverse):
+        assert abs(bone.bone.length - .12 * (hip.bone.head_local - pose[comp + "_knee"].bone.head_local).length) < 1e-6
+    ctl["hip_reverse_start"], ctl["hip_reverse_full"], ctl["hip_reverse_max_scale"] = 60., 135., 1.5
     for angle, scale in ((0, 1), (59, 1), (60, 1), (97.5, 1.25), (135, 1.5), (165, 1.5), (0, 1)):
         frame = Matrix.Rotation(math.radians(angle), 4, axis) @ rest_fk
         frame.translation = rest_fk.translation
@@ -444,6 +451,8 @@ def check_hip_support(rig, side):
         assert abs(lower.scale.y - lower_scale) < 1e-4
         assert abs(back.scale.y - (1 + 1.6 * (scale - 1))) < 1e-4
         check_thigh_follow(lower_scale)
+        rotation = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
+        close(reverse.tail, hip.head + rotation @ reverse_axis * (reverse.bone.length * scale), "reverse extension")
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
         close(vertices[0].co, end.head, "outer hip skin")
         if angle == 97.5:
@@ -489,6 +498,53 @@ def check_hip_support(rig, side):
     update(rig)
 
 
+def check_bisector(rig, comp, kind, tip_name, pivot):
+    p = rig.pose.bones
+    mid_name = comp + "_" + kind
+    tip_name = comp + "_" + tip_name
+    ctl, fk = p["IK." + tip_name], p["FK." + mid_name]
+    prefix = kind + "_outer"
+    support = p[prefix + "_" + comp[-2].lower()]
+    rig[ctl["blend_property"]] = 0.
+    ctl[prefix + "_start"], ctl[prefix + "_full"], ctl[prefix + "_max_scale"] = 60., 150., 2.
+    update(rig)
+    proximal, mid, tip = p["MCH.Curve." + comp + "." + pivot + "Pivot"], p[mid_name], p[tip_name]
+    def segments():
+        return (proximal.head - p[comp].head).normalized(), (tip.head - mid.head).normalized()
+    u, v = segments()
+    axis = u.cross(v).normalized()
+    rest = fk.matrix.copy()
+    skin = bpy.data.meshes.new("Bisector skin")
+    skin.from_pydata([support.bone.tail_local], [], [])
+    obj = bpy.data.objects.new(skin.name, skin)
+    bpy.context.collection.objects.link(obj)
+    obj.matrix_world = rig.matrix_world
+    obj.vertex_groups.new(name=support.name).add([0], 1, 'REPLACE')
+    obj.modifiers.new("Bind", 'ARMATURE').object = rig
+
+    def verify(angle, length_ratio):
+        a, b = segments()
+        assert abs(math.degrees(a.angle(b)) - angle) < .15
+        assert abs(support.scale.y - length_ratio) < .002
+        close(support.head, (proximal.head + mid.head) * .5, "bend center", .0003)
+        if angle > 1:
+            assert (support.tail - support.head).normalized().dot((a - b).normalized()) > .999
+        close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co,
+              support.tail, "weighted outer bend", .0003)
+
+    for angle, ratio in ((0, 1), (60, 1), (105, 1.5), (150, 2), (30, 1)):
+        frame = Matrix.Rotation(math.radians(angle) - u.angle(v), 4, axis) @ rest
+        frame.translation = rest.translation
+        fk.matrix = frame
+        update(rig)
+        verify(angle, ratio)
+        if angle == 105:
+            for mode in ('IK', 'FK'):
+                assert bpy.ops.xbone.match_limb(control=ctl.name, mode=mode) == {'FINISHED'}
+                update(rig)
+                verify(angle, ratio)
+
+
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.xbone.biped_guide(template='xbiped')
 bpy.ops.xbone.build_rig()
@@ -498,5 +554,7 @@ rig.location = (2, 3, 4)
 rig.scale = (1.3, 1.3, 1.3)
 for side in "LR":
     check_hip_support(rig, side)
+    check_bisector(rig, "leg_" + side + "0", "knee", "ankle", "femoral")
+    check_bisector(rig, "arm_" + side + "0", "elbow", "wrist", "humeral")
 assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
 print("XBiped lateral hip supports: thresholds, actual skin deformation, IK/FK and independent gains passed")

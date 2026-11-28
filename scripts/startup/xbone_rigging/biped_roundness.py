@@ -165,8 +165,10 @@ def build(rig, guide, bind_plan):
     for name, (_, rest, *_) in bind_plan.items():
         edit[name].matrix = rest
     hip_supports = xbiped_limb.create_hip_supports(arm, guide) if guide.get("xbiped") else []
+    bend_supports = xbiped_limb.create_bend_supports(arm, guide) if guide.get('xbiped') else []
     bpy.ops.object.mode_set(mode='POSE')
     xbiped_limb.configure_hip_supports(rig, hip_supports)
+    bind_points = xbiped_limb.configure_bend_supports(rig, bend_supports)
     pose = rig.pose.bones
     relative_frames.configure(rig)
 
@@ -311,3 +313,4 @@ def build(rig, guide, bind_plan):
         for i in (1, 2):
             drive(pose[skin], "scale", expr, {"v": (ctl, "volume"), "r": (owner, "ratio")}, i)
         constraint(name, 'COPY_TRANSFORMS', skin)
+    return bind_points

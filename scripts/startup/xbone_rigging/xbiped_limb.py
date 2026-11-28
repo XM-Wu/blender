@@ -49,6 +49,16 @@ def set_limb_defaults(guide):
             ui.update(min=1, default=1.0)
 
 
+def support_bone(arm, name, head, tail, parent, collection, deform=False):
+    bone = arm.edit_bones.new(name)
+    bone.head, bone.tail, bone.parent = head, tail, parent
+    bone.use_deform = deform
+    for group in list(bone.collections):
+        group.unassign(bone)
+    arm.collections[collection].assign(bone)
+    return bone
+
+
 def create_hip_supports(arm, guide):
     """Build the lateral hip support and opposing thigh-following supports."""
     legs = {b["ik_limb"]: b for b in guide.data.bones if b.get("ik_limb") in {"leg_L0", "leg_R0"}}
@@ -63,32 +73,24 @@ def create_hip_supports(arm, guide):
     pelvis = edit["spine_C0_0_jnt"]
     bindings = []
 
-    def joint(name, head, tail, parent, collection, deform=False):
-        bone = edit.new(name)
-        bone.head, bone.tail, bone.parent = head, tail, parent
-        bone.use_deform = deform
-        for group in list(bone.collections):
-            group.unassign(bone)
-        arm.collections[collection].assign(bone)
-        return bone
-
     for comp, tip in legs.items():
         hip = hips[comp]
         side = comp[-2].lower()
         down = tip.parent.head_local - hip.head_local
         outward = lateral if side == 'l' else -lateral
-        length = .18 * down.length
+        length = .12 * down.length
         start = hip.head_local
         supports = []
-        for direction, axis in (("outward", outward), ("downward", fold_rest_axis), ("backward", -fold_rest_axis)):
-            support = joint(f"hip_{direction}_{side}", start, start + axis * length, pelvis, "Skeleton", True)
+        for direction, axis in (("outward", outward), ("downward", fold_rest_axis), ("backward", -fold_rest_axis),
+                                ("reverse", -down.normalized())):
+            support = support_bone(arm, f"hip_{direction}_{side}", start, start + axis * length, pelvis, "Skeleton", True)
             # XBone draws between joint pivots; the endpoint also makes the driven length visible.
-            end = joint(f"MCH.Hip{direction.title()}End.{side}", support.tail, support.tail + axis * length * .15,
-                        support, "Skeleton")
+            end = support_bone(arm, f"MCH.Hip{direction.title()}End.{side}", support.tail,
+                               support.tail + axis * length * .15, support, "Skeleton")
             end.hide_select = True
             supports.append(("hip_" + direction, support.name))
-        frame = joint("MCH.HipRest." + side, start, start + down, pelvis, "Mechanism")
-        probe = joint("MCH.ThighDirection." + side, (0, 0, 0), (0, .01, 0), None, "Mechanism")
+        frame = support_bone(arm, "MCH.HipRest." + side, start, start + down, pelvis, "Mechanism")
+        probe = support_bone(arm, "MCH.ThighDirection." + side, (0, 0, 0), (0, .01, 0), None, "Mechanism")
         bindings.append((comp, tip.name, hip.name, supports, frame.name, probe.name))
 
     return bindings
@@ -107,29 +109,123 @@ def configure_hip_supports(rig, bindings):
         angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
         for prefix, support in supports:
             copy_pose(pose[support], rig, hip, 'COPY_LOCATION')
-            if prefix in {"hip_downward", "hip_backward"}:
+            if prefix in {"hip_downward", "hip_backward", "hip_reverse"}:
                 # Both skin joints are parented to the pelvis. Transfer the
                 # thigh's rotation in the support's rest axes, independently of scale.
                 follow = copy_pose(pose[support], rig, comp + "_0_jnt", 'COPY_ROTATION')
                 follow.owner_space, follow.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
-            for suffix, value in (("_start", 90.), ("_full", 180.)):
-                key = prefix + suffix
-                control[key] = value
-                control.id_properties_ui(key).update(min=0., max=180., default=value)
-            maximum = prefix + "_max_scale"
-            control[maximum] = 1.5
-            control.id_properties_ui(maximum).update(
-                min=1.0, soft_max=3.0, default=1.5,
-                description="Length multiplier at full hip extension; 1 disables extension")
-            driver = drive(pose[support], "scale", f"1+max(0,m-1)*smoothstep(a,b,{angle}) if b>a else 1",
-                           {"m": (control, maximum), "a": (control, prefix + "_start"),
-                            "b": (control, prefix + "_full")}, 1)
+            driver = stretch_driver(pose[support], control, prefix, angle, 90., 180.)
             for axis in "XYZ":
                 var = driver.variables.new()
                 var.name, var.type = axis.lower(), 'TRANSFORMS'
                 target = var.targets[0]
                 target.id, target.bone_target = rig, probe
                 target.transform_space, target.transform_type = 'LOCAL_SPACE', 'LOC_' + axis
+
+
+def stretch_driver(bone, control, prefix, angle, start, full, variables=None):
+    inputs = dict(variables or {})
+    for suffix, var, value in (("_start", "a", start), ("_full", "b", full)):
+        key = prefix + suffix
+        control[key] = value
+        control.id_properties_ui(key).update(min=0., max=180., default=value)
+        inputs[var] = (control, key)
+    maximum = prefix + "_max_scale"
+    control[maximum] = 1.5
+    control.id_properties_ui(maximum).update(min=1., soft_max=3., default=1.5,
+                                             description="Peak length multiplier; 1 disables extension")
+    inputs["m"] = (control, maximum)
+    return drive(bone, "scale", f"1+max(0,m-1)*smoothstep(a,b,{angle}) if b>a else 1", inputs, 1)
+
+
+def create_bend_supports(arm, guide):
+    bindings = []
+    for tip in guide.data.bones:
+        comp = tip.get("ik_limb")
+        if comp not in {"leg_L0", "leg_R0", "arm_L0", "arm_R0"}:
+            continue
+        mid, root = tip.parent, tip.parent.parent
+        pivot = mid.head_local
+        upper, lower = pivot - root.head_local, tip.head_local - pivot
+        ray_length = min(upper.length, lower.length)
+        length = .12 * ray_length
+        u, v = upper.normalized(), lower.normalized()
+        spec = limb(comp)
+        prefix = spec.joint + "_outer"
+        side = comp[-2].lower()
+        outer = u - v
+        if outer.length < .001:
+            pole = arm.edit_bones["Pole." + mid.name].head - pivot
+            outer = pole - u * pole.dot(u)
+            if outer.length < 1e-6:
+                outer = u.orthogonal()
+        outer.normalize()
+        parent = arm.edit_bones[comp + "_0_jnt"]
+        support = support_bone(arm, prefix + "_" + side, pivot, pivot + outer * length, parent, "Skeleton", True)
+        end = support_bone(arm, "MCH." + support.name + ".end", support.tail,
+                           support.tail + outer * length * .15, support, "Skeleton")
+        end.hide_select = True
+
+        def ray(label, point, axis):
+            return support_bone(arm, "MCH." + comp + ".bisector" + label,
+                                point, point + axis * ray_length, None, "Mechanism").name
+        rays = (ray("Upper", pivot, u), ray("Lower", pivot, -v))
+        y_axis = Vector((0, 1, 0))
+        proximal = "MCH.Curve." + comp + "." + spec.upper_pivot + "Pivot"
+        # Fitted guides can have a solver offset at neutral. Bind the four
+        # anatomical pivots like the skin skeleton so a straight control pose
+        # does not deform any vertices merely because the guide was fitted.
+        pivots = tuple((ray(label, point, y_axis), source) for label, point, source in (
+            ("Root", root.head_local, root.name), ("UpperPivot", pivot, proximal),
+            ("LowerPivot", pivot, mid.name), ("Tip", tip.head_local, tip.name)))
+        center = ray("Center", pivot, y_axis)
+        target = ray("Aim", pivot + outer * length, y_axis)
+        probe = ray("Delta", Vector((0, 0, 0)), y_axis)
+        bindings.append((comp, tip.name, support.name, pivots, rays, center, target, probe, ray_length))
+    return bindings
+
+
+def configure_bend_supports(rig, bindings):
+    pose = rig.pose.bones
+    bind_points = []
+    for comp, tip, name, pivots, rays, center, target, probe, length in bindings:
+        spec = limb(comp)
+        for marker, source in pivots:
+            copy_pose(pose[marker], rig, source)
+            bind_points.append(marker)
+        root, proximal, mid, terminal = (marker for marker, _ in pivots)
+        for ray, pivot, point in zip(rays, (proximal, mid), (root, terminal)):
+            copy_pose(pose[ray], rig, pivot, 'COPY_LOCATION')
+            copy_pose(pose[ray], rig, point, 'DAMPED_TRACK').track_axis = 'TRACK_NEGATIVE_Y'
+        # The difference of the two unit segment directions points out of the bend.
+        # Averaging equal-length ray tips cancels any upper/lower length disparity.
+        for owner, fraction in ((center, 0.), (target, 1.)):
+            for ray, influence in zip(rays, (1., .5)):
+                c = copy_pose(pose[owner], rig, ray, 'COPY_LOCATION')
+                c.head_tail, c.influence = fraction, influence
+        delta = pose[probe]
+        local = copy_pose(delta, rig, target, 'COPY_LOCATION')
+        local.target_space = 'CUSTOM'
+        local.space_object, local.space_subtarget = rig, center
+        delta["bend_degrees"] = 0.
+        # |(u-v)/2| = sin(bend/2), measured in armature space independently of object scale.
+        driver = drive(delta, '["bend_degrees"]',
+                       f"2*degrees(asin(clamp(sqrt(x*x+y*y+z*z)/{length:.12g},0,1)))", {})
+        for axis in "XYZ":
+            var = driver.variables.new()
+            var.name, var.type = axis.lower(), 'TRANSFORMS'
+            t = var.targets[0]
+            t.id, t.bone_target = rig, probe
+            t.transform_space, t.transform_type = 'LOCAL_SPACE', 'LOC_' + axis
+        support = pose[name]
+        copy_pose(support, rig, center, 'COPY_LOCATION')
+        aim = copy_pose(support, rig, target, 'DAMPED_TRACK')
+        aim.track_axis = 'TRACK_Y'
+        inputs = {"bend": (delta, "bend_degrees")}
+        # A straight joint has no unique bisector; smoothly use its inherited rest direction.
+        drive(aim, "influence", "smoothstep(0.01,0.1,bend)", inputs)
+        stretch_driver(support, pose["IK." + tip], spec.joint + "_outer", "bend", 60., 150., inputs)
+    return bind_points
 
 
 def create_fk(edit, helper, comp, tip, pole_direction):

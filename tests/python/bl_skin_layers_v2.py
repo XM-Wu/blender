@@ -145,15 +145,15 @@ def run():
     skin.write_values(obj.data, rw, [0.1, 0.05, 0.2])
     skin.composite(obj)
     assert bpy.ops.paint.skin_mirror(scope='CURRENT', direction='NEGATIVE') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.1, 0.4, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.3, 0.4, 0.2])
     np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.4, 0.3, 0.2])
     pick(bone='Arm.R')
     skin.write_values(obj.data, rw, [0.7, 0.6, 0.2])
     assert bpy.ops.paint.skin_mirror(scope='CURRENT') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.6, 0.3, 0.2])
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.4, 0.6, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.6/1.3, 0.7/1.3, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.7/1.3, 0.6/1.3, 0.2])
     assert bpy.ops.paint.skin_mirror(scope='ALL', direction='NEGATIVE') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.3, 0.6, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.7/1.3, 0.6/1.3, 0.2])
     pick(bone='Arm.L')
     state.target = 'MASK'
     state.value = 0.35
@@ -379,6 +379,31 @@ def check_weight_edge_filters():
     np.testing.assert_array_equal(skin.read_values(obj.data, prefix + "mask"), [1, 1, 1, 0, 0, 0, 0])
 
 
+def check_cross_seam_mirroring():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh(([(x, 0, 0) for x in (-1, -.5, 0, .5, 1)], [], []))
+    state = obj.skin_layers
+    bpy.ops.paint.skin_layer_edit(action='ADD')
+    bpy.ops.paint.skin_influence(bone='Arm.R')
+    prefix = skin.layer_key(state, skin.current_layer(state)) + "_"
+    keys = [prefix + str(obj.vertex_groups[n].skin_channel) for n in ("Arm.L", "Arm.R")]
+    original = [[.35, 0, .15, .6, .5], [.4, .7, .45, .2, 0]]
+    # Reference results from ngSkinTools in Maya 2027, for the same object-space positions.
+    for direction, width, expected in (
+            ('POSITIVE', .1, [[0, .2, .3, .6, .5], [.5, .6, .3, .2, 0]]),
+            ('NEGATIVE', .1, [[.35, 0, .3, .7, .4], [.4, .7, .3, 0, .35]]),
+            ('POSITIVE', 10, [[.105, .12, .3, .64, .47], [.47, .64, .3, .12, .105]]),
+            ('FLIP', .1, [[0, .2, .45, .7, .4], [.5, .6, .15, 0, .35]])):
+        for key, values in zip(keys, original):
+            skin.write_values(obj.data, key, values)
+        skin.composite(obj)
+        for i in range(2):
+            assert bpy.ops.paint.skin_mirror(scope='ALL', direction=direction, seam_width=width) == {'FINISHED'}
+            result = original if direction == 'FLIP' and i else expected
+            for key, values in zip(keys, result):
+                np.testing.assert_allclose(skin.read_values(obj.data, key), values, atol=1e-7)
+
+
 def check_ng_group_file():
     """Round-trip an actual Maya 2027 export with per-vertex masks and dormant parent weights."""
     import json
@@ -438,3 +463,4 @@ if __name__ == "__main__":
     check_ng_layer_mix()
     check_weight_edge_filters()
     check_ng_group_file()
+    check_cross_seam_mirroring()

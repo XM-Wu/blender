@@ -114,11 +114,73 @@ def skin_box_fill():
     np.testing.assert_array_equal(values(), 0)
     t.assertEqual([v.index for v in mesh.vertices if v.select], [0, 3, 4, 7])
 
+    # Independent depth policies override the view only for the selection query.
+    state.box_depth = 'VISIBLE'
+    state.value = .5
+    yield from drag()
+    np.testing.assert_array_equal(values(), [.5, 0, 0, .5, 0, 0, 0, 0])
+    t.assertTrue(area.spaces.active.shading.show_xray)
+    area.spaces.active.shading.show_xray = False
+    area.spaces.active.shading.xray_alpha = 1
+    state.box_depth = 'THROUGH'
+    state.value = .25
+    yield from drag()
+    np.testing.assert_array_equal(values(), [.25, 0, 0, .25, .25, 0, 0, .25])
+    t.assertFalse(area.spaces.active.shading.show_xray)
+    t.assertEqual(area.spaces.active.shading.xray_alpha, 1)
+
 
 def _window_area(window, area_type):
     area = ui.largest_area(window.screen)
     area.type = area_type
     return area
+
+
+def viewport_weight_slider():
+    import bpy
+    from bl_operators.skin_weight_slider import slider_bounds, weight_target
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.armature_add()
+        rig = ctx.object
+        rig.hide_set(True)
+        bpy.ops.mesh.primitive_grid_add()
+        obj = ctx.object
+        obj.modifiers.new("Bind", 'ARMATURE').object = rig
+        bpy.ops.paint.skin_source()
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+    yield
+    for layered in (True, False):
+        if not layered:
+            with ctx.temp_override(window=window, area=area, region=region):
+                bpy.ops.paint.skin_source(layered=False)
+            yield
+        with ctx.temp_override(window=window, area=area, region=region):
+            x, bottom, top, _ = slider_bounds(ctx)
+            owner, prop = weight_target(ctx)
+        x = region.x + round(x)
+        def move(fraction):
+            e.cursor_position_set(x, region.y + round(bottom + fraction * (top - bottom)), move=True)
+
+        move(.25)
+        yield e.leftmouse()
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
+        e.leftmouse.press()
+        yield
+        move(.8)
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .8, delta=.005)
+        yield e.esc()
+        e.leftmouse.release()
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
+        if not layered:
+            t.assertAlmostEqual(obj.skin_layers.value, .25, delta=.005)
 
 
 def skin_brush_radius_undo():

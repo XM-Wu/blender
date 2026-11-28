@@ -98719,6 +98719,42 @@ msgid "Pick Bone from Surface"
 msgstr "从表面拾取骨骼"
 
 
+msgid "Box Fill Depth"
+msgstr "框选范围"
+
+
+msgid "Follow Viewport"
+msgstr "跟随视图"
+
+
+msgid "Visible Only"
+msgstr "仅可见顶点"
+
+
+msgid "Select Through"
+msgstr "穿透选择"
+
+
+msgid "Blur Edges"
+msgstr "模糊边缘"
+
+
+msgid "Grow Weights"
+msgstr "扩张权重"
+
+
+msgid "Shrink Weights"
+msgstr "收缩权重"
+
+
+msgid "Filter Weight Edges"
+msgstr "调整权重边缘"
+
+
+msgid "Filter the current bone weights or mask along connected mesh edges"
+msgstr "沿网格边调整当前骨骼权重或图层遮罩"
+
+
 msgid "Box Fill"
 msgstr "框选填充"
 

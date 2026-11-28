@@ -12,7 +12,7 @@ from bl_operators import skin_layers as skin
 from bl_operators.skin_layers_tools import mirror_geometry
 
 
-def setup_mesh():
+def setup_mesh(geometry=None):
     bpy.ops.object.armature_add()
     rig = bpy.context.object
     bpy.ops.object.mode_set(mode='EDIT')
@@ -22,14 +22,14 @@ def setup_mesh():
     right.head, right.tail = (-1, 0, 0), (-1, 1, 0)
     bpy.ops.object.mode_set(mode='OBJECT')
     mesh = bpy.data.meshes.new("Skin V2")
-    mesh.from_pydata([(1, 0, 0), (-1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    mesh.from_pydata(*(geometry or ([(1, 0, 0), (-1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])))
     obj = bpy.data.objects.new("Skin V2", mesh)
     bpy.context.collection.objects.link(obj)
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
     rig.select_set(False)
     obj.modifiers.new("Rig", 'ARMATURE').object = rig
-    obj.vertex_groups.new(name="Arm.L").add([0, 1, 2], 1, 'REPLACE')
+    obj.vertex_groups.new(name="Arm.L").add(range(len(mesh.vertices)), 1, 'REPLACE')
     assert bpy.ops.paint.skin_source() == {'FINISHED'}
     return obj, rig
 
@@ -346,7 +346,35 @@ def check_ng_layer_mix():
         check(amounts * .06)
 
 
+def check_weight_edge_filters():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh(([(x, 0, 0) for x in (0, 1, 2, 3, 1, 2, 2)], [(0, 1), (1, 2), (2, 3), (4, 5)], []))
+    bpy.ops.paint.skin_layer_edit(action='ADD')
+    bpy.ops.paint.skin_influence(bone="Arm.R")
+    state = obj.skin_layers
+    prefix = skin.layer_key(state, skin.current_layer(state)) + "_"
+    channel = prefix + str(state.influence)
+    other = prefix + str(obj.vertex_groups["Arm.L"].skin_channel)
+    start = [0, 1, 1, 0, .25, .25, .375]
+    for mode, expected in (('BLUR', [.5, .75, .75, .5]), ('GROW', [1, 1, 1, 1]), ('SHRINK', [0, 0, 0, 0])):
+        skin.write_values(obj.data, channel, start)
+        skin.write_values(obj.data, other, [.6, 0, 0, .6, 0, 0, 0])
+        skin.composite(obj)
+        assert bpy.ops.paint.skin_weight_edge(mode=mode) == {'FINISHED'}
+        np.testing.assert_allclose(skin.read_values(obj.data, channel), expected + start[4:])
+        if mode == 'GROW':
+            np.testing.assert_allclose(skin.read_values(obj.data, other), 0)
+    state.target = 'MASK'
+    skin.write_values(obj.data, prefix + "mask", [1, 0, 0, 0, 0, 0, 0])
+    obj.data.use_paint_mask_vertex = True
+    for v in obj.data.vertices:
+        v.select = v.index in (1, 2)
+    assert bpy.ops.paint.skin_weight_edge(mode='GROW', steps=3) == {'FINISHED'}
+    np.testing.assert_array_equal(skin.read_values(obj.data, prefix + "mask"), [1, 1, 1, 0, 0, 0, 0])
+
+
 if __name__ == "__main__":
     run()
     check_bone_weight_tools()
     check_ng_layer_mix()
+    check_weight_edge_filters()

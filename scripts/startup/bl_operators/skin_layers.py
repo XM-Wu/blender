@@ -243,7 +243,7 @@ def redraw_brush_settings(self, context):
         for area in window.screen.areas:
             if area.type == 'VIEW_3D':
                 for region in area.regions:
-                    if region.type == 'TOOL_HEADER':
+                    if region.type in {'TOOL_HEADER', 'WINDOW'}:
                         region.tag_redraw()
 
 
@@ -302,6 +302,10 @@ class SkinWeightSettings(PropertyGroup):
     value: FloatProperty(name="Weight", default=1, min=0, max=1, update=redraw_brush_settings)
     strength: FloatProperty(name="Strength", default=1.0, min=0, max=1)
     radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50, update=remember_brush_radius)
+    box_depth: EnumProperty(name="Box Fill Depth", items=(
+        ('VIEW', "Follow Viewport", "Use the viewport X-Ray setting"),
+        ('VISIBLE', "Visible Only", "Fill visible vertices"),
+        ('THROUGH', "Select Through", "Fill front and back vertices inside the box")), default='VIEW')
 
 
 def add_layer(obj, name, parent="", group=False):
@@ -743,7 +747,7 @@ class SkinBrush:
             averages = np.add.reduceat(values[neighbors], starts) / counts
             values[vertices] += strength * (averages - values[vertices])
 
-    def paint(self, indices, amount, mode):
+    def paint(self, indices, amount, mode, *, value=None):
         if not len(indices):
             return False
         state = self.obj.skin_layers
@@ -754,7 +758,7 @@ class SkinBrush:
         else:
             old = active[indices]
             if mode == 'HARD':
-                new = np.full_like(old, state.value)
+                new = np.full_like(old, state.value) if value is None else value
             elif mode == 'ADD':
                 new = np.minimum(1.0, old + amount * state.value)
             elif mode == 'SCALE':
@@ -1016,6 +1020,65 @@ class PAINT_OT_skin_flood(Operator):
         return {'FINISHED'}
 
 
+class PAINT_OT_skin_weight_edge(Operator):
+    bl_idname = "paint.skin_weight_edge"
+    bl_label = "Filter Weight Edges"
+    bl_description = "Filter the current bone weights or mask along connected mesh edges"
+    bl_options = {'REGISTER', 'UNDO'}
+    mode: EnumProperty(items=(('BLUR', "Blur", ""), ('GROW', "Grow", ""), ('SHRINK', "Shrink", "")))
+    steps: IntProperty(name="Steps", default=1, min=1, max=100)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj is not None and obj.type == 'MESH' and obj.mode in {'OBJECT', 'WEIGHT_PAINT'}
+                and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+
+    def execute(self, context):
+        obj = context.active_object
+        if error := brush_error(obj):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        unique_storage(obj)
+        try:
+            brush = SkinBrush(obj)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        mesh = obj.data
+        edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edges)
+        a, b = edges.reshape(-1, 2).T
+        visible = np.ones(len(a), dtype=bool)
+        for domain in ('.hide_edge', '.hide_vert'):
+            attr = mesh.attributes.get(domain)
+            if attr:
+                hidden = np.empty(len(attr.data), dtype=bool)
+                attr.data.foreach_get("value", hidden)
+                visible &= ~(hidden if domain == '.hide_edge' else hidden[a] | hidden[b])
+        a, b = a[visible], b[visible]
+        values = brush.weights[brush.active].copy()
+        if self.mode == 'BLUR':
+            degree = np.bincount(a, minlength=len(values)) + np.bincount(b, minlength=len(values))
+            movable = brush.allowed & (degree > 0)
+        for _ in range(self.steps):
+            if self.mode == 'BLUR':
+                total = (np.bincount(a, weights=values[b], minlength=len(values)) +
+                         np.bincount(b, weights=values[a], minlength=len(values)))
+                values[movable] = .5 * (values[movable] + total[movable] / degree[movable])
+            else:
+                adjacent = values.copy()
+                reduce = np.maximum if self.mode == 'GROW' else np.minimum
+                reduce.at(adjacent, a, values[b])
+                reduce.at(adjacent, b, values[a])
+                values[brush.allowed] = adjacent[brush.allowed]
+        changed = np.flatnonzero(values != brush.weights[brush.active])
+        if not len(changed):
+            return {'CANCELLED'}
+        brush.paint(changed, 1., 'HARD', value=values[changed])
+        return {'FINISHED'}
+
+
 def box_fill(context, rect):
     """Use the viewport's posed, depth-tested box selection for the fill."""
     obj = context.active_object
@@ -1041,7 +1104,23 @@ def box_fill(context, rect):
             mesh.use_paint_mask_vertex = True
             context.view_layer.update()
         xmin, ymin, xmax, ymax = rect
-        bpy.ops.view3d.select_box('EXEC_DEFAULT', False, xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax, mode='SET')
+        shading = context.space_data.shading
+        wire = shading.type == 'WIREFRAME'
+        flag = "show_xray_wireframe" if wire else "show_xray"
+        alpha = "xray_alpha_wireframe" if wire else "xray_alpha"
+        was_xray, was_alpha = getattr(shading, flag), getattr(shading, alpha)
+        depth = obj.skin_layers.box_depth
+        try:
+            if depth != 'VIEW':
+                setattr(shading, flag, depth == 'THROUGH')
+                if depth == 'THROUGH' and was_alpha == 1:
+                    setattr(shading, alpha, .5)
+            bpy.ops.view3d.select_box('EXEC_DEFAULT', False, xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax, mode='SET')
+        finally:
+            if getattr(shading, flag) != was_xray:
+                setattr(shading, flag, was_xray)
+            if getattr(shading, alpha) != was_alpha:
+                setattr(shading, alpha, was_alpha)
         selected = paintable_vertices(mesh)
         if allowed is not None:
             selected &= allowed
@@ -1202,7 +1281,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
 classes = (
     SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
-    PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
+    PAINT_OT_skin_weight_edge, PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )
 
 

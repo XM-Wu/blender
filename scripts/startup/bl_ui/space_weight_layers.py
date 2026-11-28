@@ -196,6 +196,10 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         row = tools.row(align=True)
         row.operator("paint.skin_box_fill", icon='SELECT_SET')
         row.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
+        tools.prop(state, "box_depth")
+        row = tools.row(align=True)
+        for action, label in (('BLUR', "Blur Edges"), ('GROW', "Grow Weights"), ('SHRINK', "Shrink Weights")):
+            row.operator("paint.skin_weight_edge", text=label).mode = action
         tools.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
         tools.operator("paint.skin_pick", icon='BONE_DATA').sample_weight = False
         tools.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')

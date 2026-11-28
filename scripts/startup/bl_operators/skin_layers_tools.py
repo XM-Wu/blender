@@ -190,12 +190,15 @@ class PAINT_OT_skin_reparent(LayerTool, Operator):
             return {'CANCELLED'}
         if self.parent_key:
             parent = next((item for item in state.layers if item.key == self.parent_key), None)
-            if not parent or not parent.is_group or any(item.key == parent.key for item in skin.subtree(state, layer)):
+            if not parent or any(item.key == parent.key for item in skin.subtree(state, layer)):
                 self.report({'WARNING'}, "Choose a group outside this subtree")
                 return {'CANCELLED'}
-            parent.expanded = True
         skin.unique_storage(obj)
+        old_parent = layer.parent_key
+        if self.parent_key:
+            skin.make_parent_layer(parent)
         layer.parent_key = self.parent_key
+        skin.restore_empty_parent(state, old_parent)
         state.layers.move(state.index, len(state.layers) - 1)
         state.index = len(state.layers) - 1
         skin.composite(obj)

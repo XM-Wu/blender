@@ -77,7 +77,7 @@ def export_data(obj, unit):
     for layer in state.layers:
         prefix = skin.layer_key(state, layer) + "_"
         children = [ids[l.key] for l in skin.children(state, layer.key)]
-        if layer.is_group:
+        if layer.is_group and not layer.restore_leaf:
             extra["groups"].append(ids[layer.key])
         weights = {str(i): skin.read_values(mesh, prefix + str(ch)).tolist()
                    for ch, i in channel_index.items() if prefix + str(ch) in mesh.attributes}
@@ -246,10 +246,9 @@ def plan_import(data, obj, mode, unit, uv_source):
             if target in weights or bound.setdefault(target, index) != index:
                 raise ValueError(f"Ambiguous bone mapping for {target}")
             weights[target] = vec
-        if is_group and any(np.any(vec) for vec in weights.values()):
-            raise ValueError(f"Group {node['name']} also has its own weights")
         mask = transfer(node["mask"], count, mapping) if node.get("mask") else None
-        plan.append((lid, node["parentId"], node["name"], bool(node["enabled"]), opacity, is_group, mask, weights))
+        plan.append((lid, node["parentId"], node["name"], bool(node["enabled"]), opacity, is_group,
+                     bool(kids) and lid not in groups, mask, weights))
     if len(plan) != len(nodes):
         raise ValueError("Cyclic layer hierarchy")
     return plan
@@ -305,10 +304,11 @@ def append_layers(context, obj, plan, *, replace=False):
         else:
             skin.initialize(obj, mod)
         keys = {}
-        for lid, parent, name, enabled, opacity, group, mask, weights in plan:
+        for lid, parent, name, enabled, opacity, group, restore_leaf, mask, weights in plan:
             layer = state.layers.add()
             layer.name, layer.key = name, skin.token()
             layer.parent_key, layer.is_group = keys.get(parent, ""), group
+            layer.restore_leaf = restore_leaf
             layer["enabled"], layer["opacity"] = enabled, opacity
             keys[lid] = layer.key
             prefix = skin.layer_key(state, layer) + "_"

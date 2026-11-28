@@ -73,8 +73,14 @@ def run():
     np.testing.assert_allclose(result('Arm.R'), .3)
     flood()
     assert skin.used_channels(obj, layer()) == {right}
+    painted = layer().key
+    edit(action='GROUP')
+    group = layer().key
+    select(painted)
+    bpy.ops.paint.skin_reparent(parent_key=group)
+    select(group)
     edit(action='CHILD')
-    child, group = layer().key, layer().parent_key
+    child = layer().key
     assert len(skin.children(state, group)) == 2
     pick(bone='Arm.L')
     state.value = 0.5
@@ -212,7 +218,7 @@ def run():
         bpy.ops.wm.open_mainfile(filepath=path)
         state = bpy.data.objects["Skin V2"].skin_layers
         assert skin.current_layer(state).parent_key
-        assert len(skin.children(state, skin.current_layer(state).parent_key)) == 2
+        assert len(skin.children(state, skin.current_layer(state).parent_key)) == 1
     print("PASS nested masks, grouped incremental strokes, influence membership, merge, mirror, closest joint, rest pose and reload")
 
 
@@ -333,7 +339,7 @@ def check_ng_layer_mix():
     # A pre-change file can contain stale full-coverage results. Reload must
     # recompute them from the authored layers even outside Weight Paint Mode.
     group.enabled = True
-    obj["_skin_mix_version"] = 1
+    obj["_skin_mix_version"] = 2
     skin.write_values(obj.data, state.prefix + "_r" + str(right), np.ones(3))
     name = obj.name
     with tempfile.TemporaryDirectory() as folder:
@@ -342,7 +348,7 @@ def check_ng_layer_mix():
         bpy.ops.wm.open_mainfile(filepath=path)
         obj = bpy.data.objects[name]
         state = obj.skin_layers
-        assert obj["_skin_mix_version"] == 2
+        assert obj["_skin_mix_version"] == 3
         check(amounts * .06)
 
 
@@ -373,8 +379,62 @@ def check_weight_edge_filters():
     np.testing.assert_array_equal(skin.read_values(obj.data, prefix + "mask"), [1, 1, 1, 0, 0, 0, 0])
 
 
+def check_ng_group_file():
+    """Round-trip an actual Maya 2027 export with per-vertex masks and dormant parent weights."""
+    import json
+    from pathlib import Path
+    from bl_operators import skin_layers_io as io
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, rig = setup_mesh(([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)], [], [(0, 1, 2), (2, 1, 3)]))
+    bpy.context.view_layer.objects.active = rig
+    rig.data.bones["Arm.L"].name = "J0"
+    rig.data.bones["Arm.R"].name = "J1"
+    bpy.ops.object.mode_set(mode='EDIT')
+    joint = rig.data.edit_bones.new("J2")
+    joint.head, joint.tail = (0, 0, 0), (0, 1, 0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.objects.active = obj
+    state = obj.skin_layers
+
+    def load(data):
+        plan = io.plan_import(data, obj, 'vertexId', 1, None)
+        io.append_layers(bpy.context, obj, plan, replace=True)
+
+    def results():
+        return np.column_stack([skin.read_values(obj.data, state.prefix + "_r" + str(obj.vertex_groups[name].skin_channel))
+                                for name in ("J0", "J1", "J2")])
+
+    expected = [[.3075, .6025, .09], [.45, .46, .09], [.6, .4, 0], [.555, .445, 0]]
+    load(json.loads(Path(__file__).with_name("skin_ngst2_groups.json").read_text()))
+    np.testing.assert_allclose(results(), expected, atol=1e-7)
+    load(io.export_data(obj, 1))
+    np.testing.assert_allclose(results(), expected, atol=1e-7)
+    state.index = state.layers.find("newchild")
+    assert bpy.ops.paint.skin_reparent(parent_key="") == {'FINISHED'}
+    assert not state.layers["painted"].is_group
+    np.testing.assert_allclose(results(), [[.107625, .470875, .4215], [.1575, .421, .4215],
+                                           [.21, .4, .39], [.19425, .41575, .39]], atol=1e-7)
+    # Editing a deeply nested child must recompute the available capacity in all
+    # higher siblings at the touched vertices, including siblings outside the group.
+    state.index = state.layers.find("child2")
+    bpy.ops.paint.skin_influence(bone="J2")
+    for amount in (.005, .9, 0):
+        state.value = amount
+        skin.SkinBrush(obj).paint(np.array([0, 2]), 1, 'HARD')
+        incremental = results()
+        skin.composite(obj)
+        np.testing.assert_allclose(results(), incremental, atol=1e-7)
+    # A merge above a populated base preserves its contribution as well.
+    state.index = state.layers.find("newchild")
+    before = results()
+    assert bpy.ops.paint.skin_layer_edit(action='MERGE') == {'FINISHED'}
+    np.testing.assert_allclose(results(), before, atol=1e-7)
+
+
 if __name__ == "__main__":
     run()
     check_bone_weight_tools()
     check_ng_layer_mix()
     check_weight_edge_filters()
+    check_ng_group_file()

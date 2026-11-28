@@ -107,8 +107,9 @@ class WEIGHT_LAYERS_MT_move(Menu):
         if layer.parent_key:
             self.layout.operator("paint.skin_reparent", text="Root").parent_key = ""
         for item in state.layers:
-            if item.is_group and item.key not in excluded:
-                self.layout.operator("paint.skin_reparent", text=item.name, icon='FILE_FOLDER').parent_key = item.key
+            if item.key not in excluded:
+                icon = 'FILE_FOLDER' if item.is_group else 'MOD_VERTEX_WEIGHT'
+                self.layout.operator("paint.skin_reparent", text=item.name, icon=icon).parent_key = item.key
 
 
 class WEIGHT_LAYERS_PT_layers(Panel):
@@ -170,7 +171,7 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         row.operator("paint.skin_layer_edit", text="New Group", icon='FILE_FOLDER').action = 'GROUP'
         row.operator("paint.skin_layer_edit", text="Add Child").action = 'CHILD'
         row.operator("paint.skin_layer_edit", text="Merge Down").action = 'MERGE'
-        if any(item.is_group for item in state.layers):
+        if len(state.layers) > 1:
             row.menu("WEIGHT_LAYERS_MT_move", text="", icon='FILE_PARENT')
         layer = current_layer(state)
         if layer:

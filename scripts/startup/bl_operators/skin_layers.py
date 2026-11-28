@@ -83,45 +83,57 @@ def update_preview(self, context):
 
 
 def layer_contribution(weights, mix, group_coverage=None):
-    """Unpainted weight is transparent. Mask and opacity attenuate the entire contribution."""
+    """Weights and occupied capacity after applying this layer's mask and opacity."""
     if group_coverage is not None:
-        # The child stack already contains its coverage-weighted contribution.
-        return {j: w * mix for j, w in weights.items()}, 1 - mix * group_coverage
+        return {j: w * mix for j, w in weights.items()}, mix * group_coverage
     total = sum(weights.values())
-    # Brush edits already cap the total at one. Only scale down overfull imported data.
     factor = mix / np.maximum(1.0, total)
-    return {j: w * factor for j, w in weights.items()}, 1 - mix * np.minimum(1.0, total)
+    return {j: w * factor for j, w in weights.items()}, mix * np.minimum(1.0, total)
 
 
-def compose_stack(obj, layers, joint_ids):
+def stack_contributions(obj, layers, joint_ids):
     mesh = obj.data
-    results = {}
-    transmission = np.ones(len(mesh.vertices), dtype=np.float32)
-    # Composite top-down so each higher layer attenuates lower layers once,
-    # including on meshes with one layer per influence.
-    for layer in reversed(layers):
+    for layer in layers:
         if not layer.enabled or layer.opacity <= 0:
             continue
         prefix = layer_key(obj.skin_layers, layer) + "_"
         if layer.is_group:
-            weights, child_transmission = compose_stack(obj, children(obj.skin_layers, layer.key), joint_ids)
-            coverage = 1 - child_transmission
+            weights, coverage = compose_stack(obj, children(obj.skin_layers, layer.key), joint_ids)
         else:
+            coverage = None
             weights = {j: read_values(mesh, prefix + str(j)) for j in joint_ids
                        if mesh.attributes.get(prefix + str(j)) is not None}
-            coverage = None
-        if not weights:
-            continue
-        k = layer.opacity * read_values(mesh, prefix + "mask", 1)
-        weights, remaining = layer_contribution(weights, k, coverage)
-        for j, values in weights.items():
-            values = values * transmission
-            if j in results:
-                results[j] += values
+        if weights:
+            mix = layer.opacity * read_values(mesh, prefix + "mask", 1)
+            yield layer_contribution(weights, mix, coverage)
+
+
+def mix_contributions(layers, count, initial_coverage=None):
+    # ngSkinTools fills spare capacity first. Attenuate what is already in the
+    # stack only when its sum with the incoming contribution would exceed one.
+    occupied = np.zeros(count, dtype=np.float32) if initial_coverage is None else initial_coverage
+    passes = []
+    for weights, coverage in layers:
+        keep = np.ones(count, dtype=np.float32)
+        np.divide(1 - coverage, occupied, out=keep, where=(occupied + coverage > 1) & (occupied > 0))
+        passes.append((weights, keep))
+        occupied = np.minimum(1.0, occupied + coverage)
+    # Apply each lower layer's accumulated attenuation once per channel.
+    result = {}
+    gain = np.ones(count, dtype=np.float32)
+    for weights, keep in reversed(passes):
+        for joint, values in weights.items():
+            contribution = values * gain
+            if joint in result:
+                result[joint] += contribution
             else:
-                results[j] = values
-        transmission *= remaining
-    return results, transmission
+                result[joint] = contribution
+        gain *= keep
+    return result, occupied
+
+
+def compose_stack(obj, layers, joint_ids):
+    return mix_contributions(stack_contributions(obj, layers, joint_ids), len(obj.data.vertices))
 
 
 def muted_channels(obj):
@@ -141,7 +153,7 @@ def composite(obj):
                 mesh.attributes.remove(mesh.attributes[key])
     for j, values in results.items():
         write_values(mesh, result_prefix + str(j), values)
-    obj["_skin_mix_version"] = 2
+    obj["_skin_mix_version"] = 3
     update_preview(state, None)
     mesh.update()
 
@@ -156,6 +168,7 @@ def on_mix_changed(self, context):
 class SkinWeightLayer(PropertyGroup):
     parent_key: StringProperty()
     is_group: BoolProperty()
+    restore_leaf: BoolProperty()  # A painted layer acts as a group while it has children.
     expanded: BoolProperty(name="Show Children", default=True)
     key: StringProperty()
     enabled: BoolProperty(name="Visible", default=True, update=on_mix_changed)
@@ -424,11 +437,27 @@ def remove_subtree(obj, root):
             state.layers.remove(i)
 
 
+def make_parent_layer(layer):
+    if not layer.is_group:
+        layer.is_group = True
+        layer.restore_leaf = True
+    layer.expanded = True
+
+
+def restore_empty_parent(state, key):
+    if key and not children(state, key):
+        parent = state.layers[layer_index(state, key)]
+        if parent.restore_leaf:
+            parent.is_group = parent.restore_leaf = False
+
+
 def duplicate_subtree(obj, item, parent):
     state = obj.skin_layers
     key, name, opacity, enabled, group = item.key, item.name, item.opacity, item.enabled, item.is_group
+    restore_leaf = item.restore_leaf
     child_keys = [child.key for child in children(state, key)]
     clone = add_layer(obj, name + " Copy", parent, group)
+    clone.restore_leaf = restore_leaf
     clone_key = clone.key
     clone["opacity"], clone["enabled"] = opacity, enabled
     src, dst = state.prefix + "_" + key + "_", layer_key(state, clone) + "_"
@@ -442,10 +471,13 @@ def duplicate_subtree(obj, item, parent):
 
 def merge_down(obj, lower, upper):
     state = obj.skin_layers
-    values, _ = compose_stack(obj, [lower, upper], {g.skin_channel for g in channels(obj)})
     name, parent = lower.name, lower.parent_key
     peers = [item.key for item in children(state, parent)]
     rank = peers.index(upper.key)
+    ids = {g.skin_channel for g in channels(obj)}
+    _, below_coverage = compose_stack(obj, children(state, parent)[:rank - 1], ids)
+    values, _ = mix_contributions(stack_contributions(obj, (lower, upper), ids),
+                                  len(obj.data.vertices), initial_coverage=below_coverage)
     next_key = peers[rank + 1] if rank + 1 < len(peers) else None
     upper_key = upper.key
     remove_subtree(obj, lower)
@@ -502,13 +534,7 @@ class PAINT_OT_skin_layer_edit(Operator):
             state.layers.move(layer_index(state, item.key), i + 1)
             state.index = i + 1
         elif self.action == 'CHILD':
-            if not layer.is_group:
-                wrapper = add_layer(obj, layer.name + " Group", parent, True)
-                wrapper_key = wrapper.key
-                state.layers.move(len(state.layers) - 1, i)
-                state.layers[layer_index(state, key)].parent_key = wrapper_key
-                key = wrapper_key
-            state.layers[layer_index(state, key)].expanded = True
+            make_parent_layer(layer)
             add_layer(obj, "Child Layer", key)
         elif self.action == 'MERGE':
             merge_down(obj, state.layers[layer_index(state, siblings[rank - 1])], layer)
@@ -518,6 +544,7 @@ class PAINT_OT_skin_layer_edit(Operator):
             state.index = i + 1
         elif self.action == 'DELETE':
             remove_subtree(obj, layer)
+            restore_empty_parent(state, parent)
             state.index = min(i, len(state.layers) - 1)
         else:
             destination = layer_index(state, siblings[next_rank])
@@ -684,28 +711,27 @@ class SkinBrush:
                 self.original[channel] = self.weights[channel].copy() if key in mesh.attributes else None
         self.muted_members = (used_channels(obj, self.layer) & muted) if muted and not self.mask else set()
         self.nonzero_counts = {key: np.count_nonzero(values) for key, values in self.weights.items()} if not self.mask else {}
-        # Upper layers are an affine transform of the current layer result. Cache both
-        # sides once per stroke; dabs only recomposite vertices inside the brush.
+        # Cache siblings once per stroke. The capacity available to each upper
+        # sibling can change with the dab, so keep their contributions separate.
         ids = [g.skin_channel for g in groups]
         self.contexts = []
         node = self.layer
         while True:
             siblings = children(state, node.parent_key)
             rank = next(i for i, item in enumerate(siblings) if item.key == node.key)
-            below, bottom_t = compose_stack(obj, siblings[:rank], ids)
-            above, top_t = compose_stack(obj, siblings[rank + 1:], ids)
+            below = compose_stack(obj, siblings[:rank], ids)
+            above = list(stack_contributions(obj, siblings[rank + 1:], ids))
             parent_mix = None
             if node.parent_key:
                 node = state.layers[layer_index(state, node.parent_key)]
                 parent_mix = node.opacity * read_values(mesh, layer_key(state, node) + "_mask", 1)
-            self.contexts.append((below, bottom_t, above, top_t, parent_mix))
+            self.contexts.append((below, above, parent_mix))
             if parent_mix is None:
                 break
         self.group_coverage = None
         self.local = {int(k): v for k, v in self.weights.items() if k != "mask"}
         if self.layer.is_group:
-            self.local, t = compose_stack(obj, children(state, self.layer.key), ids)
-            self.group_coverage = 1 - t
+            self.local, self.group_coverage = compose_stack(obj, children(state, self.layer.key), ids)
         elif self.mask:
             self.local = {j: read_values(mesh, self.prefix + str(j)) for j in ids
                           if self.prefix + str(j) in mesh.attributes}
@@ -776,21 +802,18 @@ class SkinBrush:
             self.store_changed(self.prefix + channel, values, indices)
         k = self.layer.opacity * self.layer_mask[indices]
         coverage = self.group_coverage[indices] if self.group_coverage is not None else None
-        result, remaining = layer_contribution({j: w[indices] for j, w in self.local.items()}, k, coverage)
-        for below, bottom_t, above, top_t, parent_mix in self.contexts:
-            for j in result.keys() | below.keys() | above.keys():
-                value = result.get(j, 0)
-                if j in below:
-                    value = value + remaining * below[j][indices]
-                result[j] = top_t[indices] * value
-                if j in above:
-                    result[j] += above[j][indices]
-            remaining = top_t[indices] * remaining * bottom_t[indices]
+        result, coverage = layer_contribution({j: w[indices] for j, w in self.local.items()}, k, coverage)
+
+        def subset(contribution):
+            weights, occupied = contribution
+            return {j: w[indices] for j, w in weights.items()}, occupied[indices]
+
+        for below, above, parent_mix in self.contexts:
+            layers = [subset(below), (result, coverage)]
+            layers.extend(subset(sibling) for sibling in above)
+            result, coverage = mix_contributions(layers, len(indices))
             if parent_mix is not None:
-                mix = parent_mix[indices]
-                remaining = 1 - mix * (1 - remaining)
-                for value in result.values():
-                    value *= mix
+                result, coverage = layer_contribution(result, parent_mix[indices], coverage)
         for j, value in result.items():
             key = state.prefix + "_r" + str(j)
             if j not in self.output:
@@ -1332,7 +1355,7 @@ def refresh_saved_composites(_):
     # The modifier reads serialized result attributes directly, even in Object Mode.
     for obj in bpy.data.objects:
         if (obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and
-                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 2 and
+                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 3 and
                 rig_modifier(obj) and not topology_error(obj)):
             composite(obj)
 

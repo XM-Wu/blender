@@ -81,13 +81,15 @@ scaled to forearm length. Rotate the outer elbow arc around local X in FK, or se
 **Elbow FK** in the Selector. In IK the wrist position, pole and independent wrist rotation
 controls remain available. XBiped arms also start with **Max Stretch = 1**.
 
-### Lateral hip support
+### Outward and downward hip supports
 
-Each XBiped leg has a pelvis-parented deform bone, `hip_outward_l` or `hip_outward_r`.
-Paint its vertex group on the outer hip where you want extra volume. The pivot follows
-the hip and the bone lengthens outward along its own Y axis. **Rigging → Pose Controls**
-provides **Hip Stretch Start (°)**, **Hip Full Stretch (°)** and **Hip Outward Max Scale**
-on each leg. The defaults are 90°, 180° and 1.5×. For example, a range of 60° to 135°
+Each XBiped leg has two pelvis-parented deform bones. Paint `hip_outward_l` or
+`hip_outward_r` for the outer hip and `hip_downward_l` or `hip_downward_r` for the
+lower gluteal fold. Both start at the hip pivot. The downward axis points from chest
+toward pelvis in the fitted guide and follows the pelvis as the thigh swings up.
+Under **Rigging → Pose Controls**, each leg and direction has its own **Hip Stretch
+Start (°)**, **Hip Full Stretch (°)** and **Max Stretch Scale**. The defaults are
+90°, 180° and 1.5×. For example, a range of 60° to 135°
 reaches half its extension at 97.5° and holds its maximum above 135°. A maximum of 1
 or a full-stretch angle at or below the start angle gives the rest length.
 

@@ -27828,6 +27828,18 @@ msgid "Place XBiped Landmarks"
 msgstr "放置 XBiped 标记"
 
 
+msgid "Outward Hip Support"
+msgstr "臀外侧辅助骨"
+
+
+msgid "Downward Hip Support"
+msgstr "臀下缘辅助骨"
+
+
+msgid "Max Stretch Scale"
+msgstr "最大拉伸倍率"
+
+
 msgid "Hip Stretch Start (°)"
 msgstr "髋部开始拉伸角度 (°)"
 

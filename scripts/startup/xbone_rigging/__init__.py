@@ -660,11 +660,14 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                 if "knee_glide" in control:
                     box.prop(control, '["knee_glide"]', text="Knee Glide", slider=True)
                     box.prop(control, '["knee_internal_rotation"]', text="Tibial Rotation (°)")
-                if "hip_outward_start" in control:
-                    box.prop(control, '["hip_outward_start"]', text="Hip Stretch Start (°)")
-                    box.prop(control, '["hip_outward_full"]', text="Hip Full Stretch (°)")
-                    box.prop(control, '["hip_outward_max_scale"]', text="Hip Outward Max Scale")
-                    if control["hip_outward_full"] <= control["hip_outward_start"]:
+                for prefix, title in (("hip_outward", "Outward Hip Support"), ("hip_downward", "Downward Hip Support")):
+                    if prefix + "_start" not in control:
+                        continue
+                    box.label(text=title)
+                    box.prop(control, f'["{prefix}_start"]', text="Hip Stretch Start (°)")
+                    box.prop(control, f'["{prefix}_full"]', text="Hip Full Stretch (°)")
+                    box.prop(control, f'["{prefix}_max_scale"]', text="Max Stretch Scale")
+                    if control[prefix + "_full"] <= control[prefix + "_start"]:
                         box.label(text="Full stretch angle must exceed start angle", icon='ERROR')
                 if active and (active == control or active.get("limb_control") == control.name) and "ikscale" in control:
                     from .limb_parameters import PARAMETERS

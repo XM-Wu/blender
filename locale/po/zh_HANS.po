@@ -98719,6 +98719,18 @@ msgid "Pick Bone from Surface"
 msgstr "从表面拾取骨骼"
 
 
+msgid "Box Fill"
+msgstr "框选填充"
+
+
+msgid "Drag a box in the 3D Viewport to assign the current weight to its vertices"
+msgstr "在 3D 视图中拖框，将当前权重填入框内顶点"
+
+
+msgid "No paintable vertices inside the box"
+msgstr "框内没有可绘制的顶点"
+
+
 msgid "Sample Weight"
 msgstr "采样权重"
 

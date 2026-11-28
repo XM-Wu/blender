@@ -193,7 +193,9 @@ class WEIGHT_LAYERS_PT_layers(Panel):
                                   layer_key(state, layer) + "_" + str(state.influence) in obj.data.attributes)
                 button.operator("paint.skin_bone_weights", text=label, icon=icon).action = action
         tools.separator()
-        tools.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
+        row = tools.row(align=True)
+        row.operator("paint.skin_box_fill", icon='SELECT_SET')
+        row.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
         tools.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
         tools.operator("paint.skin_pick", icon='BONE_DATA').sample_weight = False
         tools.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')

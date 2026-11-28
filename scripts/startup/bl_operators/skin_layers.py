@@ -981,6 +981,144 @@ class PAINT_OT_skin_flood(Operator):
         return {'FINISHED'}
 
 
+def box_fill(context, rect):
+    """Use the viewport's posed, depth-tested box selection for the fill."""
+    obj = context.active_object
+    mesh = obj.data
+    if error := brush_error(obj):
+        raise ValueError(error)
+    if not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
+        raise ValueError("Painting requires a viewport mesh with original vertex correspondence")
+
+    face_mask = mesh.use_paint_mask
+    vertex_mask = mesh.use_paint_mask_vertex
+    allowed = paintable_vertices(mesh) if face_mask else None
+    # Vertex mask users keep the new box selection. With any other paint target,
+    # selection is only used for picking and its previous state must survive.
+    previous = []
+    for elements in (mesh.vertices, mesh.edges, mesh.polygons):
+        selected = np.empty(len(elements), dtype=bool)
+        elements.foreach_get("select", selected)
+        previous.append((elements, selected))
+    filled = False
+    try:
+        if not vertex_mask:
+            mesh.use_paint_mask_vertex = True
+            context.view_layer.update()
+        xmin, ymin, xmax, ymax = rect
+        bpy.ops.view3d.select_box('EXEC_DEFAULT', False, xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax, mode='SET')
+        selected = paintable_vertices(mesh)
+        if allowed is not None:
+            selected &= allowed
+        indices = np.flatnonzero(selected)
+        if not len(indices):
+            return 0
+        unique_storage(obj)
+        brush = SkinBrush(obj)
+        brush.paint(indices, 1.0, 'HARD')
+        filled = True
+        return len(indices)
+    finally:
+        if not vertex_mask or not filled:
+            mesh.use_paint_mask_vertex = vertex_mask
+            mesh.use_paint_mask = face_mask
+            for elements, selected in previous:
+                elements.foreach_set("select", selected)
+            mesh.update()
+
+
+class PAINT_OT_skin_box_fill(Operator):
+    bl_idname = "paint.skin_box_fill"
+    bl_label = "Box Fill"
+    bl_description = "Drag a box in the 3D Viewport to assign the current weight to its vertices"
+    bl_options = {'UNDO', 'BLOCKING'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == 'PAINT_WEIGHT' and obj is not None and "_skin_source" in obj
+                and obj.is_editable and obj.data.is_editable and context.screen is not None
+                and any(a.type == 'VIEW_3D' for a in context.screen.areas))
+
+    def invoke(self, context, event):
+        if error := brush_error(context.active_object):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        self.obj = context.active_object
+        self.area = self.region = self.handle = None
+        context.window.cursor_modal_set('CROSSHAIR')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def draw_box(self):
+        if bpy.context.region != self.region:
+            return
+        import gpu
+        from gpu_extras.batch import batch_for_shader
+        x, y = self.start
+        u, v = self.end
+        coords = ((x, y), (u, y), (u, v), (x, v))
+        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+        blend = gpu.state.blend_get()
+        try:
+            gpu.state.blend_set('ALPHA')
+            shader.bind()
+            shader.uniform_float("color", (.3, .55, 1, .16))
+            batch_for_shader(shader, 'TRI_FAN', {"pos": coords}).draw(shader)
+            shader.uniform_float("color", (.8, .9, 1, 1))
+            batch_for_shader(shader, 'LINE_STRIP', {"pos": (*coords, coords[0])}).draw(shader)
+        finally:
+            gpu.state.blend_set(blend)
+
+    def cancel(self, context):
+        if self.handle is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+            self.handle = None
+        if self.area and self.area in context.screen.areas[:]:
+            self.area.tag_redraw()
+        context.window.cursor_modal_restore()
+
+    def modal(self, context, event):
+        if (event.type in {'ESC', 'RIGHTMOUSE', 'WINDOW_DEACTIVATE'} or
+                context.active_object != self.obj or context.mode != 'PAINT_WEIGHT'):
+            self.cancel(context)
+            return {'CANCELLED'}
+        if self.region is None:
+            if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+                for area in context.screen.areas:
+                    if area.type != 'VIEW_3D':
+                        continue
+                    for region in area.regions:
+                        x, y = event.mouse_x - region.x, event.mouse_y - region.y
+                        if region.type == 'WINDOW' and 0 <= x < region.width and 0 <= y < region.height:
+                            self.area, self.region = area, region
+                            self.start = self.end = (x, y)
+                            self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_box, (), 'WINDOW', 'POST_PIXEL')
+                            return {'RUNNING_MODAL'}
+            return {'RUNNING_MODAL'}
+        self.end = (min(max(0, event.mouse_x - self.region.x), self.region.width - 1),
+                    min(max(0, event.mouse_y - self.region.y), self.region.height - 1))
+        self.area.tag_redraw()
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            xmin, xmax = sorted((self.start[0], self.end[0]))
+            ymin, ymax = sorted((self.start[1], self.end[1]))
+            try:
+                if xmin == xmax or ymin == ymax:
+                    return {'CANCELLED'}
+                with context.temp_override(area=self.area, region=self.region):
+                    count = box_fill(context, (xmin, ymin, xmax, ymax))
+                if not count:
+                    self.report({'INFO'}, "No paintable vertices inside the box")
+                    return {'CANCELLED'}
+                return {'FINISHED'}
+            except (ValueError, RuntimeError) as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            finally:
+                self.cancel(context)
+        return {'RUNNING_MODAL'}
+
+
 class PAINT_OT_skin_layer_stroke(Operator):
     bl_idname = "paint.skin_layer_stroke"
     bl_label = "Paint Skin Layer"
@@ -1029,7 +1167,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
 classes = (
     SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
-    PAINT_OT_skin_layer_stroke,
+    PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )
 
 

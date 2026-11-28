@@ -607,8 +607,13 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
                 if self.sample_weight:
                     key = obj["_skin_preview"]
                     attr = mesh.attributes.get(key)
-                    state.value = (sum(f * attr.data[i].value for f, i in zip(factors, ids))
-                                   if attr else float(key.endswith("_mask")))
+                    if attr:
+                        a, b, c = (attr.data[i].value for i in ids)
+                        # Affine interpolation preserves constant weights exactly,
+                        # even if float barycentric coordinates sum to just under one.
+                        state.value = a + factors[1] * (b - a) + factors[2] * (c - a)
+                    else:
+                        state.value = float(key.endswith("_mask"))
                     self.cancel(context)
                     return {'FINISHED'}
                 layer = skin.current_layer(state)

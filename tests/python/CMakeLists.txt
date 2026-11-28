@@ -1993,6 +1993,7 @@ if(WITH_UI_TESTS)
     test_bpy_types.unregister_referenced_type
     test_drag_interactions.view3d_object_drag
     test_drag_interactions.skin_box_fill
+    test_drag_interactions.skin_brush_radius_undo
     test_drag_interactions.viewport_navigation_drags
     test_drag_interactions.node_single_drag
     test_drag_interactions.node_multiple_drag

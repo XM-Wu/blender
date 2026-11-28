@@ -121,6 +121,62 @@ def _window_area(window, area_type):
     return area
 
 
+def skin_brush_radius_undo():
+    import bpy
+    import numpy as np
+    from bl_operators import skin_layers as skin
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+    space.region_3d.view_rotation = (1, 0, 0, 0)
+    space.region_3d.view_perspective = 'ORTHO'
+    space.region_3d.view_location = (0, 0, 0)
+    space.region_3d.view_distance = 4
+    yield
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.select_all(action='SELECT')
+        bpy.ops.object.delete()
+        bpy.ops.object.armature_add()
+        rig = ctx.object
+        rig.hide_set(True)
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16, size=2)
+        obj = ctx.object
+        name = obj.name
+        obj.modifiers.new("Bind", 'ARMATURE').object = rig
+        bpy.ops.paint.skin_source()
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        obj.skin_layers.brush = 'HARD'
+        obj.skin_layers.value = .625
+        obj.skin_layers.radius = 45
+        bpy.ops.ed.undo_push(message="Before brush resize")
+        bpy.ops.paint.weight_brush_scale_size(scalar=2)
+    yield
+    xy = location_3d_to_region_2d(region, space.region_3d, Vector((0, 0, 0)))
+    e.cursor_position_set(region.x + round(xy.x), region.y + round(xy.y), move=True)
+    yield e.leftmouse()
+    yield
+
+    def verify(expected_max):
+        obj = bpy.data.objects[name]
+        state = obj.skin_layers
+        weight = skin.layer_key(state, skin.current_layer(state)) + "_" + str(state.influence)
+        t.assertEqual(float(np.max(skin.read_values(obj.data, weight))), expected_max)
+        t.assertEqual(state.radius, 90)
+
+    verify(.625)
+    yield e.ctrl.z()
+    yield
+    verify(0.)
+    yield e.ctrl.shift.z()
+    yield
+    verify(.625)
+
+
 def _mouse_move_line(e, start_xy, end_xy, steps=8):
     start_x, start_y = start_xy
     end_x, end_y = end_xy

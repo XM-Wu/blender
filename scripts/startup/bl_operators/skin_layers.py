@@ -231,6 +231,41 @@ def update_display_mapping(self, context):
     self.id_data.update_tag()
 
 
+# The radius is saved per mesh object, but it is a tool setting: undoing a
+# paint stroke should restore the weights without also resizing the next stroke.
+_brush_radii = {}
+
+
+def redraw_brush_settings(self, context):
+    # A sample initiated in the Weight Layers editor also changes the value
+    # shown in the 3D View's tool header, which has its own redraw cycle.
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                for region in area.regions:
+                    if region.type == 'TOOL_HEADER':
+                        region.tag_redraw()
+
+
+def remember_brush_radius(self, context):
+    _brush_radii[self.id_data.session_uid] = self.radius
+    redraw_brush_settings(self, context)
+
+
+@bpy.app.handlers.persistent
+def restore_brush_radii(_):
+    if _brush_radii:
+        for obj in bpy.data.objects:
+            radius = _brush_radii.get(obj.session_uid)
+            if radius is not None and obj.is_editable and obj.skin_layers.radius != radius:
+                obj.skin_layers.radius = radius
+
+
+@bpy.app.handlers.persistent
+def clear_brush_radii(_):
+    _brush_radii.clear()
+
+
 class SkinWeightSettings(PropertyGroup):
     prefix: StringProperty()
     vertex_count: IntProperty()
@@ -264,9 +299,9 @@ class SkinWeightSettings(PropertyGroup):
     brush_area: EnumProperty(name="Brush Area", default='SURFACE', items=[
         ('SURFACE', "Surface", "Paint connected vertices around the hit face"),
         ('VOLUME', "Volume", "Paint vertices on any shell of this mesh inside the 3D brush sphere")])
-    value: FloatProperty(name="Weight", default=1, min=0, max=1)
+    value: FloatProperty(name="Weight", default=1, min=0, max=1, update=redraw_brush_settings)
     strength: FloatProperty(name="Strength", default=1.0, min=0, max=1)
-    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50)
+    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50, update=remember_brush_radius)
 
 
 def add_layer(obj, name, parent="", group=False):
@@ -1225,6 +1260,9 @@ def refresh_saved_composites(_):
 
 def register():
     bpy.types.Object.skin_layers = PointerProperty(type=SkinWeightSettings)
+    bpy.app.handlers.load_pre.append(clear_brush_radii)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.append(restore_brush_radii)
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(clear_influence_cache)
     bpy.app.handlers.load_post.append(refresh_saved_composites)
@@ -1233,6 +1271,10 @@ def register():
 
 
 def unregister():
+    bpy.app.handlers.load_pre.remove(clear_brush_radii)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.remove(restore_brush_radii)
+    _brush_radii.clear()
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(clear_influence_cache)
     clear_influence_cache()

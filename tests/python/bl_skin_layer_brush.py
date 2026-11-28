@@ -170,14 +170,14 @@ with bpy.context.temp_override(area=area, region=region):
     sample = SimpleNamespace(sample_weight=True, poll=lambda ctx: True, cancel=lambda ctx: None)
     click = SimpleNamespace(type='LEFTMOUSE', value='PRESS', mouse_x=region.x + round(mouse.x),
                             mouse_y=region.y + round(mouse.y))
-    for value in (0., .375):
+    for value in (0., .375, 1.):
         if key in depth_mesh.attributes:
             depth_mesh.attributes.remove(depth_mesh.attributes[key])
         if value:
             skin.write_values(depth_mesh, key, np.full(len(points), value))
         c.view_layer.update()
         assert PAINT_OT_skin_pick.modal(sample, c, click) == {'FINISHED'}
-        assert abs(state.value - value) < 1e-5
+        assert state.value == value
 
     # A tiny surface brush hits the middle of a coarse triangle between its vertices.
     state.brush_area, state.radius, state.value, state.brush = 'SURFACE', 1, 1., 'HARD'

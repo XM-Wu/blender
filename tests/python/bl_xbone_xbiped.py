@@ -281,7 +281,8 @@ skin = {b["xbiped_legacy_name"]: b.parent["xbiped_legacy_name"] if b.parent else
 assert skin == {name: entry[0] for name, entry in reference.items()}
 assert {b.name for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" not in b} == {
     f"{support}_{side}" for side in "lr"
-    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "elbow_outer")}
+    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "elbow_outer",
+                    "hip_outward_tip", "hip_downward_tip", "hip_backward_tip", "hip_reverse_tip")}
 for comp in ("leg_L0", "leg_R0"):
     check_leg(rig, comp)
     check_bend_control(rig, comp)
@@ -405,16 +406,22 @@ def check_hip_support(rig, side):
     outward = (support.tail - support.head).normalized()
     assert outward.x * (1 if side == "L" else -1) > .99
     hip = pose[comp]
+    reverse = pose["hip_reverse_" + suffix]
+    parents = (support, lower, back, reverse)
+    tips = [pose[f"hip_{direction}_tip_{suffix}"] for direction in ("outward", "downward", "backward", "reverse")]
+    for parent, tip in zip(parents, tips):
+        assert tip.parent == parent and tip.bone.use_deform
+        assert abs(tip.bone.length / parent.bone.length - .15) < 1e-4
+        close(tip.bone.head_local, parent.bone.tail_local, "connected hip tip at rest")
     down = (pose["MCH.Curve." + comp + ".femoralPivot"].head - hip.head).normalized()
     axis = down.cross(outward).normalized()
     mesh = bpy.data.meshes.new("Outer hip skin")
-    mesh.from_pydata([support.bone.tail_local, lower.bone.tail_local, back.bone.tail_local], [], [])
+    mesh.from_pydata([b.bone.tail_local for b in (*parents, *tips)], [], [])
     obj = bpy.data.objects.new(mesh.name, mesh)
     bpy.context.collection.objects.link(obj)
     obj.matrix_world = rig.matrix_world
-    obj.vertex_groups.new(name=support.name).add([0], 1, 'REPLACE')
-    obj.vertex_groups.new(name=lower.name).add([1], 1, 'REPLACE')
-    obj.vertex_groups.new(name=back.name).add([2], 1, 'REPLACE')
+    for i, bone in enumerate((*parents, *tips)):
+        obj.vertex_groups.new(name=bone.name).add([i], 1, 'REPLACE')
     obj.modifiers.new("Bind", 'ARMATURE').object = rig
 
     def check_thigh_follow(scale):
@@ -422,7 +429,7 @@ def check_hip_support(rig, side):
         pelvis_delta = parent.matrix.to_quaternion() @ parent.bone.matrix_local.to_quaternion().inverted()
         thigh_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
-        for i, bone in enumerate((support, lower, back, reverse)):
+        for i, bone in enumerate(parents):
             rest_rot = bone.bone.matrix_local.to_quaternion()
             relative = rest_rot.inverted() @ pelvis_delta.inverted() @ thigh_delta @ rest_rot
             locked = ctl["hip_support_x_only"]
@@ -437,8 +444,11 @@ def check_hip_support(rig, side):
             expected = hip.head + orientation @ Vector((0, bone.bone.length * bone.scale.y, 0))
             close(bone.head, hip.head, "hip pivot")
             close(bone.tail, expected, "local X extension")
-            if i < len(vertices):
-                close(vertices[i].co, expected, "weighted skin follows local X")
+            close(vertices[i].co, expected, "weighted skin follows hip support")
+            tip = tips[i]
+            close(tip.head, expected, "tip follows parent tail")
+            close(tip.tail, expected + (bone.tail - bone.head) * .15, "tip inherits stretch once")
+            close(vertices[len(parents) + i].co, tip.tail, "weighted tip vertex")
         assert abs(lower.scale.y - scale) < 1e-4
 
     assert ctl["hip_support_x_only"]
@@ -446,7 +456,6 @@ def check_hip_support(rig, side):
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
     ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
     ctl["hip_backward_start"], ctl["hip_backward_full"], ctl["hip_backward_max_scale"] = 60., 135., 1.8
-    reverse = pose["hip_reverse_" + suffix]
     reverse_axis = (hip.bone.head_local - pose[comp + "_knee"].bone.head_local).normalized()
     close((reverse.bone.tail_local - reverse.bone.head_local).normalized(), reverse_axis, "reverse rest axis")
     for bone in (support, lower, back, reverse):
@@ -466,7 +475,7 @@ def check_hip_support(rig, side):
         check_thigh_follow(lower_scale)
         assert abs(reverse.scale.y - scale) < 1e-4
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
-        close(vertices[0].co, end.head, "outer hip skin")
+        close(vertices[len(parents)].co, end.head, "outer hip tip display endpoint")
         if angle == 97.5:
             assert bpy.ops.xbone.match_limb(control=ctl.name, mode='IK') == {'FINISHED'}
             update(rig)

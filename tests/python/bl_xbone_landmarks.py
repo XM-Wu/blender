@@ -150,7 +150,7 @@ rig = c.object
 c.view_layer.update()
 check_control_shapes(rig)
 check_neutral_skin(rig)
-assert sum(b.use_deform for b in rig.data.bones) == 118
+assert sum(b.use_deform for b in rig.data.bones) == 126
 assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
 for side in 'LR':
     ankle = rig.pose.bones[names['ankle.' + side]]

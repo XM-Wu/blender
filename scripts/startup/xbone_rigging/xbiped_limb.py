@@ -86,9 +86,12 @@ def create_hip_supports(arm, guide):
         for direction, axis in (("outward", outward), ("downward", fold_rest_axis), ("backward", -fold_rest_axis),
                                 ("reverse", -down.normalized())):
             support = support_bone(arm, f"hip_{direction}_{side}", start, start + axis * length, pelvis, "Skeleton", True)
-            # XBone draws between joint pivots; the endpoint also makes the driven length visible.
-            end = support_bone(arm, f"MCH.Hip{direction.title()}End.{side}", support.tail,
-                               support.tail + axis * length * .15, support, "Skeleton")
+            extension = axis * length * .15
+            tip_bone = support_bone(arm, f"hip_{direction}_tip_{side}", support.tail,
+                                    support.tail + extension, support, "Skeleton", True)
+            # XBone draws the short skin segment between the tip joint and this display endpoint.
+            end = support_bone(arm, f"MCH.Hip{direction.title()}End.{side}", tip_bone.tail,
+                               tip_bone.tail + extension * .15, tip_bone, "Skeleton")
             end.hide_select = True
             supports.append(("hip_" + direction, support.name))
         frame = support_bone(arm, "MCH.HipRest." + side, start, start + down, pelvis, "Mechanism")

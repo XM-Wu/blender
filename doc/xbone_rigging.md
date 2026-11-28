@@ -91,8 +91,10 @@ or `hip_backward_r` for the opposing **+Y** direction. The fourth support,
 `hip_reverse_l` or `hip_reverse_r`, points away from the knee at rest. All four
 start at the hip and are 12% of the fitted thigh length. In Pose Mode each support
 extracts the thigh's rotation about its own local X axis relative to the pelvis.
-Manual X rotation adds to that motion. Local Y and Z rotation are locked and
-constrained. The length driver still scales the bone along its local Y axis.
+Manual X rotation adds to that motion. **Rigging → Pose Controls → Left Leg / Right
+Leg → Hip Supports: Local X Only** switches all four supports on that side together.
+It defaults to on. Turn it off for full thigh rotation and free manual rotation.
+Both settings use the same stretch thresholds and local Y length driver.
 Under **Rigging → Pose Controls**, each leg and direction has its own **Stretch
 Start (°)**, **Full Stretch (°)** and **Max Stretch Scale**. The defaults are
 90°, 180° and 1.5×. For example, a range of 60° to 135°

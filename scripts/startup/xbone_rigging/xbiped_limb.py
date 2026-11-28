@@ -108,12 +108,18 @@ def configure_hip_supports(rig, bindings):
         sample.target_space = 'CUSTOM'
         sample.space_object, sample.space_subtarget = rig, frame
         control = pose["IK." + tip]
+        control["hip_support_x_only"] = True
+        control.id_properties_ui("hip_support_x_only").update(
+            default=True, description="Limit this leg's four hip supports to rotation about their own local X axes")
+        axis_switch = {"locked": (control, "hip_support_x_only")}
         angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
         for prefix, support in supports:
             copy_pose(pose[support], rig, hip, 'COPY_LOCATION')
             bone = pose[support]
             bone.rotation_mode = 'XYZ'
             bone.lock_rotation = (False, True, True)
+            for axis in (1, 2):
+                drive(bone, "lock_rotation", "locked", axis_switch, axis)
             follow = copy_pose(bone, rig, comp + "_0_jnt", 'TRANSFORM')
             follow.owner_space, follow.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
             follow.map_from = follow.map_to = 'ROTATION'
@@ -121,10 +127,16 @@ def configure_hip_supports(rig, bindings):
             follow.from_min_x_rot = follow.to_min_x_rot = -math.pi
             follow.from_max_x_rot = follow.to_max_x_rot = math.pi
             follow.mix_mode_rot = 'ADD'
+            drive(follow, "influence", "locked", axis_switch)
+            free = copy_pose(bone, rig, comp + "_0_jnt", 'COPY_ROTATION')
+            free.owner_space, free.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
+            free.mix_mode = 'BEFORE'
+            drive(free, "influence", "1-locked", axis_switch)
             limit = bone.constraints.new('LIMIT_ROTATION')
             limit.owner_space = 'LOCAL'
             limit.use_limit_y = limit.use_limit_z = True
             limit.use_transform_limit = True
+            drive(limit, "influence", "locked", axis_switch)
             driver = stretch_driver(pose[support], control, prefix, angle, 90., 180.)
             for axis in "XYZ":
                 var = driver.variables.new()

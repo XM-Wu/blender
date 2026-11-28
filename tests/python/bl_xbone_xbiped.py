@@ -298,6 +298,7 @@ rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_start"] = 45.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] = 110.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] = 2.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] = 1.8
+rig.pose.bones["IK.leg_R0_ankle"]["hip_support_x_only"] = False
 update(rig)
 saved = {n: rig.pose.bones[n].head.copy() for n in
          ("leg_L0_knee", "knee_l", "leg_R0_knee", "foot_r",
@@ -325,6 +326,8 @@ with tempfile.TemporaryDirectory() as directory:
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] == 110.
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] == 2.
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] == 1.8
+    assert not rig.pose.bones["IK.leg_R0_ankle"]["hip_support_x_only"]
+    assert not any(rig.pose.bones["hip_backward_r"].lock_rotation)
     assert rig.pose.bones["IK.leg_L0_ankle"]["maxstretch"] == 1.
     assert rig.pose.bones["IK.leg_R0_ankle"]["maxstretch"] == 1.25
     assert abs(rig.pose.bones["FK.leg_L0_knee_bend"].rotation_euler.x-math.radians(120)) < .0001
@@ -422,10 +425,15 @@ def check_hip_support(rig, side):
         for i, bone in enumerate((support, lower, back, reverse)):
             rest_rot = bone.bone.matrix_local.to_quaternion()
             relative = rest_rot.inverted() @ pelvis_delta.inverted() @ thigh_delta @ rest_rot
-            angle = relative.to_swing_twist('X')[1] + bone.rotation_euler.x
-            orientation = pelvis_delta @ rest_rot @ Quaternion((1, 0, 0), angle)
+            locked = ctl["hip_support_x_only"]
+            if locked:
+                angle = relative.to_swing_twist('X')[1] + bone.rotation_euler.x
+                local = Quaternion((1, 0, 0), angle)
+            else:
+                local = relative @ bone.rotation_euler.to_quaternion()
+            orientation = pelvis_delta @ rest_rot @ local
             assert abs(orientation.dot(bone.matrix.to_quaternion())) > .99999, bone.name
-            assert tuple(bone.lock_rotation) == (False, True, True)
+            assert tuple(bone.lock_rotation) == (False, locked, locked)
             expected = hip.head + orientation @ Vector((0, bone.bone.length * bone.scale.y, 0))
             close(bone.head, hip.head, "hip pivot")
             close(bone.tail, expected, "local X extension")
@@ -433,6 +441,7 @@ def check_hip_support(rig, side):
                 close(vertices[i].co, expected, "weighted skin follows local X")
         assert abs(lower.scale.y - scale) < 1e-4
 
+    assert ctl["hip_support_x_only"]
     assert ctl["hip_outward_start"] == 90. and ctl["hip_outward_full"] == 180.
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
     ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
@@ -465,6 +474,11 @@ def check_hip_support(rig, side):
             assert abs(lower.scale.y - lower_scale) < 1e-4
             assert abs(back.scale.y - 1.4) < 1e-4
             check_thigh_follow(lower_scale)
+            ctl["hip_support_x_only"] = False
+            update(rig)
+            check_thigh_follow(lower_scale)
+            assert tuple(opposite.lock_rotation) == (False, True, True)
+            ctl["hip_support_x_only"] = True
             ctl["hip_downward_max_scale"] = 1.
             update(rig)
             assert abs(lower.scale.y - 1) < 1e-4 and abs(support.scale.y - scale) < 1e-4
@@ -502,6 +516,10 @@ def check_hip_support(rig, side):
         bone.rotation_euler = (.24, -.21, .17)
     update(rig)
     check_thigh_follow(1.)
+    ctl["hip_support_x_only"] = False
+    update(rig)
+    check_thigh_follow(1.)
+    ctl["hip_support_x_only"] = True
     for bone in (support, lower, back, reverse):
         bone.rotation_euler = (0, 0, 0)
     fk.matrix = rest_fk

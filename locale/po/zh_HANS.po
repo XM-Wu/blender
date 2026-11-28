@@ -27860,6 +27860,14 @@ msgid "Mirrored %d matched vertices; %d unmatched"
 msgstr "已镜像 %d 个配对顶点，%d 个顶点未匹配"
 
 
+msgid "Hip Supports: Local X Only"
+msgstr "髋部辅助骨仅绕局部 X 轴"
+
+
+msgid "Limit this leg's four hip supports to rotation about their own local X axes"
+msgstr "将本侧四根髋部辅助骨的跟转和手动旋转限制在各自的局部 X 轴"
+
+
 msgid "Outward Hip Support"
 msgstr "臀外侧辅助骨"
 

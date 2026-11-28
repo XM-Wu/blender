@@ -24,6 +24,35 @@ def _window_area(window, area_type):
     return area
 
 
+def outliner_reorder_referenced_object():
+    """Expanding references after a reorder must preserve collection row indices."""
+    import bpy
+    _e, t, window = ui.test_window()
+    area = _window_area(window, 'OUTLINER')
+    area.spaces.active.sort_method = 'CUSTOM'
+    collection = bpy.data.collections.new("Actor")
+    bpy.context.scene.collection.children.link(collection)
+    guide = bpy.data.objects.new("Guide", bpy.data.armatures.new("Guide"))
+    rig = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
+    mesh = bpy.data.objects.new("Body", bpy.data.meshes.new("Body"))
+    for obj in (guide, rig, mesh):
+        collection.objects.link(obj)
+    mesh.modifiers.new("Armature", 'ARMATURE').object = rig
+    guide.driver_add("scale", 0).driver.variables.new().targets[0].id = rig
+    yield
+
+    rows = collection.collection_objects
+    order = [collection.objects.find(obj.name) for obj in (mesh, guide, rig)]
+    for i, row in enumerate(order):
+        rows[row].sort_index = i
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    for _ in range(8):
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            bpy.ops.outliner.show_one_level(open=True)
+        yield
+    t.assertEqual([rows[i].sort_index for i in order], [0, 1, 2])
+
+
 # ---------------------------------------------------------------------------
 #
 #    VIEW3D_OT_drop_world has an exec path that does not depend on

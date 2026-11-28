@@ -2000,6 +2000,7 @@ if(WITH_UI_TESTS)
     test_drag_interactions.uv_editor_drag
     test_drag_interactions.image_editor_pan
     test_drop_interactions.view3d_drop_world
+    test_drop_interactions.outliner_reorder_referenced_object
     test_drop_interactions.view3d_drop_world_session_uid
     test_drop_interactions.view3d_drop_world_cancel
     test_drop_interactions.ui_drop_material_slot

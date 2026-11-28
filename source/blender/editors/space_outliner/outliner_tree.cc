@@ -357,63 +357,11 @@ struct OutlinerSortMaps {
   Map<Object *, CollectionObject *> object_to_any_cob_map;
 };
 
-static int get_sort_index(const tTreeSort &x,
-                          const OutlinerSortMaps &sort_maps,
-                          const Map<Collection *, CollectionChild *> &collection_map,
-                          Collection *collection,
-                          const bool is_parented_object)
+/* A modifier or driver can display a link to an object (TSE_LINKED_OB). Its position
+ * in that subtree is unrelated to the object's position in the scene hierarchy. */
+static bool is_object_row(const TreeElement &te)
 {
-  if (x.idcode == ID_OB) {
-    Object *ob = reinterpret_cast<Object *>(x.id);
-    CollectionObject *cob = sort_maps.collection_and_object_to_cob_map.lookup_default(
-        {collection, ob}, nullptr);
-    if (cob == nullptr) {
-      cob = sort_maps.object_to_any_cob_map.lookup_default(ob, nullptr);
-    }
-    if (cob) {
-      int sort_idx = is_parented_object ? cob->parented_sort_index : cob->sort_index;
-      if (sort_idx >= 0) {
-        return sort_idx;
-      }
-    }
-  }
-  else {
-    Collection *child_col = outliner_collection_from_tree_element(x.te);
-    if (child_col != nullptr) {
-      CollectionChild *cc = collection_map.lookup_default(child_col, nullptr);
-      if (cc && cc->sort_index >= 0) {
-        return cc->sort_index;
-      }
-    }
-  }
-  return INT_MAX;
-}
-/* Sort object/collection entries in a parent collection by their `sort_index`,
- * using natural-name order only as a tie-breaker. Non-object/non-collection entries
- * keep their existing relative order. */
-static bool treesort_custom(const tTreeSort &x1,
-                            const tTreeSort &x2,
-                            const OutlinerSortMaps &sort_maps,
-                            const Map<Collection *, CollectionChild *> &collection_child_map,
-                            Collection *collection,
-                            const bool is_parented_object)
-{
-  const bool x1_valid = (x1.idcode == ID_OB) || outliner_is_collection_tree_element(x1.te);
-  const bool x2_valid = (x2.idcode == ID_OB) || outliner_is_collection_tree_element(x2.te);
-
-  if (!x1_valid || !x2_valid) {
-    return false;
-  }
-
-  int x1_sort_index = get_sort_index(
-      x1, sort_maps, collection_child_map, collection, is_parented_object);
-  int x2_sort_index = get_sort_index(
-      x2, sort_maps, collection_child_map, collection, is_parented_object);
-  if (x1_sort_index == x2_sort_index) {
-    return treesort_alpha_ob(x1, x2);
-  }
-
-  return x1_sort_index < x2_sort_index;
+  return TREESTORE(&te)->type == TSE_SOME_ID && te.idcode == ID_OB;
 }
 
 /* this is nice option for later? doesn't look too useful... */
@@ -544,110 +492,86 @@ static void outliner_sort(ListBaseT<TreeElement> *lb)
   }
 }
 
-static void outliner_sort_custom(Main *bmain,
-                                 Scene *scene,
-                                 ListBaseT<TreeElement> *lb,
-                                 const OutlinerSortMaps &sort_maps)
+static void outliner_sort_custom(ListBaseT<TreeElement> *lb, const OutlinerSortMaps &sort_maps)
 {
-  TreeElement *last_te = lb->last();
-  if (last_te == nullptr) {
+  TreeElement *first = lb->first();
+  if (!first) {
     return;
   }
 
-  Collection *collection = nullptr;
-  bool is_parented_object = false;
-  if (last_te->parent != nullptr) {
-    collection = outliner_collection_from_tree_element(last_te->parent);
-    if (collection == nullptr) {
-      for (TreeElement *te_parent = last_te->parent; te_parent != nullptr;
-           te_parent = te_parent->parent)
-      {
-        collection = outliner_collection_from_tree_element(te_parent);
-        if (collection != nullptr) {
-          break;
-        }
-      }
-      if (last_te->parent->idcode == ID_OB) {
-        is_parented_object = true;
+  TreeElement *parent = first->parent;
+  const bool parented = parent && is_object_row(*parent);
+  Collection *collection = parent ? outliner_collection_from_tree_element(parent) : nullptr;
+  if (parented) {
+    for (TreeElement *ancestor = parent->parent; ancestor; ancestor = ancestor->parent) {
+      collection = outliner_collection_from_tree_element(ancestor);
+      if (collection) {
+        break;
       }
     }
   }
 
-  Map<Collection *, CollectionChild *> collection_child_map;
-  if (collection != nullptr) {
-    int totelem = lb->count();
-
-    if (totelem >= 1) {
-      Vector<tTreeSort> tear_vec(totelem);
-      tTreeSort *tear = tear_vec.data();
-      tTreeSort *tp = tear;
-
-      for (TreeElement &te : *lb) {
-        TreeStoreElem *tselem = TREESTORE(&te);
-        tp->te = &te;
-        tp->name = te.name;
-        tp->idcode = te.idcode;
-        tp->id = tselem->id;
-
-        if (outliner_is_collection_tree_element(&te)) {
-          Collection *child_col = outliner_collection_from_tree_element(&te);
-          if (child_col != nullptr) {
-            CollectionChild *cc = BKE_collection_child_find(collection, child_col);
-            if (cc != nullptr) {
-              collection_child_map.add_new(child_col, cc);
-            }
-          }
+  if (collection) {
+    struct SortItem {
+      tTreeSort tree;
+      int *index;
+    };
+    Vector<SortItem> items;
+    Vector<TreeElement *> rows;
+    int last_index = -1;
+    for (TreeElement &te : *lb) {
+      int *index = nullptr;
+      if (is_object_row(te)) {
+        Object *ob = id_cast<Object *>(TREESTORE(&te)->id);
+        CollectionObject *cob = sort_maps.collection_and_object_to_cob_map.lookup_default(
+            {collection, ob}, nullptr);
+        if (!cob && parented) {
+          cob = sort_maps.object_to_any_cob_map.lookup_default(ob, nullptr);
         }
-        tp++;
-      }
-
-      auto treesort_custom_fn =
-          [&sort_maps, &collection_child_map, collection, is_parented_object](const tTreeSort &a,
-                                                                              const tTreeSort &b) {
-            return treesort_custom(
-                a, b, sort_maps, collection_child_map, collection, is_parented_object);
-          };
-
-      std::stable_sort(tear, tear + totelem, treesort_custom_fn);
-      int index = 0;
-      for (tTreeSort element : tear_vec) {
-        if (element.idcode == ID_OB) {
-          Object *ob = reinterpret_cast<Object *>(element.id);
-          CollectionObject *cob = sort_maps.collection_and_object_to_cob_map.lookup_default(
-              {collection, ob}, nullptr);
-          if (cob == nullptr) {
-            cob = sort_maps.object_to_any_cob_map.lookup_default(ob, nullptr);
-          }
-          if (cob != nullptr) {
-            if (is_parented_object) {
-              cob->parented_sort_index = index++;
-            }
-            else {
-              cob->sort_index = index++;
-            }
-          }
-        }
-        else {
-          Collection *child_col = outliner_collection_from_tree_element(element.te);
-          if (child_col != nullptr) {
-            CollectionChild *cc = collection_child_map.lookup_default(child_col, nullptr);
-            if (cc != nullptr) {
-              cc->sort_index = index++;
-            }
-          }
+        if (cob) {
+          index = parented ? &cob->parented_sort_index : &cob->sort_index;
         }
       }
+      else if (!parented && outliner_is_collection_tree_element(&te)) {
+        if (CollectionChild *child = BKE_collection_child_find(
+                collection, outliner_collection_from_tree_element(&te)))
+        {
+          index = &child->sort_index;
+        }
+      }
+      if (index) {
+        items.append({{&te, TREESTORE(&te)->id, te.name, te.idcode}, index});
+        last_index = std::max(last_index, *index);
+      }
+      /* Leave non-hierarchy rows, such as armature data, in their original slots. */
+      rows.append(index ? nullptr : &te);
+    }
 
+    if (!items.is_empty()) {
+      std::stable_sort(items.begin(), items.end(), [](const SortItem &a, const SortItem &b) {
+        const int a_index = *a.index >= 0 ? *a.index : INT_MAX;
+        const int b_index = *b.index >= 0 ? *b.index : INT_MAX;
+        return a_index == b_index ? treesort_alpha_ob(a.tree, b.tree) : a_index < b_index;
+      });
       lb->clear_no_delete();
-      tp = tear;
-      for (int i = 0; i < totelem; i++, tp++) {
-        BLI_addtail(lb, tp->te);
+      int i = 0;
+      for (TreeElement *row : rows) {
+        if (!row) {
+          const SortItem &item = items[i++];
+          row = item.tree.te;
+          /* Initialize new rows after existing ones. A redraw (possibly from a filtered
+           * view layer) must never renumber an order explicitly stored by drag and drop. */
+          if (*item.index < 0 && last_index < INT_MAX) {
+            *item.index = ++last_index;
+          }
+        }
+        BLI_addtail(lb, row);
       }
     }
   }
 
-  for (TreeElement &te_iter : *lb) {
-    outliner_sort_custom(bmain, scene, &te_iter.subtree, sort_maps);
+  for (TreeElement &te : *lb) {
+    outliner_sort_custom(&te.subtree, sort_maps);
   }
 }
 
@@ -661,14 +585,14 @@ static void map_all_objects_to_collection(Collection *collection, OutlinerSortMa
     map_all_objects_to_collection(child.collection, sort_maps);
   }
 }
-static void outliner_sort_custom(Main *bmain, Scene *scene, ListBaseT<TreeElement> *lb)
+static void outliner_sort_custom(Scene *scene, ListBaseT<TreeElement> *lb)
 {
   OutlinerSortMaps sort_maps;
   if (scene != nullptr) {
     map_all_objects_to_collection(scene->master_collection, sort_maps);
   }
 
-  outliner_sort_custom(bmain, scene, lb, sort_maps);
+  outliner_sort_custom(lb, sort_maps);
 }
 /** \} */
 
@@ -1262,7 +1186,7 @@ void outliner_build_tree(Main *mainvar,
       break;
 
     case SO_SORT_CUSTOM:
-      outliner_sort_custom(mainvar, scene, &space_outliner->runtime->tree);
+      outliner_sort_custom(scene, &space_outliner->runtime->tree);
       break;
 
     case SO_SORT_NONE:

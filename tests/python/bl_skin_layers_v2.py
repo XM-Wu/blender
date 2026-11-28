@@ -57,20 +57,20 @@ def run():
     assert rig.data.bones.active.name == 'Arm.R' and rig.pose.bones['Arm.R'].select
     assert bpy.context.active_object == obj
     state.value, state.strength = 1, 1
-    # A partially painted upper influence still owns the vertex at full mask and opacity.
+    # Maya 2027 ngSkinTools: a partially painted upper layer transmits its remainder.
     skin.SkinBrush(obj).paint(np.array([0, 1, 2]), np.array([0., .5, 1.]), 'REPLACE')
     for compose in (False, True):
         if compose:
             skin.composite(obj)
-        np.testing.assert_allclose(result('Arm.L'), [1, 0, 0])
-        np.testing.assert_allclose(result('Arm.R'), [0, 1, 1])
-    # Two influences in one layer retain their ratio, independently of the lower bone.
+        np.testing.assert_allclose(result('Arm.L'), [1, .5, 0])
+        np.testing.assert_allclose(result('Arm.R'), [0, .5, 1])
+    # A and B sum to .4 on top. The other .6 comes from A in the base.
     prefix = skin.layer_key(state, layer()) + "_"
     skin.write_values(obj.data, prefix + str(left), [.1, .1, .1])
     skin.write_values(obj.data, prefix + str(right), [.3, .3, .3])
     skin.composite(obj)
-    np.testing.assert_allclose(result('Arm.L'), .25)
-    np.testing.assert_allclose(result('Arm.R'), .75)
+    np.testing.assert_allclose(result('Arm.L'), .7)
+    np.testing.assert_allclose(result('Arm.R'), .3)
     flood()
     assert skin.used_channels(obj, layer()) == {right}
     edit(action='CHILD')
@@ -81,13 +81,13 @@ def run():
     flood()
     select(group)
     layer().opacity = 0.5
-    np.testing.assert_allclose(result('Arm.L'), 1)
-    np.testing.assert_allclose(result('Arm.R'), 0)
+    np.testing.assert_allclose(result('Arm.L'), .75)
+    np.testing.assert_allclose(result('Arm.R'), .25)
     assert skin.used_channels(obj, layer()) == {right, left}
     state.value = 0.5
     flood()  # The group brush writes its shared mask.
-    np.testing.assert_allclose(result('Arm.L'), 1)
-    np.testing.assert_allclose(result('Arm.R'), 0)
+    np.testing.assert_allclose(result('Arm.L'), .875)
+    np.testing.assert_allclose(result('Arm.R'), .125)
     select(child)
     state.value = 0
     flood()
@@ -235,7 +235,7 @@ def check_bone_weight_tools():
         bpy.context.view_layer.update()
         return obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co.x
 
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
     assert abs(x() - 1) < 1e-5
     np.testing.assert_array_equal(skin.read_values(obj.data, current() + str(right)), raw)
@@ -253,14 +253,14 @@ def check_bone_weight_tools():
     assert current() + str(left) not in obj.data.attributes
     np.testing.assert_array_equal(skin.read_values(obj.data, skin.layer_key(state, state.layers[0]) + "_" + str(left)), 1)
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     ops.skin_influence(bone="Arm.R")
     assert edit(action='DELETE') == {'FINISHED'}
     assert abs(x() - 1) < 1e-5
     ops.skin_layer_edit(action='ADD')
     assert edit(action='PASTE') == {'FINISHED'}
     np.testing.assert_array_equal(skin.read_values(obj.data, current() + str(right)), raw)
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
     name = obj.name
     with tempfile.TemporaryDirectory() as temp:
@@ -269,9 +269,84 @@ def check_bone_weight_tools():
         bpy.ops.wm.open_mainfile(filepath=path)
         obj = bpy.data.objects[name]
         assert skin.muted_channels(obj) == {right} and abs(x() - 1) < 1e-5
-        assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'} and abs(x() - 2) < 1e-5
+        assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'} and abs(x() - 1.2) < 1e-5
+
+
+def check_ng_layer_mix():
+    """Reference vectors from Maya 2027 ngSkinTools, read back from its skinCluster."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, rig = setup_mesh()
+    state = obj.skin_layers
+    left = obj.vertex_groups["Arm.L"].skin_channel
+    bpy.ops.paint.skin_influence(bone="Arm.R")
+    right = state.influence
+    base = state.layers[0]
+    group = skin.add_layer(obj, "Folder", group=True)
+    top = skin.add_layer(obj, "Top", parent=group.key)
+    key = skin.layer_key(state, top) + "_"
+    rig.pose.bones["Arm.R"].location.x = 1
+    ids = np.arange(3)
+
+    def read_result():
+        return skin.read_values(obj.data, state.prefix + "_r" + str(right))
+
+    # A unit translation measures the actual contribution of R at each vertex.
+    def check(expected):
+        np.testing.assert_allclose(read_result(), expected, atol=1e-7)
+        for dq in (False, True):
+            obj.modifiers[0].use_deform_preserve_volume = dq
+            bpy.context.view_layer.update()
+            posed = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            displacement = [p.co.x - v.co.x for p, v in zip(posed.vertices, obj.data.vertices)]
+            np.testing.assert_allclose(displacement, expected, atol=3e-7)
+
+    amounts = np.array([0, .005, .2], dtype=np.float32)
+    state.value = 1
+    skin.SkinBrush(obj).paint(ids, amounts, 'REPLACE')
+    check(amounts)
+    skin.composite(obj)
+    check(amounts)
+    # Painting a different bone can reduce an existing influence, but only
+    # by the amount required to fit into the remaining layer capacity.
+    state.influence = left
+    state.value = .95
+    skin.SkinBrush(obj).paint(ids, 1., 'REPLACE')
+    check(np.minimum(amounts, .05))
+    np.testing.assert_allclose(skin.read_values(obj.data, key + str(left)), .95)
+    state.value = 0
+    skin.SkinBrush(obj).paint(ids, 1., 'REPLACE')
+    check(np.minimum(amounts, .05))
+    skin.write_values(obj.data, key + str(right), amounts)
+    skin.composite(obj)
+    top.opacity = .4
+    skin.write_values(obj.data, key + "mask", np.full(3, .5))
+    skin.composite(obj)
+    check(amounts * .2)
+    skin.write_values(obj.data, skin.layer_key(state, group) + "_mask", np.full(3, .5))
+    group.opacity = .6
+    check(amounts * .06)
+    base.enabled = False
+    check(amounts * .06)
+    np.testing.assert_array_equal(skin.read_values(obj.data, state.prefix + "_r" + str(left)), 0)
+    group.enabled = False
+    check(0)
+    # A pre-change file can contain stale full-coverage results. Reload must
+    # recompute them from the authored layers even outside Weight Paint Mode.
+    group.enabled = True
+    obj["_skin_mix_version"] = 1
+    skin.write_values(obj.data, state.prefix + "_r" + str(right), np.ones(3))
+    name = obj.name
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "legacy.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        obj = bpy.data.objects[name]
+        state = obj.skin_layers
+        assert obj["_skin_mix_version"] == 2
+        check(amounts * .06)
 
 
 if __name__ == "__main__":
     run()
     check_bone_weight_tools()
+    check_ng_layer_mix()

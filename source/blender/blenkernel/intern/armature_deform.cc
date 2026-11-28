@@ -457,12 +457,22 @@ static void armature_vert_task_with_mixer(const ArmatureDeformParams &params,
   }
 
   /* TODO Actually should be EPSILON? Weight values and contrib can be like 10e-39 small. */
-  constexpr float contrib_threshold = 0.0001f;
+  const bool layered = params.use_layer_channels && deformed;
+  const float contrib_threshold = layered ? FLT_MIN : 0.0001f;
   if (contrib > contrib_threshold) {
     float3 delta_co;
     float3x3 local_deform_mat;
     mixer.finalize(co, contrib, armature_weight, delta_co, local_deform_mat);
 
+    /* A partially covered layered stack leaves the remaining fraction in the incoming pose.
+     * Native vertex groups retain their usual normalization. */
+    if (layered && contrib < 1.0f) {
+      delta_co *= contrib;
+      if (full_deform) {
+        const float3x3 identity = float3x3::identity();
+        local_deform_mat = identity + (local_deform_mat - identity) * contrib;
+      }
+    }
     co += delta_co;
     if (full_deform) {
       float3x3 &deform_mat = (*params.vert_deform_mats)[i];

@@ -83,14 +83,14 @@ def update_preview(self, context):
 
 
 def layer_contribution(weights, mix, group_coverage=None):
-    """Authored weights define relative influence within a layer; its mask controls blending."""
+    """Unpainted weight is transparent. Mask and opacity attenuate the entire contribution."""
     if group_coverage is not None:
         # The child stack already contains its coverage-weighted contribution.
         return {j: w * mix for j, w in weights.items()}, 1 - mix * group_coverage
     total = sum(weights.values())
-    painted = total > 0
-    divisor = np.where(painted, total, 1.0)
-    return {j: (w / divisor) * mix for j, w in weights.items()}, 1 - mix * painted
+    # Brush edits already cap the total at one. Only scale down overfull imported data.
+    factor = mix / np.maximum(1.0, total)
+    return {j: w * factor for j, w in weights.items()}, 1 - mix * np.minimum(1.0, total)
 
 
 def compose_stack(obj, layers, joint_ids):
@@ -141,7 +141,7 @@ def composite(obj):
                 mesh.attributes.remove(mesh.attributes[key])
     for j, values in results.items():
         write_values(mesh, result_prefix + str(j), values)
-    obj["_skin_mix_version"] = 1
+    obj["_skin_mix_version"] = 2
     update_preview(state, None)
     mesh.update()
 
@@ -403,7 +403,7 @@ def duplicate_subtree(obj, item, parent):
 
 def merge_down(obj, lower, upper):
     state = obj.skin_layers
-    values, trans = compose_stack(obj, [lower, upper], {g.skin_channel for g in channels(obj)})
+    values, _ = compose_stack(obj, [lower, upper], {g.skin_channel for g in channels(obj)})
     name, parent = lower.name, lower.parent_key
     peers = [item.key for item in children(state, parent)]
     rank = peers.index(upper.key)
@@ -413,12 +413,9 @@ def merge_down(obj, lower, upper):
     remove_subtree(obj, state.layers[layer_index(state, upper_key)])
     merged = add_layer(obj, name, parent)
     prefix = layer_key(state, merged) + "_"
-    # Preserve the merged stack's effective coverage independently of bone ratios.
-    coverage = 1 - trans
-    mask = np.where(coverage > 0, coverage, 1.0)
-    write_values(obj.data, prefix + "mask", mask)
+    # The sum of the merged contributions already encodes their coverage.
     for channel, weight in values.items():
-        write_values(obj.data, prefix + str(channel), weight / mask)
+        write_values(obj.data, prefix + str(channel), weight)
     if next_key:
         destination = layer_index(state, next_key)
         state.layers.move(len(state.layers) - 1, destination)
@@ -1083,7 +1080,7 @@ def refresh_saved_composites(_):
     # The modifier reads serialized result attributes directly, even in Object Mode.
     for obj in bpy.data.objects:
         if (obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and
-                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 1 and
+                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 2 and
                 rig_modifier(obj) and not topology_error(obj)):
             composite(obj)
 

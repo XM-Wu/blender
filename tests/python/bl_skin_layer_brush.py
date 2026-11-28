@@ -72,12 +72,13 @@ with bpy.context.temp_override(area=area, region=region):
     unpaired = stroke()
     assert unpaired.mirror_pair is None
     assert "Branch.R" not in obj.vertex_groups
-    assert skin.read_values(mesh, state.prefix + "_r" + str(state.influence))[idx] == 1.0
+    painted = unpaired.weights[unpaired.active][idx]
+    np.testing.assert_allclose(skin.read_values(mesh, state.prefix + "_r" + str(state.influence))[idx], painted)
     movable = rig.pose.bones["Branch.L"]
     movable.location.z = .12
     c.view_layer.update()
     posed = obj.matrix_world @ obj.evaluated_get(dg).data.vertices[idx].co
-    assert abs((posed - world).length - .12) < .001
+    assert abs((posed - world).length - .12 * painted) < .001
     movable.location.z = 0
     c.view_layer.update()
     assert bpy.ops.paint.skin_layer_edit(action='ADD') == {'FINISHED'}

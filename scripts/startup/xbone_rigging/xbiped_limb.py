@@ -50,14 +50,15 @@ def set_limb_defaults(guide):
 
 
 def create_hip_supports(arm, guide):
-    """Build outward and downward hip skin branches in the character's pelvis frame."""
+    """Build the lateral hip support and the thigh-following gluteal-fold support."""
     legs = {b["ik_limb"]: b for b in guide.data.bones if b.get("ik_limb") in {"leg_L0", "leg_R0"}}
     hips = {comp: tip.parent.parent for comp, tip in legs.items()}
     lateral = (hips["leg_L0"].head_local - hips["leg_R0"].head_local).normalized()
     if not lateral.length_squared:
         lateral = Vector((1, 0, 0))
-    spine = {b["biped_locator"]: b for b in guide.data.bones if "biped_locator" in b}
-    downward = (spine["spine_C0"].head_local - spine["spine_C0_eff"].head_local).normalized()
+    # "downward" names the support's role in the lifted pose. Both sides start
+    # along armature-local -Y and inherit the corresponding thigh's rotation.
+    fold_rest_axis = Vector((0, -1, 0))
     edit = arm.edit_bones
     pelvis = edit["spine_C0_0_jnt"]
     bindings = []
@@ -79,7 +80,7 @@ def create_hip_supports(arm, guide):
         length = .18 * down.length
         start = hip.head_local
         supports = []
-        for direction, axis in (("outward", outward), ("downward", downward)):
+        for direction, axis in (("outward", outward), ("downward", fold_rest_axis)):
             support = joint(f"hip_{direction}_{side}", start, start + axis * length, pelvis, "Skeleton", True)
             # XBone draws between joint pivots; the endpoint also makes the driven length visible.
             end = joint(f"MCH.Hip{direction.title()}End.{side}", support.tail, support.tail + axis * length * .15,

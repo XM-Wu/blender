@@ -385,8 +385,10 @@ def check_hip_support(rig, side):
     lower = pose["hip_downward_" + suffix]
     lower_end = pose["MCH.HipDownwardEnd." + suffix]
     thigh = pose["thigh_" + suffix]
-    downward = (lower.tail - lower.head).normalized()
-    assert downward.z < -.95 and lower.parent.name == "pelvis" and not lower_end.bone.use_deform
+    fold_rest_axis = Vector((0, -1, 0))
+    close((lower.bone.tail_local - lower.bone.head_local).normalized(), fold_rest_axis, "fold rest axis")
+    close((lower.tail - lower.head).normalized(), fold_rest_axis, "neutral fold direction")
+    assert lower.parent.name == "pelvis" and not lower_end.bone.use_deform
     opposite = pose["hip_outward_" + ("r" if side == "L" else "l")]
     assert support.parent.name == "pelvis" and not end.bone.use_deform
     rest_length = support.bone.length
@@ -406,7 +408,7 @@ def check_hip_support(rig, side):
 
     def check_thigh_follow(scale):
         rotation_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
-        expected = hip.head + rotation_delta @ downward * (lower.bone.length * scale)
+        expected = hip.head + rotation_delta @ fold_rest_axis * (lower.bone.length * scale)
         close(lower.head, hip.head, "downward support hip pivot")
         close(lower_end.head, expected, "downward extension in posed thigh frame")
         orientation = rotation_delta @ lower.bone.matrix_local.to_quaternion()
@@ -454,6 +456,13 @@ def check_hip_support(rig, side):
             ctl["hip_outward_full"] = 135.
             ctl["hip_outward_max_scale"] = 1.5
             assert bpy.ops.xbone.match_limb(control=ctl.name, mode='FK') == {'FINISHED'}
+    # A quarter turn about armature X carries the rest -Y shaft toward -Z.
+    frame = Matrix.Rotation(math.radians(90), 4, 'X') @ rest_fk
+    frame.translation = rest_fk.translation
+    fk.matrix = frame
+    update(rig)
+    assert (lower.tail - lower.head).normalized().z < -.95
+    check_thigh_follow(lower.scale.y)
     # Axial twist and moving the entire character must not activate a hip support.
     frame = Matrix.Rotation(math.radians(150), 4, down) @ rest_fk
     frame.translation = rest_fk.translation

@@ -15,6 +15,8 @@ from . import biped_display
 BASE_TRAVEL = 0.035  # fraction of lower segment length at unit gain
 MAX_GAIN = 4
 PROFILE = "smoothstep(-0.5,0.906307787,-c)"  # cosine of flexion, 60 to 155 degrees
+BEND_POLE_LIMIT = 8.0
+BEND_BISECTOR_FULL = 15.0
 
 
 @dataclass(frozen=True)
@@ -154,11 +156,17 @@ def create_bend_supports(arm, guide):
         prefix = spec.joint + "_outer"
         side = comp[-2].lower()
         outer = u - v
-        if outer.length < .001:
+        if u.dot(v) >= math.cos(math.radians(BEND_POLE_LIMIT)):
+            # Near extension the geometric bend plane is ill-conditioned. Use
+            # the authored pole projected perpendicular to the limb's mid-axis.
+            along = (u + v).normalized()
             pole = arm.edit_bones["Pole." + mid.name].head - pivot
-            outer = pole - u * pole.dot(u)
-            if outer.length < 1e-6:
-                outer = u.orthogonal()
+            outer = pole - along * pole.dot(along)
+            if outer.length <= ray_length * 1e-6:
+                facing = Vector((0, -1 if spec == KNEE else 1, 0))
+                outer = facing - along * facing.dot(along)
+                if outer.length < 1e-6:
+                    outer = along.orthogonal()
         outer.normalize()
         parent = arm.edit_bones[comp + "_0_jnt"]
         support = support_bone(arm, prefix + "_" + side, pivot, pivot + outer * length, parent, "Skeleton", True)
@@ -222,8 +230,7 @@ def configure_bend_supports(rig, bindings):
         aim = copy_pose(support, rig, target, 'DAMPED_TRACK')
         aim.track_axis = 'TRACK_Y'
         inputs = {"bend": (delta, "bend_degrees")}
-        # A straight joint has no unique bisector; smoothly use its inherited rest direction.
-        drive(aim, "influence", "smoothstep(0.01,0.1,bend)", inputs)
+        drive(aim, "influence", f"smoothstep({BEND_POLE_LIMIT},{BEND_BISECTOR_FULL},bend)", inputs)
         stretch_driver(support, pose["IK." + tip], spec.joint + "_outer", "bend", 60., 150., inputs)
     return bind_points
 

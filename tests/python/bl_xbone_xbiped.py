@@ -526,13 +526,17 @@ def check_bisector(rig, comp, kind, tip_name, pivot):
         a, b = segments()
         assert abs(math.degrees(a.angle(b)) - angle) < .15
         assert abs(support.scale.y - length_ratio) < .002
+        if angle <= 8:
+            assert support.constraints[-1].influence < 1e-5
+        elif angle == 11.5:
+            assert abs(support.constraints[-1].influence - .5) < .002
         close(support.head, (proximal.head + mid.head) * .5, "bend center", .0003)
-        if angle > 1:
+        if angle >= 15:
             assert (support.tail - support.head).normalized().dot((a - b).normalized()) > .999
         close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co,
               support.tail, "weighted outer bend", .0003)
 
-    for angle, ratio in ((0, 1), (60, 1), (105, 1.5), (150, 2), (30, 1)):
+    for angle, ratio in ((0, 1), (4, 1), (8, 1), (11.5, 1), (15, 1), (60, 1), (105, 1.5), (150, 2), (30, 1)):
         frame = Matrix.Rotation(math.radians(angle) - u.angle(v), 4, axis) @ rest
         frame.translation = rest.translation
         fk.matrix = frame
@@ -558,3 +562,33 @@ for side in "LR":
     check_bisector(rig, "arm_" + side + "0", "elbow", "wrist", "humeral")
 assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
 print("XBiped lateral hip supports: thresholds, actual skin deformation, IK/FK and independent gains passed")
+
+# A fitted guide can have a tiny sideways offset even with a forward knee pole
+# or a backward elbow pole. The near-straight bisector alone would point sideways.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.xbone.biped_guide(template='xbiped')
+guide = bpy.context.object
+bpy.ops.object.mode_set(mode='EDIT')
+edit = guide.data.edit_bones
+limbs = [(f"{kind}_{s}0", mid, end) for s in "LR"
+         for kind, mid, end in (("leg", "knee", "ankle"), ("arm", "elbow", "wrist"))]
+for comp, mid, end in limbs:
+    a, b, c = (edit[n].head.copy() for n in (comp, comp + "_" + mid, comp + "_" + end))
+    along = (c - a).normalized()
+    lateral = along.cross(b - a).normalized()
+    pivot = a + along * (b - a).dot(along) + lateral * (.015 * (b - a).length)
+    edit[comp + "_" + mid].translate(pivot - b)
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.xbone.build_rig()
+rig = bpy.context.object
+for comp, mid, end in limbs:
+    bones = rig.data.bones
+    a, b, c = (bones[n].head_local for n in (comp, comp + "_" + mid, comp + "_" + end))
+    upper, lower = (b - a).normalized(), (c - b).normalized()
+    along = (upper + lower).normalized()
+    pole = bones["Pole." + comp + "_" + mid].head_local - b
+    expected = (pole - along * pole.dot(along)).normalized()
+    assert expected.dot((upper - lower).normalized()) < .5
+    support = rig.pose.bones[mid + "_outer_" + comp[-2].lower()]
+    close((support.bone.tail_local - support.bone.head_local).normalized(), expected, "rest pole direction")
+    close((support.tail - support.head).normalized(), expected, "neutral pose pole direction")

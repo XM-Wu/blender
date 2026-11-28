@@ -108,8 +108,10 @@ Apply Guide and Rebuild**, then assign the new influences in Weight Paint.
 
 Paint `knee_outer_l/r` over the kneecap and `elbow_outer_l/r` over the elbow point.
 Each joint follows the midpoint between the two solved bend pivots. Its shaft
-bisects the outer bend angle in both FK and IK. At full extension, the bend plane
-is ambiguous, so the bone uses its inherited rest direction. Each limb has its own
+bisects the outer bend angle in both FK and IK. For a guide bent by 8° or less in
+rest pose, the support points toward the guide's knee or elbow pole, projected
+perpendicular to the limb. In pose, the support follows its inherited rest direction
+through 8° and blends into the geometric outer bisector from 8° to 15°. Each limb has its own
 stretch settings in **Pose Controls**, defaulting to 60° start, 150° full and 1.5×.
 
 ### XBiped deform bone names

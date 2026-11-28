@@ -98819,6 +98819,22 @@ msgid "Filter the current bone weights or mask along connected mesh edges"
 msgstr "沿网格边调整当前骨骼权重或图层遮罩"
 
 
+msgid "Move layers above"
+msgstr "将所选图层移到上方"
+
+
+msgid "Move layers below"
+msgstr "将所选图层移到下方"
+
+
+msgid "Move layers into group"
+msgstr "将所选图层移入组"
+
+
+msgid "Move Weight Layers"
+msgstr "移动权重图层"
+
+
 msgid "Box Fill"
 msgstr "框选填充"
 

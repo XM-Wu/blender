@@ -4,7 +4,7 @@
 
 from bpy.types import Header, Menu, Panel, UIList
 from bl_operators.skin_layers_tools import can_paste_weights
-from bl_operators.skin_layers import children, current_layer, layer_key, rig_modifier, subtree, used_channels
+from bl_operators.skin_layers import current_layer, layer_key, rig_modifier, subtree, used_channels
 
 
 def draw_source(layout, obj):
@@ -20,36 +20,6 @@ class WEIGHT_LAYERS_HT_header(Header):
     def draw(self, context):
         self.layout.template_header()
         self.layout.label(text="Weight Layers")
-
-
-class WEIGHT_LAYERS_UL_layers(UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        row = layout.row(align=True)
-        parents = {layer.key: layer for layer in data.layers}
-        parent = item.parent_key
-        while parent in parents:
-            row.separator(factor=1)
-            parent = parents[parent].parent_key
-        if item.is_group:
-            row.prop(item, "expanded", text="", emboss=False, icon='TRIA_DOWN' if item.expanded else 'TRIA_RIGHT')
-        row.prop(item, "enabled", text="", emboss=False, icon='HIDE_OFF' if item.enabled else 'HIDE_ON')
-        row.prop(item, "name", text="", emboss=False, icon='FILE_FOLDER' if item.is_group else 'MOD_VERTEX_WEIGHT')
-
-    def filter_items(self, context, data, propname):
-        indices = {item.key: i for i, item in enumerate(data.layers)}
-        order, flags = [0] * len(indices), [0] * len(indices)
-        rank = 0
-
-        def visit(parent, visible):
-            nonlocal rank
-            for item in reversed(children(data, parent)):
-                i = indices[item.key]
-                order[i] = rank
-                flags[i] = self.bitflag_filter_item if visible else 0
-                rank += 1
-                visit(item.key, visible and item.expanded)
-        visit("", True)
-        return flags, order
 
 
 class WEIGHT_LAYERS_UL_bones(UIList):
@@ -103,8 +73,12 @@ class WEIGHT_LAYERS_MT_move(Menu):
     def draw(self, context):
         state = context.active_object.skin_layers
         layer = current_layer(state)
-        excluded = {node.key for node in subtree(state, layer)} | {layer.parent_key}
-        if layer.parent_key:
+        picked = [item for item in state.layers if item.selected] if layer.selected else [layer]
+        excluded = {node.key for item in picked for node in subtree(state, item)}
+        parents = {item.parent_key for item in picked}
+        if len(parents) == 1:
+            excluded.update(parents)
+        if parents != {""}:
             self.layout.operator("paint.skin_reparent", text="Root").parent_key = ""
         for item in state.layers:
             if item.key not in excluded:
@@ -162,7 +136,7 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         tools.prop(state, "use_active_weight_ramp")
         tools.prop(state, "show_vertex_weights")
         row = tools.row()
-        row.template_list("WEIGHT_LAYERS_UL_layers", "", state, "layers", state, "index", rows=5)
+        row.template_skin_layer_tree()
         ops = row.column(align=True)
         for action, icon in [('ADD', 'ADD'), ('DELETE', 'REMOVE'), ('DUPLICATE', 'DUPLICATE'),
                              ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN')]:
@@ -209,4 +183,4 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         tools.operator("paint.skin_bake", icon='GROUP_VERTEX')
 
 
-classes = (WEIGHT_LAYERS_HT_header, WEIGHT_LAYERS_UL_layers, WEIGHT_LAYERS_UL_bones, WEIGHT_LAYERS_MT_move, VIEW3D_PT_weight_paint_rig, WEIGHT_LAYERS_PT_layers)
+classes = (WEIGHT_LAYERS_HT_header, WEIGHT_LAYERS_UL_bones, WEIGHT_LAYERS_MT_move, VIEW3D_PT_weight_paint_rig, WEIGHT_LAYERS_PT_layers)

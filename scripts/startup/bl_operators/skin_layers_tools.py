@@ -187,23 +187,11 @@ class PAINT_OT_skin_reparent(LayerTool, Operator):
         obj = context.active_object
         state = obj.skin_layers
         layer = skin.current_layer(state)
-        if self.parent_key == layer.parent_key:
+        picked = [item for item in state.layers if item.selected] if layer.selected else [layer]
+        if all(item.parent_key == self.parent_key for item in picked):
             return {'CANCELLED'}
-        if self.parent_key:
-            parent = next((item for item in state.layers if item.key == self.parent_key), None)
-            if not parent or any(item.key == parent.key for item in skin.subtree(state, layer)):
-                self.report({'WARNING'}, "Choose a group outside this subtree")
-                return {'CANCELLED'}
-        skin.unique_storage(obj)
-        old_parent = layer.parent_key
-        if self.parent_key:
-            skin.make_parent_layer(parent)
-        layer.parent_key = self.parent_key
-        skin.restore_empty_parent(state, old_parent)
-        state.layers.move(state.index, len(state.layers) - 1)
-        state.index = len(state.layers) - 1
-        skin.composite(obj)
-        return {'FINISHED'}
+        return bpy.ops.paint.skin_layer_drop('EXEC_DEFAULT', False, source=layer.key, target=self.parent_key,
+                                             position='INTO' if self.parent_key else 'ROOT')
 
 
 class PaintRigTool:

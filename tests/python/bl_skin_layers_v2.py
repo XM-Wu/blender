@@ -457,6 +457,37 @@ def check_ng_group_file():
     np.testing.assert_allclose(results(), before, atol=1e-7)
 
 
+def check_layer_drag():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh()
+    state = obj.skin_layers
+    base = skin.current_layer(state).key
+    a = skin.add_layer(obj, "Same name").key
+    b = skin.add_layer(obj, "Same name").key
+    folder = skin.add_layer(obj, "Folder", group=True).key
+    child = skin.add_layer(obj, "Child", parent=folder).key
+    target = skin.add_layer(obj, "Destination", group=True).key
+    def item(key):
+        return state.layers[skin.layer_index(state, key)]
+    def order(parent):
+        return [l.key for l in reversed(skin.children(state, parent))]
+    for key in (a, folder, child):
+        item(key).selected = True
+    state.index = skin.layer_index(state, a)
+    move = bpy.ops.paint.skin_layer_drop
+    assert move(source=a, target=child, position='INTO') == {'CANCELLED'}
+    assert move(source=a, target=target, position='INTO') == {'FINISHED'}
+    assert order(target) == [folder, a] and order(folder) == [child]
+    assert skin.current_layer(state).key == a
+    assert bpy.ops.paint.skin_reparent(parent_key="") == {'FINISHED'}
+    assert order("")[:2] == [folder, a] and item(child).parent_key == folder
+    assert move(source=a, target=base, position='BELOW') == {'FINISHED'}
+    assert order("") == [target, b, base, folder, a]
+    assert move(source=b, target=folder, position='ABOVE') == {'FINISHED'}
+    assert order("") == [target, base, b, folder, a] and skin.current_layer(state).key == b
+    assert [l.key for l in state.layers if l.selected] == [b]
+
+
 if __name__ == "__main__":
     run()
     check_bone_weight_tools()
@@ -464,3 +495,4 @@ if __name__ == "__main__":
     check_weight_edge_filters()
     check_ng_group_file()
     check_cross_seam_mirroring()
+    check_layer_drag()

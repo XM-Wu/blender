@@ -17,6 +17,7 @@
 #include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
+#include "UI_skin_layer_tree.hh"
 
 #include "rna_internal.hh"
 
@@ -2762,6 +2763,10 @@ void RNA_api_ui_layout(StructRNA *srna)
 
   func = RNA_def_function(srna, "template_bone_collection_tree", "template_bone_collection_tree");
   RNA_def_function_ui_description(func, "Show bone collections tree");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+
+  func = RNA_def_function(srna, "template_skin_layer_tree", "template_skin_layer_tree");
+  RNA_def_function_ui_description(func, "Draggable tree of skin weight layers");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
 
   func = RNA_def_function(

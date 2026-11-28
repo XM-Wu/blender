@@ -166,6 +166,7 @@ def on_mix_changed(self, context):
 
 
 class SkinWeightLayer(PropertyGroup):
+    selected: BoolProperty(options={'HIDDEN'})
     parent_key: StringProperty()
     is_group: BoolProperty()
     restore_leaf: BoolProperty()  # A painted layer acts as a group while it has children.
@@ -491,6 +492,85 @@ def merge_down(obj, lower, upper):
         destination = layer_index(state, next_key)
         state.layers.move(len(state.layers) - 1, destination)
         state.index = destination
+
+
+class PAINT_OT_skin_layer_drop(Operator):
+    bl_idname = "paint.skin_layer_drop"
+    bl_label = "Move Weight Layers"
+    bl_options = {'UNDO', 'INTERNAL'}
+    source: StringProperty()
+    target: StringProperty()
+    position: EnumProperty(items=[('ABOVE', "Above", ""), ('BELOW', "Below", ""), ('INTO', "Into", ""),
+                                 ('ROOT', "Root", "")])
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+
+    def execute(self, context):
+        obj = context.active_object
+        state = obj.skin_layers
+        layers = {layer.key: layer for layer in state.layers}
+        if self.source not in layers or (self.position != 'ROOT' and self.target not in layers):
+            return {'CANCELLED'}
+        if error := topology_error(obj):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        selected = ({k for k, layer in layers.items() if layer.selected}
+                    if layers[self.source].selected else {self.source})
+        target = layers.get(self.target)
+        parent = ""
+        if self.position != 'ROOT':
+            parent = target.key if self.position == 'INTO' else target.parent_key
+        ancestor = target.key if target else ""
+        while ancestor:
+            if ancestor in selected:
+                return {'CANCELLED'}
+            ancestor = layers[ancestor].parent_key
+
+        # Collect selected subtree roots in visible top-to-bottom order.
+        siblings = {}
+        for key, layer in layers.items():
+            siblings.setdefault(layer.parent_key, []).append(key)
+        moving = []
+
+        def collect(parent_key):
+            for key in reversed(siblings.get(parent_key, ())):
+                if key in selected:
+                    moving.append(key)
+                else:
+                    collect(key)
+
+        collect("")
+        moving_set = set(moving)
+        remaining = [k for k in layers if k not in moving_set]
+        # Siblings in storage are bottom-first.
+        insertion = (len(remaining) if self.position in {'ROOT', 'INTO'} else
+                     remaining.index(target.key) + int(self.position == 'ABOVE'))
+        order = remaining[:insertion] + moving[::-1] + remaining[insertion:]
+        old_parents = {layers[k].parent_key for k in moving}
+        active = current_layer(state).key
+        if active not in selected:
+            active = self.source
+        unique_storage(obj)
+        for key, layer in layers.items():
+            layer.selected = key in selected
+            if key in moving_set:
+                layer.parent_key = parent
+        if self.position == 'INTO':
+            make_parent_layer(target)
+        for old_parent in old_parents:
+            restore_empty_parent(state, old_parent)
+        current = list(layers)
+        for i, key in enumerate(order):
+            if current[i] != key:
+                j = current.index(key, i)
+                state.layers.move(j, i)
+                current.insert(i, current.pop(j))
+        state.index = order.index(active)
+        composite(obj)
+        return {'FINISHED'}
 
 
 class PAINT_OT_skin_layer_edit(Operator):
@@ -1302,7 +1382,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
 
 
 classes = (
-    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit,
+    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
     PAINT_OT_skin_weight_edge, PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )

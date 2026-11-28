@@ -106,6 +106,11 @@ def configure_hip_supports(rig, bindings):
         angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
         for prefix, support in supports:
             copy_pose(pose[support], rig, hip, 'COPY_LOCATION')
+            if prefix == "hip_downward":
+                # Both skin joints are parented to the pelvis. Transfer the
+                # thigh's rotation in the support's rest axes, independently of scale.
+                follow = copy_pose(pose[support], rig, comp + "_0_jnt", 'COPY_ROTATION')
+                follow.owner_space, follow.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
             for suffix, value in (("_start", 90.), ("_full", 180.)):
                 key = prefix + suffix
                 control[key] = value

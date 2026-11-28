@@ -384,6 +384,7 @@ def check_hip_support(rig, side):
     end = pose["MCH.HipOutwardEnd." + suffix]
     lower = pose["hip_downward_" + suffix]
     lower_end = pose["MCH.HipDownwardEnd." + suffix]
+    thigh = pose["thigh_" + suffix]
     downward = (lower.tail - lower.head).normalized()
     assert downward.z < -.95 and lower.parent.name == "pelvis" and not lower_end.bone.use_deform
     opposite = pose["hip_outward_" + ("r" if side == "L" else "l")]
@@ -402,6 +403,17 @@ def check_hip_support(rig, side):
     obj.vertex_groups.new(name=support.name).add([0], 1, 'REPLACE')
     obj.vertex_groups.new(name=lower.name).add([1], 1, 'REPLACE')
     obj.modifiers.new("Bind", 'ARMATURE').object = rig
+
+    def check_thigh_follow(scale):
+        rotation_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
+        expected = hip.head + rotation_delta @ downward * (lower.bone.length * scale)
+        close(lower.head, hip.head, "downward support hip pivot")
+        close(lower_end.head, expected, "downward extension in posed thigh frame")
+        orientation = rotation_delta @ lower.bone.matrix_local.to_quaternion()
+        assert abs(orientation.dot(lower.matrix.to_quaternion())) > .99999
+        vertex = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[1]
+        close(vertex.co, expected, "lower hip skin follows thigh")
+
     assert ctl["hip_outward_start"] == 90. and ctl["hip_outward_full"] == 180.
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
     ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
@@ -416,18 +428,19 @@ def check_hip_support(rig, side):
         close(end.head, hip.head + outward * rest_length * scale, "outward extension")
         lower_scale = 1 if angle <= 80 else 2 if angle >= 115 else 1.5
         assert abs(lower.scale.y - lower_scale) < 1e-4
-        close(lower_end.head, hip.head + downward * lower.bone.length * lower_scale, "downward extension")
+        check_thigh_follow(lower_scale)
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
         close(vertices[0].co, end.head, "outer hip skin")
-        close(vertices[1].co, lower_end.head, "lower hip skin")
         if angle == 97.5:
             assert bpy.ops.xbone.match_limb(control=ctl.name, mode='IK') == {'FINISHED'}
             update(rig)
             assert abs(support.scale.y - scale) < 1e-4
             assert abs(lower.scale.y - lower_scale) < 1e-4
+            check_thigh_follow(lower_scale)
             ctl["hip_downward_max_scale"] = 1.
             update(rig)
             assert abs(lower.scale.y - 1) < 1e-4 and abs(support.scale.y - scale) < 1e-4
+            check_thigh_follow(1.)
             ctl["hip_downward_max_scale"] = 2.
             ctl["hip_outward_max_scale"] = 1.
             update(rig)
@@ -447,6 +460,7 @@ def check_hip_support(rig, side):
     fk.matrix = frame
     update(rig)
     assert abs(support.scale.y - 1) < 1e-4
+    check_thigh_follow(1.)
     fk.matrix = rest_fk
     update(rig)
 

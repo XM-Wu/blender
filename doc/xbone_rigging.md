@@ -86,7 +86,8 @@ controls remain available. XBiped arms also start with **Max Stretch = 1**.
 Each XBiped leg has two pelvis-parented deform bones. Paint `hip_outward_l` or
 `hip_outward_r` for the outer hip and `hip_downward_l` or `hip_downward_r` for the
 lower gluteal fold. Both start at the hip pivot. The downward axis points from chest
-toward pelvis in the fitted guide and follows the pelvis as the thigh swings up.
+toward pelvis in the fitted guide. In pose it swings and twists with the same-side
+thigh, even below the stretch threshold. The outward support follows the pelvis.
 Under **Rigging → Pose Controls**, each leg and direction has its own **Hip Stretch
 Start (°)**, **Hip Full Stretch (°)** and **Max Stretch Scale**. The defaults are
 90°, 180° and 1.5×. For example, a range of 60° to 135°

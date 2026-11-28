@@ -86,14 +86,13 @@ controls remain available. XBiped arms also start with **Max Stretch = 1**.
 Each XBiped leg has four pelvis-parented hip supports. Paint `hip_outward_l` or
 `hip_outward_r` for the outer hip and `hip_downward_l` or `hip_downward_r` for the
 lower gluteal fold. Both start at the hip pivot. In Rest Pose the fold support on
-both sides points along the armature's local **−Y** axis. In Pose Mode this direction
-rotates with the same-side thigh, including twist and movement below the stretch
-threshold. Paint `hip_backward_l` or `hip_backward_r` for the opposing local **+Y**
-direction. This support follows the same thigh rotation and has independent stretch
-settings under **Hip Support (+Y)**. The fourth support, `hip_reverse_l` or
-`hip_reverse_r`, points directly away from the knee at rest and rotates with
-the thigh. All four start at the hip and are 12% of the fitted thigh length.
-The outward support follows the pelvis.
+both sides points along the armature's local **−Y** axis. Paint `hip_backward_l`
+or `hip_backward_r` for the opposing **+Y** direction. The fourth support,
+`hip_reverse_l` or `hip_reverse_r`, points away from the knee at rest. All four
+start at the hip and are 12% of the fitted thigh length. In Pose Mode each support
+extracts the thigh's rotation about its own local X axis relative to the pelvis.
+Manual X rotation adds to that motion. Local Y and Z rotation are locked and
+constrained. The length driver still scales the bone along its local Y axis.
 Under **Rigging → Pose Controls**, each leg and direction has its own **Stretch
 Start (°)**, **Full Stretch (°)** and **Max Stretch Scale**. The defaults are
 90°, 180° and 1.5×. For example, a range of 60° to 135°

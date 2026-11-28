@@ -111,11 +111,20 @@ def configure_hip_supports(rig, bindings):
         angle = "degrees(acos(clamp(y/max(1e-8,sqrt(x*x+y*y+z*z)),-1,1)))"
         for prefix, support in supports:
             copy_pose(pose[support], rig, hip, 'COPY_LOCATION')
-            if prefix in {"hip_downward", "hip_backward", "hip_reverse"}:
-                # Both skin joints are parented to the pelvis. Transfer the
-                # thigh's rotation in the support's rest axes, independently of scale.
-                follow = copy_pose(pose[support], rig, comp + "_0_jnt", 'COPY_ROTATION')
-                follow.owner_space, follow.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
+            bone = pose[support]
+            bone.rotation_mode = 'XYZ'
+            bone.lock_rotation = (False, True, True)
+            follow = copy_pose(bone, rig, comp + "_0_jnt", 'TRANSFORM')
+            follow.owner_space, follow.target_space = 'LOCAL', 'LOCAL_OWNER_ORIENT'
+            follow.map_from = follow.map_to = 'ROTATION'
+            follow.from_rotation_mode = 'SWING_TWIST_X'
+            follow.from_min_x_rot = follow.to_min_x_rot = -math.pi
+            follow.from_max_x_rot = follow.to_max_x_rot = math.pi
+            follow.mix_mode_rot = 'ADD'
+            limit = bone.constraints.new('LIMIT_ROTATION')
+            limit.owner_space = 'LOCAL'
+            limit.use_limit_y = limit.use_limit_z = True
+            limit.use_transform_limit = True
             driver = stretch_driver(pose[support], control, prefix, angle, 90., 180.)
             for axis in "XYZ":
                 var = driver.variables.new()

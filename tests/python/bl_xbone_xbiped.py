@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 import xbone_rigging
 from xbone_rigging import selector_board
 
@@ -415,18 +415,23 @@ def check_hip_support(rig, side):
     obj.modifiers.new("Bind", 'ARMATURE').object = rig
 
     def check_thigh_follow(scale):
-        rotation_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
-        expected = hip.head + rotation_delta @ fold_rest_axis * (lower.bone.length * scale)
-        close(lower.head, hip.head, "downward support hip pivot")
-        close(lower_end.head, expected, "downward extension in posed thigh frame")
-        orientation = rotation_delta @ lower.bone.matrix_local.to_quaternion()
-        assert abs(orientation.dot(lower.matrix.to_quaternion())) > .99999
-        vertex = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[1]
-        close(vertex.co, expected, "lower hip skin follows thigh")
-        expected_back = hip.head + rotation_delta @ Vector((0, 1, 0)) * (back.bone.length * back.scale.y)
-        close(back_end.head, expected_back, "+Y support follows thigh")
-        close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[2].co,
-              expected_back, "+Y weighted hip vertex")
+        parent = support.parent
+        pelvis_delta = parent.matrix.to_quaternion() @ parent.bone.matrix_local.to_quaternion().inverted()
+        thigh_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
+        vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        for i, bone in enumerate((support, lower, back, reverse)):
+            rest_rot = bone.bone.matrix_local.to_quaternion()
+            relative = rest_rot.inverted() @ pelvis_delta.inverted() @ thigh_delta @ rest_rot
+            angle = relative.to_swing_twist('X')[1] + bone.rotation_euler.x
+            orientation = pelvis_delta @ rest_rot @ Quaternion((1, 0, 0), angle)
+            assert abs(orientation.dot(bone.matrix.to_quaternion())) > .99999, bone.name
+            assert tuple(bone.lock_rotation) == (False, True, True)
+            expected = hip.head + orientation @ Vector((0, bone.bone.length * bone.scale.y, 0))
+            close(bone.head, hip.head, "hip pivot")
+            close(bone.tail, expected, "local X extension")
+            if i < len(vertices):
+                close(vertices[i].co, expected, "weighted skin follows local X")
+        assert abs(lower.scale.y - scale) < 1e-4
 
     assert ctl["hip_outward_start"] == 90. and ctl["hip_outward_full"] == 180.
     ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
@@ -446,13 +451,11 @@ def check_hip_support(rig, side):
         assert abs(support.length / rest_length - scale) < 1e-4, (angle, support.scale[:])
         assert abs(opposite.scale.y - 1) < 1e-4
         close(support.head, hip.head, "fixed hip pivot")
-        close(end.head, hip.head + outward * rest_length * scale, "outward extension")
         lower_scale = 1 if angle <= 80 else 2 if angle >= 115 else 1.5
         assert abs(lower.scale.y - lower_scale) < 1e-4
         assert abs(back.scale.y - (1 + 1.6 * (scale - 1))) < 1e-4
         check_thigh_follow(lower_scale)
-        rotation = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
-        close(reverse.tail, hip.head + rotation @ reverse_axis * (reverse.bone.length * scale), "reverse extension")
+        assert abs(reverse.scale.y - scale) < 1e-4
         vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
         close(vertices[0].co, end.head, "outer hip skin")
         if angle == 97.5:
@@ -470,7 +473,7 @@ def check_hip_support(rig, side):
             ctl["hip_downward_max_scale"] = 2.
             ctl["hip_outward_max_scale"] = 1.
             update(rig)
-            close(end.head, hip.head + outward * rest_length, "stretch disabled")
+            assert abs(support.length - rest_length) < 1e-5
             ctl["hip_outward_max_scale"] = 2.
             update(rig)
             assert abs(support.scale.y - 1.5) < 1e-4
@@ -494,6 +497,13 @@ def check_hip_support(rig, side):
     update(rig)
     assert abs(support.scale.y - 1) < 1e-4
     check_thigh_follow(1.)
+    # Rotation limits also apply to values assigned directly or via animation.
+    for bone in (support, lower, back, reverse):
+        bone.rotation_euler = (.24, -.21, .17)
+    update(rig)
+    check_thigh_follow(1.)
+    for bone in (support, lower, back, reverse):
+        bone.rotation_euler = (0, 0, 0)
     fk.matrix = rest_fk
     update(rig)
 

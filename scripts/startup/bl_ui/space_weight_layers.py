@@ -122,6 +122,19 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         title = layout.row(align=True)
         title.prop(context.area, "ui_type", text="", icon_only=True)
         obj = context.active_object
+        header, mapping = layout.panel("skin_display_mapping", default_closed=True)
+        header.label(text="Weight Display Mapping")
+        if mapping:
+            view = context.preferences.view
+            mapping.prop(view, "use_weight_color_range", text="Custom Gradient")
+            ramp = mapping.column()
+            ramp.active = view.use_weight_color_range
+            ramp.template_color_ramp(view, "weight_color_range", expand=True)
+            if obj and obj.type == 'MESH' and "_skin_source" in obj and not obj.skin_layers.use_active_weight_ramp:
+                state = obj.skin_layers
+                mapping.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
+                mapping.prop(state, "preview_exponent", slider=True)
+                mapping.prop(state, "preview_white", slider=True)
         if not obj or obj.type != 'MESH':
             title.label(text="Select a mesh to paint.", icon='MESH_DATA')
             return
@@ -145,12 +158,8 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         if context.mode == 'OBJECT':
             tools.operator("object.mode_set", text="Enter Weight Paint", icon='WPAINT_HLT').mode = 'WEIGHT_PAINT'
         tools.prop(state, "display", text="Preview")
-        header, mapping = tools.panel("skin_display_mapping", default_closed=True)
-        header.label(text="Weight Display Mapping")
-        if mapping:
-            mapping.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
-            mapping.prop(state, "preview_exponent", slider=True)
-            mapping.prop(state, "preview_white", slider=True)
+        tools.prop(state, "use_active_weight_ramp")
+        tools.prop(state, "show_vertex_weights")
         row = tools.row()
         row.template_list("WEIGHT_LAYERS_UL_layers", "", state, "layers", state, "index", rows=5)
         ops = row.column(align=True)
@@ -185,7 +194,8 @@ class WEIGHT_LAYERS_PT_layers(Panel):
                 button.operator("paint.skin_bone_weights", text=label, icon=icon).action = action
         tools.separator()
         tools.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
-        tools.operator("paint.skin_pick", icon='EYEDROPPER')
+        tools.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
+        tools.operator("paint.skin_pick", icon='BONE_DATA').sample_weight = False
         tools.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')
         if not layer.is_group:
             tools.operator_menu_enum("paint.skin_closest", "scope", text="Assign from Closest Joint")

@@ -546,6 +546,13 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
     bl_label = "Pick Bone from Surface"
     bl_description = "Click the mesh to select the strongest interpolated influence"
     bl_options = {'UNDO', 'BLOCKING'}
+    sample_weight: BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.sample_weight:
+            return "Set the brush weight from the current preview channel at the clicked surface point"
+        return cls.bl_description
 
     def invoke(self, context, event):
         context.window.cursor_modal_set('EYEDROPPER')
@@ -570,23 +577,40 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
         for area in context.screen.areas:
             if area.type != 'VIEW_3D':
                 continue
-            r = next(r for r in area.regions if r.type == 'WINDOW')
-            xy = (event.mouse_x - r.x, event.mouse_y - r.y)
-            if not (0 <= xy[0] < r.width and 0 <= xy[1] < r.height):
+            r = next((r for r in area.regions if r.type == 'WINDOW' and
+                      r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height), None)
+            if r is None:
                 continue
+            xy = (event.mouse_x - r.x, event.mouse_y - r.y)
             with context.temp_override(area=area, region=r):
                 view = context.region_data
                 ob = obj.evaluated_get(context.evaluated_depsgraph_get())
                 inv = ob.matrix_world.inverted_safe()
                 origin = region_2d_to_origin_3d(r, view, xy)
                 ray = region_2d_to_vector_3d(r, view, xy)
-                hit, point, _, face = ob.ray_cast(inv @ origin, inv.to_3x3() @ ray)
-                if not hit or face < 0 or face >= len(ob.data.polygons):
+                # Object.ray_cast returns an original polygon index. Sample attributes on
+                # the actual evaluated triangle, including when subdivision adds vertices.
+                from mathutils.bvhtree import BVHTree
+                mesh = ob.data
+                mesh.calc_loop_triangles()
+                triangles = [tri.vertices[:] for tri in mesh.loop_triangles]
+                if not triangles:
                     continue
-                ids = list(ob.data.polygons[face].vertices)
-                coords = [ob.data.vertices[i].co for i in ids]
+                tree = BVHTree.FromPolygons([v.co for v in mesh.vertices], triangles, all_triangles=True)
+                point, _, face, _ = tree.ray_cast(inv @ origin, inv.to_3x3() @ ray)
+                if face is None:
+                    continue
+                ids = triangles[face]
+                coords = [mesh.vertices[i].co for i in ids]
                 factors = poly_3d_calc(coords, point)
                 state = obj.skin_layers
+                if self.sample_weight:
+                    key = obj["_skin_preview"]
+                    attr = mesh.attributes.get(key)
+                    state.value = (sum(f * attr.data[i].value for f, i in zip(factors, ids))
+                                   if attr else float(key.endswith("_mask")))
+                    self.cancel(context)
+                    return {'FINISHED'}
                 layer = skin.current_layer(state)
                 prefix = state.prefix + "_r" if state.display == 'FINAL' or layer.is_group else skin.layer_key(state, layer) + "_"
                 strongest, best = None, 0.0
@@ -600,7 +624,9 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
                     skin.select_influence(obj, skin.rig_modifier(obj).object.data.bones[strongest])
                     self.cancel(context)
                     return {'FINISHED'}
-        self.report({'INFO'}, "No weighted surface at this position")
+                self.report({'INFO'}, "No bone influences this surface point")
+                return {'RUNNING_MODAL'}
+        self.report({'INFO'}, "Click the active mesh in the 3D Viewport")
         return {'RUNNING_MODAL'}
 
 

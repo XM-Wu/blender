@@ -97,7 +97,9 @@ def compose_stack(obj, layers, joint_ids):
     mesh = obj.data
     results = {}
     transmission = np.ones(len(mesh.vertices), dtype=np.float32)
-    for layer in layers:
+    # Composite top-down so each higher layer attenuates lower layers once,
+    # including on meshes with one layer per influence.
+    for layer in reversed(layers):
         if not layer.enabled or layer.opacity <= 0:
             continue
         prefix = layer_key(obj.skin_layers, layer) + "_"
@@ -112,14 +114,13 @@ def compose_stack(obj, layers, joint_ids):
             continue
         k = layer.opacity * read_values(mesh, prefix + "mask", 1)
         weights, remaining = layer_contribution(weights, k, coverage)
-        transmission *= remaining
-        for values in results.values():
-            values *= remaining
         for j, values in weights.items():
+            values = values * transmission
             if j in results:
                 results[j] += values
             else:
                 results[j] = values
+        transmission *= remaining
     return results, transmission
 
 
@@ -253,6 +254,10 @@ class SkinWeightSettings(PropertyGroup):
                                     description="Lower values brighten small weights", update=update_display_mapping)
     preview_white: FloatProperty(name="White Point", default=1, min=0.001, max=1, precision=3,
                                  description="Weight displayed at full intensity", update=update_display_mapping)
+    use_active_weight_ramp: BoolProperty(name="Active Bone Color Ramp", update=update_display_mapping,
+                                         description="Show the current bone's weight using the weight paint gradient")
+    show_vertex_weights: BoolProperty(name="Vertex Weight Values", update=update_display_mapping,
+                                      description="Show numeric weights at mesh vertices; zoom in to separate labels")
     brush: EnumProperty(name="Brush", items=[
         ('REPLACE', "Replace", ""), ('ADD', "Add", ""), ('SCALE', "Scale", ""), ('SMOOTH', "Smooth", ""),
         ('HARD', "Hard Replace", "Set every vertex inside the radius to the target value in one dab")])
@@ -754,6 +759,8 @@ class SkinBrush:
             key = state.prefix + "_r" + str(j)
             if j not in self.output:
                 self.output[j] = read_values(self.mesh, key)
+            if np.array_equal(self.output[j][indices], value):
+                continue
             self.output[j][indices] = value
             self.store_changed(key, self.output[j], indices)
         if not self.mask:
@@ -827,6 +834,9 @@ class SkinBrush:
         from bpy_extras.view3d_utils import (
             region_2d_to_location_3d, region_2d_to_origin_3d, region_2d_to_vector_3d,
         )
+        pressure = event.pressure if event.is_tablet else 1.0
+        if pressure <= 0:
+            return False
         region, view = context.region, context.region_data
         mouse = (event.mouse_region_x, event.mouse_region_y)
         origin = region_2d_to_origin_3d(region, view, mouse)
@@ -847,11 +857,21 @@ class SkinBrush:
             picked, distances = self.volume_vertices(evaluated, location, radius)
         else:
             picked, distances = self.surface_vertices(evaluated, face, world, radius)
+            if not len(picked):
+                # On a coarse polygon a small brush can hit the surface without
+                # containing a vertex. Use its nearest corner, respecting paint masks.
+                corners = self.mesh.polygons[face].vertices
+                closest = min(corners, key=lambda i: (matrix @ evaluated.data.vertices[i].co - world).length_squared)
+                if self.allowed[closest]:
+                    picked, distances = np.array([closest]), np.zeros(1)
         t = 1 - distances / radius
         falloff = t * t * (3 - 2 * t)
-        pressure = event.pressure if event.is_tablet else 1.0
         mode = 'SMOOTH' if event.shift else state.brush
         amounts = falloff * state.strength * pressure
+        if mode == 'SMOOTH':
+            # Keep the center in the brush stencil, even at full mouse pressure.
+            # Otherwise successive dabs can swap neighboring high and low values.
+            amounts *= .5
         if self.mirror_pair is None or not len(picked):
             return self.paint(picked, amounts, mode)
         ids = np.asarray(picked)
@@ -871,6 +891,17 @@ class SkinBrush:
         finally:
             self.active = original
         return True
+
+    def event_dab(self, context, event):
+        xy = (event.mouse_region_x, event.mouse_region_y)
+        previous = getattr(self, "last_dab", None)
+        spacing = max(1., min(5., self.obj.skin_layers.radius * .1))
+        if previous and sum((a - b) ** 2 for a, b in zip(xy, previous)) < spacing ** 2:
+            return False
+        if self.dab(context, event):
+            self.last_dab = xy
+            return True
+        return False
 
 
 def brush_error(obj):
@@ -975,7 +1006,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
         self.button = event.type
-        self.changed = self.stroke.dab(context, event)
+        self.changed = self.stroke.event_dab(context, event)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -989,7 +1020,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
                 return {'CANCELLED'}
             return {'FINISHED'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            self.changed |= self.stroke.dab(context, event)
+            self.changed |= self.stroke.event_dab(context, event)
             if event.type == 'MOUSEMOVE':
                 context.area.tag_redraw()
         return {'RUNNING_MODAL'}

@@ -98703,6 +98703,22 @@ msgstr "平均"
 
 
 msgctxt "Operator"
+msgid "Weight Display Mapping"
+msgstr "权重显示映射"
+
+
+msgid "Active Bone Color Ramp"
+msgstr "当前骨骼色带"
+
+
+msgid "Vertex Weight Values"
+msgstr "顶点权重数值"
+
+
+msgid "Pick Bone from Surface"
+msgstr "从表面拾取骨骼"
+
+
 msgid "Sample Weight"
 msgstr "采样权重"
 

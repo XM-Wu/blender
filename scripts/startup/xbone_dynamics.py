@@ -5,10 +5,11 @@ import math
 import traceback
 
 import bpy
+import numpy as np
 from bpy.app.handlers import persistent
 from bpy.app.translations import pgettext_data as data_, pgettext_iface as iface_, pgettext_rpt as rpt_
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
-from mathutils import Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 from _xblender_live import PreviewClock, publish_sample, redraw_preview_controls
 
@@ -20,7 +21,37 @@ _session = None
 _undo_preview = None
 
 
+# Values are applied to the link terminating at a joint. The root is the anchor.
+PARAMETERS = (
+    ('stiffness', "Pose Stiffness", ""),
+    ('bend_stiffness', "Bend Stiffness", ""),
+    ('damping', "Damping", ""),
+    ('swing', "Swing Limit", ""),
+    ('radius', "Bone Radius", ""),
+)
+PROFILE_TAG = "_xbone_depth_curves"
+
+
+class XBD_JointOverride(bpy.types.PropertyGroup):
+    use_stiffness: BoolProperty()
+    use_bend_stiffness: BoolProperty()
+    use_damping: BoolProperty()
+    use_swing: BoolProperty()
+    use_radius: BoolProperty()
+    stiffness: FloatProperty(name="Pose Stiffness", min=0, soft_max=240)
+    bend_stiffness: FloatProperty(name="Bend Stiffness", subtype='FACTOR', min=0, max=1)
+    damping: FloatProperty(name="Damping", min=0, soft_max=60)
+    swing: FloatProperty(name="Swing Limit", subtype='ANGLE', min=0, max=math.pi)
+    radius: FloatProperty(name="Bone Radius", subtype='DISTANCE', min=0)
+
+
 class XBD_Chain(bpy.types.PropertyGroup):
+    depth_curves: PointerProperty(type=bpy.types.NodeTree, options={'HIDDEN'})
+    curve_parameter: EnumProperty(name="Parameter", items=PARAMETERS, options=set())
+    tuning_joint: StringProperty(name="Joint", options=set(),
+                                 description="Leave empty to follow the active joint in the viewport")
+    all_descendants: BoolProperty(name="Include All Descendants", default=False,
+                                  description="Simulate every branch below the root bone")
     root: StringProperty(name="Root Bone")
     tip: StringProperty(name="Tip Bone")
     use_custom_gravity: BoolProperty(name="Override Gravity", default=False)
@@ -66,6 +97,60 @@ def chain_names(rig, chain):
             break
         bone = bone.parent
     raise ValueError("The tip must be a descendant of the root bone")
+
+
+def chain_state(rig, cfg):
+    if not cfg.all_descendants:
+        return ChainState(chain_names(rig, cfg))
+    root = rig.pose.bones.get(cfg.root)
+    if not root:
+        raise ValueError("Choose a root bone for the simulated subtree")
+    children = {}
+    for bone in rig.pose.bones:
+        if bone.parent:
+            children.setdefault(bone.parent.name, []).append(bone.name)
+    names, parents = [], []
+    stack = [(root.name, -1)]
+    while stack:
+        name, parent = stack.pop()
+        index = len(names)
+        names.append(name)
+        parents.append(parent)
+        stack.extend((child, index) for child in reversed(children.get(name, ())))
+    if len(names) < 2:
+        raise ValueError("The root needs at least one child joint")
+    return ChainState(names, parents)
+
+
+def inherited_values(cfg, depths):
+    """Evaluate the chain taper and independent curve multipliers once per depth."""
+    mappings = []
+    if cfg.depth_curves:
+        for i, (key, _, _) in enumerate(PARAMETERS):
+            node = cfg.depth_curves.nodes.get(key)
+            if node and node.bl_idname == 'ShaderNodeFloatCurve' and not node.mute:
+                mappings.append((i, node.mapping))
+    root, tip = cfg.root_angle, cfg.tip_angle
+    stiffness, taper = cfg.stiffness, cfg.tip_stiffness
+    bend, damping, radius = cfg.bend_stiffness, cfg.damping, cfg.radius
+    values = {}
+    for x in set(depths):
+        v = [stiffness * (1 + x * (taper - 1)), bend, damping, root + x * (tip - root), radius]
+        for i, mapping in mappings:
+            factor = mapping.evaluate(mapping.curves[0], x)
+            v[i] *= max(0., min(2., factor))
+        v[1] = min(1., v[1])
+        v[3] = min(math.pi, v[3])
+        values[x] = tuple(v)
+    return values
+
+
+def tuned_values(inherited, bone):
+    if bone and bone.is_property_set("xbone_dynamics_override"):
+        tuning = bone.xbone_dynamics_override
+        return tuple(getattr(tuning, key) if getattr(tuning, "use_" + key) else value
+                     for (key, _, _), value in zip(PARAMETERS, inherited))
+    return inherited
 
 
 def closest_pair(a, b, c, d):
@@ -123,10 +208,10 @@ def project_chain_lengths(points, lengths, axes):
             points[i] -= offset
 
 
-def project_bend(points, i, rest_angle, rest_normal, relaxation):
+def project_bend(points, grandparent, parent, child, rest_angle, rest_normal, relaxation):
     """Project the three-point angle toward the authored bend, keeping joint zero pinned."""
-    left = points[i] - points[i - 1]
-    right = points[i + 1] - points[i]
+    left = points[parent] - points[grandparent]
+    right = points[child] - points[parent]
     a, b = left.length, right.length
     if min(a, b) <= EPS:
         return
@@ -147,99 +232,201 @@ def project_bend(points, i, rest_angle, rest_normal, relaxation):
     g2 = normal.cross(right) / b
     g1 = -g0 - g2
     norm = g1.length_squared + g2.length_squared
-    if i > 1:
+    if grandparent:
         norm += g0.length_squared
     step = -relaxation * error / norm
-    if i > 1:
-        points[i - 1] += step * g0
-    points[i] += step * g1
-    points[i + 1] += step * g2
+    if grandparent:
+        points[grandparent] += step * g0
+    points[parent] += step * g1
+    points[child] += step * g2
+
+
+def segment_contact(direction, parent, length, axis, limit, colliders, bone_radius):
+    for _ in range(6):
+        corrected = False
+        for c, d, radius in colliders:
+            t, point, center = closest_pair(parent, parent + direction * length, c, d)
+            normal = point - center
+            depth = radius + bone_radius - normal.length
+            if depth <= EPS or t < EPS:
+                continue
+            tangent = normal - direction * normal.dot(direction)
+            if tangent.length < EPS:
+                tangent = direction.orthogonal()
+            direction = (direction + tangent.normalized() * depth / (t * length)).normalized()
+            direction = direction_limited(direction, axis, limit)
+            corrected = True
+        if not corrected:
+            break
+    return direction
+
+
+def joint_rotation(source, target):
+    """One pose rotation must account for every outgoing link of a joint."""
+    if len(source) == 1:
+        a, b = source[0], target[0]
+        return a.rotation_difference(b) if min(a.length, b.length) > EPS else Quaternion()
+    a, b = np.asarray(source), np.asarray(target)
+    u, singular, vt = np.linalg.svd(a.T @ b)
+    if singular[0] <= EPS ** 2:
+        return Quaternion()
+    if singular[1] <= singular[0] * 1e-7:
+        return Vector(u[:, 0]).rotation_difference(Vector(vt[0]))
+    u[:, -1] *= np.linalg.det(u @ vt)
+    return Matrix((u @ vt).T).to_quaternion()
 
 
 class ChainState:
-    def __init__(self, names):
+    def __init__(self, names, parents=None):
         self.names = names
         self.positions = []
         self.previous = []
         self.anchor = None
         self.outputs = []
+        self.topology(parents if parents is not None else list(range(-1, len(names) - 1)))
+
+    def topology(self, parents):
+        self.parents = parents
+        self.children = [[] for _ in parents]
+        depth = [0] * len(parents)
+        height = [0] * len(parents)
+        for j, p in enumerate(parents[1:], 1):
+            self.children[p].append(j)
+            depth[j] = depth[p] + 1
+        for j in reversed(range(1, len(parents))):
+            p = parents[j]
+            height[p] = max(height[p], height[j] + 1)
+        self.fractions = [depth[p] / max(1, depth[p] + height[j]) for j, p in enumerate(parents[1:], 1)]
+        self.drivers = [i for i, kids in enumerate(self.children) if kids]
+        # Use the existing tridiagonal solve along each uninterrupted run.
+        # The shared junction is also corrected by the bidirectional edge projections.
+        self.runs = []
+        for p in self.drivers:
+            if p and len(self.children[p]) == 1:
+                continue
+            for j in self.children[p]:
+                run = [p, j]
+                while len(self.children[j]) == 1:
+                    j = self.children[j][0]
+                    run.append(j)
+                self.runs.append(run)
 
     def reset(self, pose):
+        if not self.names and len(self.parents) != len(pose):
+            self.topology(list(range(-1, len(pose) - 1)))
         self.positions = [p.copy() for p in pose]
         self.previous = [p.copy() for p in pose]
         self.anchor = pose[0].copy()
 
-    def advance(self, pose, cfg, gravity, colliders):
+    def segment_values(self, cfg, rig=None):
+        values = inherited_values(cfg, self.fractions)
+        return [None] + [tuned_values(values[x], rig.pose.bones[self.names[j]] if rig else None)
+                         for j, x in enumerate(self.fractions, 1)]
+
+    def advance(self, pose, cfg, gravity, colliders, space=None, values=None):
         old = self.positions
-        count = len(pose) - 1
-        rest = [b - a for a, b in zip(pose, pose[1:])]
+        count = len(pose)
+        rest = [Vector()] + [pose[j] - pose[p] for j, p in enumerate(self.parents[1:], 1)]
         lengths = [v.length for v in rest]
         axes = [v.normalized() for v in rest]
-        normals = [a.cross(b) for a, b in zip(axes, axes[1:])]
-        angles = [math.atan2(n.length, a.dot(b)) for n, a, b in zip(normals, axes, axes[1:])]
-        decay = math.exp(-cfg.damping * STEP)
-        predicted = [pose[0].copy()]
-        # Predict all free particles from the same time level, before projecting any joints.
-        for i in range(count):
-            j = i + 1
-            fraction = i / max(1, count - 1)
-            stiffness = cfg.stiffness * (1 + fraction * (cfg.tip_stiffness - 1))
-            velocity = (old[j] - self.previous[j]) * decay
-            parent = pose[0] if i == 0 else old[i]
-            acceleration = gravity + stiffness * (parent + rest[i] - old[j])
-            predicted.append(old[j] + velocity + acceleration * STEP**2)
-
-        limits = [cfg.root_angle + i / max(1, count - 1) * (cfg.tip_angle - cfg.root_angle)
-                  for i in range(count)]
+        normals = [axes[p].cross(axes[j]) for j, p in enumerate(self.parents)]
+        angles = [math.atan2(normals[j].length, axes[p].dot(axes[j])) for j, p in enumerate(self.parents)]
+        limits = [0.]
+        if values is None:
+            values = self.segment_values(cfg)
+        relaxation = [0.]
         passes = 8
-        relaxation = 1 - (1 - cfg.bend_stiffness) ** (1 / passes)
+        predicted = [pose[0].copy()]
+        for j in range(1, count):
+            p = self.parents[j]
+            stiffness, bend, damping, limit, _ = values[j]
+            velocity = (old[j] - self.previous[j]) * math.exp(-damping * STEP)
+            parent = pose[0] if p == 0 else old[p]
+            acceleration = gravity + stiffness * (parent + rest[j] - old[j])
+            predicted.append(old[j] + velocity + acceleration * STEP**2)
+            limits.append(limit)
+            relaxation.append(1 - (1 - bend) ** (1 / passes))
+
         for sweep in range(passes):
             if sweep % 4 == 0:
-                project_chain_lengths(predicted, lengths, axes)
-            indices = range(count) if sweep % 2 == 0 else reversed(range(count))
-            for i in indices:
-                edge = predicted[i + 1] - predicted[i]
-                axis = edge.normalized() if edge.length > EPS else axes[i]
-                if lengths[i] > EPS:
-                    axis = direction_limited(axis, axes[i], limits[i])
-                correction = edge - axis * lengths[i]
-                if i:
-                    correction *= 0.5
-                    predicted[i] += correction
-                predicted[i + 1] -= correction
-                if i and relaxation and min(lengths[i - 1], lengths[i]) > EPS:
-                    project_bend(predicted, i, angles[i - 1], normals[i - 1], relaxation)
+                for run in self.runs:
+                    # Vector items are shared with predicted; the solver updates them in place.
+                    project_chain_lengths([predicted[j] for j in run], [lengths[j] for j in run[1:]],
+                                          [axes[j] for j in run[1:]])
+            indices = range(1, count) if sweep % 2 == 0 else reversed(range(1, count))
+            for j in indices:
+                p = self.parents[j]
+                edge = predicted[j] - predicted[p]
+                axis = edge.normalized() if edge.length > EPS else axes[j]
+                if lengths[j] > EPS:
+                    axis = direction_limited(axis, axes[j], limits[j])
+                correction = edge - axis * lengths[j]
+                if p:
+                    correction *= .5
+                    predicted[p] += correction
+                predicted[j] -= correction
+                if p and relaxation[j] and min(lengths[p], lengths[j]) > EPS:
+                    project_bend(predicted, self.parents[p], p, j, angles[j], normals[j], relaxation[j])
 
-        # Anchor the final output exactly to the render skeleton's fixed-length segments.
-        for i, (axis, length) in enumerate(zip(axes, lengths)):
-            j = i + 1
-            parent = predicted[i]
-            if length < EPS:
-                predicted[j] = parent.copy()
+        for p in self.drivers:
+            parent = predicted[p]
+            kids = self.children[p]
+            desired = []
+            for j in kids:
+                edge = predicted[j] - parent
+                direction = edge.normalized() if edge.length > EPS else axes[j]
+                if lengths[j] > EPS:
+                    direction = direction_limited(direction, axes[j], limits[j])
+                    direction = segment_contact(direction, parent, lengths[j], axes[j], limits[j], colliders, values[j][4])
+                desired.append(direction * lengths[j])
+
+            if len(kids) == 1 and space is None:
+                predicted[kids[0]] = parent + desired[0]
                 continue
-            limit = limits[i]
-            direction = predicted[j] - parent
-            direction = direction.normalized() if direction.length > EPS else axis
-            direction = direction_limited(direction, axis, limit)
-            for _ in range(6):
-                corrected = False
-                for c, d, radius in colliders:
-                    t, point, center = closest_pair(parent, parent + direction * length, c, d)
-                    normal = point - center
-                    depth = radius + cfg.radius - normal.length
-                    if depth <= EPS or t < EPS:
-                        continue
-                    # Rotate around the pinned parent; a contact at mid-segment
-                    # requires a larger tip displacement than one at the tip.
-                    tangent = normal - direction * normal.dot(direction)
-                    if tangent.length < EPS:
-                        tangent = direction.orthogonal()
-                    direction = (direction + tangent.normalized() * depth / (t * length)).normalized()
-                    direction = direction_limited(direction, axis, limit)
-                    corrected = True
-                if not corrected:
-                    break
-            predicted[j] = parent + direction * length
+            # A branch rotates as a single frame, so its opening angle and every
+            # child pivot agree with what the evaluated skeleton can actually draw.
+            local = [space[1] @ rest[j] if space else rest[j] for j in kids]
+            targets = [space[1] @ v if space else v for v in desired]
+            turn = joint_rotation(local, targets)
+            if len(kids) > 1:
+                for _ in range(4):
+                    # Correct the shared rotation, not an individual child position.
+                    adjusted = False
+                    for j, v in zip(kids, local):
+                        if lengths[j] <= EPS:
+                            continue
+                        world_edge = space[0] @ (turn @ v) if space else turn @ v
+                        direction = direction_limited(world_edge.normalized(), axes[j], limits[j])
+                        direction = segment_contact(direction, parent, world_edge.length, axes[j], limits[j],
+                                                    colliders, values[j][4])
+                        if (direction - world_edge.normalized()).length > 1e-5:
+                            dest = space[1] @ direction if space else direction
+                            turn = (turn @ v).rotation_difference(dest) @ turn
+                            adjusted = True
+                    if not adjusted:
+                        break
+                # Conflicting contacts can leave an earlier sibling outside
+                # its swing cone. Keep the largest admissible shared rotation.
+                def within_limits(rotation):
+                    for j, v in zip(kids, local):
+                        if lengths[j] > EPS:
+                            edge = space[0] @ (rotation @ v) if space else rotation @ v
+                            if axes[j].angle(edge, 0.) > limits[j] + 1e-5:
+                                return False
+                    return True
+
+                if not within_limits(turn):
+                    lo, hi = 0., 1.
+                    identity = Quaternion()
+                    for _ in range(12):
+                        mid = .5 * (lo + hi)
+                        if within_limits(identity.slerp(turn, mid)):
+                            lo = mid
+                        else:
+                            hi = mid
+                    turn = identity.slerp(turn, lo)
+            for j, v in zip(kids, local):
+                predicted[j] = parent + (space[0] @ (turn @ v) if space else turn @ v)
         self.previous, self.positions = old, predicted
 
 
@@ -267,13 +454,13 @@ class Preview:
         cfg = rig.xbone_dynamics
         if not cfg.chains:
             raise ValueError("Add a bone chain before starting the simulation")
-        self.chains = [ChainState(chain_names(rig, chain)) for chain in cfg.chains]
+        self.chains = [chain_state(rig, chain) for chain in cfg.chains]
         occupied = set()
         for chain in self.chains:
             if occupied.intersection(chain.names):
                 raise ValueError("Bone chains cannot share bones")
             occupied.update(chain.names)
-        moving = {n for chain in self.chains for n in chain.names[:-1]}
+        moving = {chain.names[i] for chain in self.chains for i in chain.drivers}
         for chain in self.chains:
             if any(b.name in moving for b in rig.pose.bones[chain.names[0]].parent_recursive):
                 raise ValueError("A chain anchor cannot be driven by another dynamic chain")
@@ -291,7 +478,8 @@ class Preview:
         self.state[TARGET_TAG] = True
         self.state["enabled"] = 0.0
         for chain in self.chains:
-            for name in chain.names[:-1]:
+            for i in chain.drivers:
+                name = chain.names[i]
                 # Unlinked targets are evaluated through the constraint relation.
                 target = bpy.data.objects.new("XBone Preview Rotation", None)
                 target[TARGET_TAG] = True
@@ -325,20 +513,19 @@ class Preview:
         self.frame = self.scene.frame_current
         for chain, settings in zip(self.chains, cfg.chains):
             pose = [world @ bones[n].head for n in chain.names]
-            reach = sum((b - a).length for a, b in zip(pose, pose[1:]))
+            reach = sum((pose[j] - pose[p]).length for j, p in enumerate(chain.parents[1:], 1))
             if not chain.positions or jumped or (pose[0] - chain.anchor).length > max(2 * reach, EPS):
                 chain.reset(pose)
             gravity = Vector((0, 0, -(settings.gravity if settings.use_custom_gravity else cfg.gravity)))
+            values = chain.segment_values(settings, rig) if steps else None
             for _ in range(steps):
-                chain.advance(pose, settings, gravity, colliders)
+                chain.advance(pose, settings, gravity, colliders, (world.to_3x3(), inverse), values)
             chain.anchor = pose[0].copy()
-            for i, (name, _, _, slot) in enumerate(chain.outputs):
-                src = inverse @ (pose[i + 1] - pose[i])
-                dst = inverse @ (chain.positions[i + 1] - chain.positions[i])
-                orient = bones[name].matrix.to_quaternion()
-                if min(src.length, dst.length) > EPS:
-                    orient = src.rotation_difference(dst) @ orient
-                self.state[slot] = list(orient)
+            for i, (name, _, _, slot) in zip(chain.drivers, chain.outputs):
+                kids = chain.children[i]
+                src = [inverse @ (pose[j] - pose[i]) for j in kids]
+                dst = [inverse @ (chain.positions[j] - chain.positions[i]) for j in kids]
+                self.state[slot] = list(joint_rotation(src, dst) @ bones[name].matrix.to_quaternion())
         self.state["enabled"] = 1.0
         publish_sample(self.state, self.layer)
 
@@ -427,7 +614,7 @@ def before_undo(*_):
     _undo_preview = None
     if _session:
         # Undo may replace every RNA object. Keep only IDs and solver-owned vectors.
-        particles = {tuple(c.names): (c.positions, c.previous, c.anchor) for c in _session.chains}
+        particles = {(tuple(c.names), tuple(c.parents)): (c.positions, c.previous, c.anchor) for c in _session.chains}
         _undo_preview = (_session.rig.session_uid, _session.scene.session_uid, _session.layer.name,
                          _session.frame, particles, _session.had_animation_data)
         stop_preview()
@@ -468,7 +655,7 @@ def after_undo(*_):
         preview = Preview(rig, scene, layer)
         if scene.frame_current == frame:
             for chain in preview.chains:
-                state = particles.get(tuple(chain.names))
+                state = particles.get((tuple(chain.names), tuple(chain.parents)))
                 if state:
                     chain.positions, chain.previous, chain.anchor = state
         anim = rig.animation_data
@@ -508,7 +695,8 @@ class XBD_OT_edit(bpy.types.Operator):
         if self.action == 'CHAIN' or (self.action == 'ENABLE' and not cfg.chains):
             c = cfg.chains.add()
             cfg.chain_index = len(cfg.chains) - 1
-            bone = context.active_pose_bone
+            c.all_descendants = True
+            bone = context.active_pose_bone or rig.data.bones.active
             if bone:
                 c.root = bone.name
                 while len(bone.children) == 1:
@@ -520,7 +708,10 @@ class XBD_OT_edit(bpy.types.Operator):
         elif self.action == 'REMOVE_CHAIN':
             if not 0 <= self.index < len(cfg.chains):
                 return {'CANCELLED'}
+            curves = cfg.chains[self.index].depth_curves
             cfg.chains.remove(self.index)
+            if curves and curves.is_editable and not curves.users and curves.get(PROFILE_TAG):
+                bpy.data.node_groups.remove(curves)
             cfg.chain_index = max(0, min(self.index, len(cfg.chains) - 1))
         elif self.action == 'REMOVE_COLLIDER':
             if not 0 <= self.index < len(cfg.colliders):
@@ -619,7 +810,7 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         layout.use_property_split = True
         rig = context.object
         if _session and _session.rig == rig:
-            layout.operator("xbone.dynamics_stop", icon='CANCEL')
+            layout.operator("xbone.dynamics_stop", icon='PAUSE')
         else:
             layout.operator("xbone.dynamics_start", icon='PLAY')
         layout.prop(rig.xbone_dynamics, "gravity")
@@ -627,7 +818,7 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
 
 class XBD_UL_chains(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        label = " → ".join(n for n in (item.root, item.tip) if n)
+        label = item.root if item.all_descendants else " → ".join(n for n in (item.root, item.tip) if n)
         layout.label(text=label or iface_("Chain {index}").format(index=index + 1),
                      icon='BONE_DATA', translate=False)
 
@@ -669,13 +860,185 @@ class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
         layout.use_property_split = True
         anchors = layout.column()
         anchors.enabled = _session is None
-        for key in ('root', 'tip'):
-            anchors.prop_search(chain, key, rig.data, "bones")
+        anchors.prop_search(chain, "root", rig.data, "bones")
+        anchors.prop(chain, "all_descendants")
+        if not chain.all_descendants:
+            anchors.prop_search(chain, "tip", rig.data, "bones")
         layout.prop(chain, "use_custom_gravity")
         if chain.use_custom_gravity:
             layout.prop(chain, "gravity")
         for key in ('stiffness', 'tip_stiffness', 'bend_stiffness', 'damping', 'root_angle', 'tip_angle', 'radius'):
             layout.prop(chain, key)
+
+
+def current_chain(context):
+    rig = context.object
+    if is_xbone(rig):
+        cfg = rig.xbone_dynamics
+        if 0 <= cfg.chain_index < len(cfg.chains):
+            return cfg.chains[cfg.chain_index]
+    return None
+
+
+def tuning_target(context, chain):
+    rig = context.object
+    if chain.tuning_joint:
+        bone = rig.pose.bones.get(chain.tuning_joint)
+    else:
+        active = rig.data.bones.active
+        bone = rig.pose.bones.get(active.name) if active else None
+    if bone is None:
+        return None, None
+    if _session and _session.rig == rig:
+        state = _session.chains[rig.xbone_dynamics.chain_index]
+    else:
+        try:
+            state = chain_state(rig, chain)
+        except ValueError:
+            return bone, None
+    try:
+        j = state.names.index(bone.name)
+    except ValueError:
+        return bone, None
+    return bone, state.fractions[j - 1] if j else None
+
+
+class XBD_OT_depth_curve(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_depth_curve"
+    bl_label = "Edit Depth Curve"
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=(('ENABLE', "Enable", ""), ('DISABLE', "Disable", ""),
+                                ('UNLINK', "Make Single User", "")))
+
+    @classmethod
+    def poll(cls, context):
+        return bool(current_chain(context) and context.object.is_editable)
+
+    def execute(self, context):
+        chain = current_chain(context)
+        tree = chain.depth_curves
+        if tree is None:
+            if self.action != 'ENABLE':
+                return {'CANCELLED'}
+            tree = bpy.data.node_groups.new(".XBone Depth Curves", 'ShaderNodeTree')
+            tree[PROFILE_TAG] = True
+            chain.depth_curves = tree
+        elif tree.users > 1 or not tree.is_editable:
+            tree = tree.copy()
+            chain.depth_curves = tree
+        if self.action == 'UNLINK':
+            return {'FINISHED'}
+        key = chain.curve_parameter
+        node = tree.nodes.get(key)
+        if node is None:
+            if self.action == 'DISABLE':
+                return {'CANCELLED'}
+            node = tree.nodes.new('ShaderNodeFloatCurve')
+            node.name = key
+            mapping = node.mapping
+            mapping.clip_max_y = 2.
+            mapping.initialize()
+            for point in mapping.curves[0].points:
+                point.location = (point.location.x, 1.)
+            mapping.update()
+            mapping.reset_view()
+        node.mute = self.action == 'DISABLE'
+        return {'FINISHED'}
+
+
+class XBD_OT_joint_override(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_joint_override"
+    bl_label = "Toggle Joint Override"
+    bl_description = "Switch this parameter between its chain value and a value stored on this pose bone"
+    bl_options = {'UNDO', 'INTERNAL'}
+    parameter: EnumProperty(items=PARAMETERS)
+
+    @classmethod
+    def poll(cls, context):
+        return bool(current_chain(context) and context.object.is_editable)
+
+    def execute(self, context):
+        chain = current_chain(context)
+        bone, depth = tuning_target(context, chain)
+        if depth is None:
+            return {'CANCELLED'}
+        override = bone.xbone_dynamics_override
+        key = self.parameter
+        flag = "use_" + key
+        if not getattr(override, flag) and not override.is_property_set(key):
+            index = next(i for i, p in enumerate(PARAMETERS) if p[0] == key)
+            setattr(override, key, inherited_values(chain, [depth])[depth][index])
+        setattr(override, flag, not getattr(override, flag))
+        return {'FINISHED'}
+
+
+class ChainTuningPanel(DynamicsPanel):
+    bl_parent_id = "PHYSICS_PT_xbone_chains"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and current_chain(context) is not None
+
+
+class XBD_PT_depth_curves(ChainTuningPanel, bpy.types.Panel):
+    bl_idname = "PHYSICS_PT_xbone_depth_curves"
+    bl_label = "Depth Curves"
+
+    def draw(self, context):
+        chain = current_chain(context)
+        layout = self.layout
+        layout.prop(chain, "curve_parameter")
+        tree = chain.depth_curves
+        node = tree.nodes.get(chain.curve_parameter) if tree else None
+        enabled = node is not None and not node.mute
+        layout.operator("xbone.dynamics_depth_curve", text="Use Depth Curve", depress=enabled,
+                        icon='CHECKBOX_HLT' if enabled else 'CHECKBOX_DEHLT').action = 'DISABLE' if enabled else 'ENABLE'
+        if enabled:
+            shared = tree.users > 1 or not tree.is_editable
+            if shared:
+                layout.operator("xbone.dynamics_depth_curve", text="Make Curves Single User", icon='DUPLICATE').action = 'UNLINK'
+            layout.label(text="Root to tip  ·  Multiplier 0–2×")
+            col = layout.column()
+            col.enabled = not shared
+            col.template_curve_mapping(node, "mapping")
+
+
+class XBD_PT_joint_overrides(ChainTuningPanel, bpy.types.Panel):
+    bl_idname = "PHYSICS_PT_xbone_joint_overrides"
+    bl_label = "Joint Overrides"
+
+    def draw(self, context):
+        chain = current_chain(context)
+        layout = self.layout
+        layout.prop_search(chain, "tuning_joint", context.object.data, "bones")
+        bone, depth = tuning_target(context, chain)
+        if bone is None:
+            layout.label(text="Choose a joint or select one in the viewport")
+            return
+        layout.label(text=bone.name, icon='BONE_DATA', translate=False)
+        if depth is None:
+            layout.label(text="Choose a joint below the simulated root")
+            return
+        layout.label(text=iface_("Incoming link  ·  Depth {depth:.0%}").format(depth=depth), translate=False)
+        inherited = inherited_values(chain, [depth])[depth]
+        override = bone.xbone_dynamics_override
+        for (key, label, _), value in zip(PARAMETERS, inherited):
+            enabled = getattr(override, "use_" + key)
+            row = layout.row(align=True)
+            row.operator("xbone.dynamics_joint_override", text="",
+                         icon='CHECKBOX_HLT' if enabled else 'CHECKBOX_DEHLT').parameter = key
+            if enabled:
+                row.prop(override, key, text=label)
+            else:
+                if key == 'swing':
+                    value = f"{math.degrees(value):.1f}°"
+                elif key == 'radius' and context.scene.unit_settings.system != 'NONE':
+                    units = context.scene.unit_settings
+                    value = bpy.utils.units.to_string(units.system, 'LENGTH', value * units.scale_length, precision=3)
+                else:
+                    value = f"{value:.3g}"
+                row.label(text=f"{iface_(label)}   {value}", translate=False)
 
 
 class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
@@ -706,8 +1069,9 @@ def header_stop(self, context):
         self.layout.operator("xbone.dynamics_stop", icon='PAUSE')
 
 
-classes = (XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
-           XBD_PT_physics, XBD_PT_chains, XBD_PT_colliders)
+classes = (XBD_JointOverride, XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
+           XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
+           XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))
@@ -717,6 +1081,7 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.xbone_dynamics = PointerProperty(type=XBD_Settings)
+    bpy.types.PoseBone.xbone_dynamics_override = PointerProperty(type=XBD_JointOverride)
     for callbacks, fn in handlers:
         callbacks.append(fn)
     bpy.types.VIEW3D_HT_header.prepend(header_stop)
@@ -727,6 +1092,7 @@ def unregister():
     bpy.types.VIEW3D_HT_header.remove(header_stop)
     for callbacks, fn in handlers:
         callbacks.remove(fn)
+    del bpy.types.PoseBone.xbone_dynamics_override
     del bpy.types.Object.xbone_dynamics
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

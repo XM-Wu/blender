@@ -2421,22 +2421,36 @@ static wmOperatorStatus armature_subdivide_exec(bContext *C, wmOperator *op)
   /* there may not be a number_cuts property defined (for 'simple' subdivide) */
   cuts = RNA_int_get(op->ptr, "number_cuts");
 
+  bool changed = false;
   /* loop over all editable bones */
   CTX_DATA_BEGIN_WITH_ID (C, EditBone *, ebone, selected_editable_bones, bArmature *, arm) {
     if (arm->flag & ARM_XBONE) {
       EditBone *parent = ebone->parent;
-      if (parent && (parent->flag & BONE_SELECTED) && animrig::bone_is_visible(arm, parent)) {
+      if (parent && (parent->flag & BONE_SELECTED) && !(parent->flag & BONE_EDITMODE_LOCKED) &&
+          animrig::bone_is_visible(arm, parent) &&
+          len_squared_v3v3(parent->head, ebone->head) > 1e-16f)
+      {
         EditBone *previous = parent;
         for (int cut = 1; cut <= cuts; cut++) {
           float position[3];
           interp_v3_v3v3(position, parent->head, ebone->head, float(cut) / float(cuts + 1));
           previous = xbone_insert_child(arm, previous, position);
+          /* Preserve sibling order: the first child also defines the XBone joint frame. */
+          BLI_remlink(arm->edbo, previous);
+          BLI_insertlinkbefore(arm->edbo, ebone, previous);
+          previous->flag |= parent->flag & BONE_NO_DEFORM;
+          previous->inherit_scale_mode = parent->inherit_scale_mode;
+          previous->drawtype = parent->drawtype;
+          previous->color = parent->color;
         }
+        ebone->flag &= ~BONE_CONNECTED;
         ebone->parent = previous;
-        DEG_id_tag_update(&arm->id, ID_RECALC_GEOMETRY);
+        changed = true;
+        DEG_id_tag_update(&arm->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
       }
       continue;
     }
+    changed = true;
     /* Keep track of the last bone in the editbone list. The newly created ones
      * will be appended after this one. */
     EditBone *last_bone_before_cutting = arm->edbo->last();
@@ -2507,6 +2521,11 @@ static wmOperatorStatus armature_subdivide_exec(bContext *C, wmOperator *op)
     }
   }
   CTX_DATA_END;
+
+  if (!changed) {
+    BKE_report(op->reports, RPT_WARNING, "Select both endpoints of an editable link to subdivide");
+    return OPERATOR_CANCELLED;
+  }
 
   /* NOTE: notifier might evolve. */
   WM_event_add_notifier(C, NC_OBJECT | ND_BONE_SELECT, obedit);

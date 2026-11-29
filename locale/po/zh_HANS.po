@@ -169303,3 +169303,112 @@ msgstr "时间轴每帧采样数"
 
 msgid "Evaluate animated inputs and record this many soft body samples per frame"
 msgstr "每帧按此次数求值动画输入，并记录软体模拟采样"
+
+
+msgid "Include All Descendants"
+msgstr "包含所有子孙关节"
+
+
+msgid "Simulate every branch below the root bone"
+msgstr "模拟根骨骼下方的所有分支"
+
+
+msgid "Choose a root bone for the simulated subtree"
+msgstr "请选择模拟子树的根骨骼"
+
+
+msgid "The root needs at least one child joint"
+msgstr "根骨骼需要至少一个子关节"
+
+
+msgid "Subdivide Between Joints"
+msgstr "细分关节连线"
+
+
+msgctxt "Operator"
+msgid "Subdivide Between Joints"
+msgstr "细分关节连线"
+
+
+msgid "Select both endpoints of an editable link to subdivide"
+msgstr "请选择要细分的可编辑骨段的两个端点"
+
+
+msgid "Depth Curves"
+msgstr "深度曲线"
+
+
+msgid "Joint Overrides"
+msgstr "单关节覆盖"
+
+
+msgid "Swing Limit"
+msgstr "摆角上限"
+
+
+msgid "Use Depth Curve"
+msgstr "使用深度曲线"
+
+
+msgctxt "Operator"
+msgid "Use Depth Curve"
+msgstr "使用深度曲线"
+
+
+msgid "Edit Depth Curve"
+msgstr "编辑深度曲线"
+
+
+msgctxt "Operator"
+msgid "Edit Depth Curve"
+msgstr "编辑深度曲线"
+
+
+msgid "Make Curves Single User"
+msgstr "为当前骨链独立复制曲线"
+
+
+msgctxt "Operator"
+msgid "Make Curves Single User"
+msgstr "为当前骨链独立复制曲线"
+
+
+msgid "Root to tip  ·  Multiplier 0–2×"
+msgstr "从根部到末端  ·  倍率 0–2×"
+
+
+msgid "Joint"
+msgstr "关节"
+
+
+msgid "Parameter"
+msgstr "参数"
+
+
+msgid "Leave empty to follow the active joint in the viewport"
+msgstr "留空时跟随视口中的活动关节"
+
+
+msgid "Choose a joint or select one in the viewport"
+msgstr "请选择一个关节，也可直接在视口中点选"
+
+
+msgid "Choose a joint below the simulated root"
+msgstr "请选择模拟根部下方的关节"
+
+
+msgid "Incoming link  ·  Depth {depth:.0%}"
+msgstr "父关节到此关节的骨段  ·  深度 {depth:.0%}"
+
+
+msgid "Toggle Joint Override"
+msgstr "切换单关节覆盖"
+
+
+msgctxt "Operator"
+msgid "Toggle Joint Override"
+msgstr "切换单关节覆盖"
+
+
+msgid "Switch this parameter between its chain value and a value stored on this pose bone"
+msgstr "在骨链继承值与当前姿态骨骼的专用值之间切换"

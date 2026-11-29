@@ -209,6 +209,54 @@ def verify():
             near(vertex.co, pivot + parent_rot @ (mixed - pivot))
 
 
+def verify_subdivision():
+    rig, skin = bpy.data.objects["XBone"], bpy.data.objects["Skin"]
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.select_all(action='DESELECT')
+    rig.select_set(True)
+    scene = bpy.context.scene
+
+    def snapshot(frame):
+        scene.frame_set(frame)
+        ev = skin.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        return [v.co.copy() for v in ev.data.vertices]
+
+    samples = {f: snapshot(f) for f in (1, 6, 11)}
+    original = {b.name: b.matrix_local.copy() for b in rig.data.bones}
+    bpy.ops.object.mode_set(mode='EDIT')
+    edits = rig.data.edit_bones
+    for b in edits:
+        b.select = b.select_head = b.select_tail = b.name == "Trunk"
+    edits.active = edits["Trunk"]
+    assert bpy.ops.armature.subdivide(number_cuts=2) == {'CANCELLED'}
+    assert len(edits) == len(original)
+    edits["Tip"].select = edits["Tip"].select_head = edits["Tip"].select_tail = True
+    assert bpy.ops.armature.subdivide(number_cuts=2) == {'FINISHED'}
+    assert len(edits) == len(original) + 2
+    assert edits["Branch"].parent == edits["Trunk"]
+    endpoint = edits["Tip"]
+    second, first = endpoint.parent, endpoint.parent.parent
+    assert first.parent == edits["Trunk"] and not first.use_connect and not second.use_connect
+    for i, b in enumerate((first, second), 1):
+        near(b.head, edits["Trunk"].head.lerp(endpoint.head, i / 3))
+        assert {c.name for c in b.collections} == {c.name for c in edits["Trunk"].collections}
+    bpy.ops.object.mode_set(mode='OBJECT')
+    for name, matrix in original.items():
+        for row, source in zip(rig.data.bones[name].matrix_local, matrix):
+            near(row, source)
+    for frame, expected in samples.items():
+        for actual, source in zip(snapshot(frame), expected):
+            near(actual, source)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "subdivided.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        bones = bpy.data.objects["XBone"].data.bones
+        assert len(bones) == 6 and bones["Tip"].parent.parent.parent == bones["Trunk"]
+        assert all(b.xbone_joint is not None for b in bones)
+    print("PASS native XBone subdivision: selected fork edge, existing frames, skin, animation and reload")
+
+
 if __name__ == "__main__":
     if bpy.data.filepath:
         verify()
@@ -224,4 +272,6 @@ if __name__ == "__main__":
             bpy.ops.wm.save_as_mainfile(filepath=str(path))
             bpy.ops.wm.open_mainfile(filepath=str(path))
             verify()
+        if "--" not in sys.argv:
+            verify_subdivision()
     print("XBone chain, branching, FK animation, skinning and blend round-trip passed")

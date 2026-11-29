@@ -31,8 +31,9 @@ def mesh_object(name, verts, faces, color):
     return obj
 
 
-def make_demo():
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+def make_demo(*, reset=True):
+    if reset:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.object.xbone_add(enter_editmode=True)
     rig = bpy.context.edit_object
     rig.name = data_("XBone Ponytail Preview")
@@ -274,40 +275,244 @@ def verify_parameter_undo(rig):
     print("PASS: live undo/redo of preview parameters, particle continuity and stopped-session cleanup")
 
 
+def verify_depth_tuning(rig):
+    cfg = rig.xbone_dynamics
+    chain = cfg.chains[cfg.chain_index]
+    state = dynamics.chain_state(rig, chain)
+    left = state.names.index("LeftTip")
+    right = state.names.index("RightA")
+    neutral = state.segment_values(chain, rig)
+    curve_op = bpy.ops.xbone.dynamics_depth_curve
+    override_op = bpy.ops.xbone.dynamics_joint_override
+
+    for column, (key, _, _) in enumerate(dynamics.PARAMETERS):
+        chain.curve_parameter = key
+        assert curve_op(action='ENABLE') == {'FINISHED'}
+        mapping = chain.depth_curves.nodes[key].mapping
+        for d in state.fractions:
+            assert abs(mapping.evaluate(mapping.curves[0], d) - 1.) < 1e-5
+        points = mapping.curves[0].points
+        points[-1].location = (1., .5)
+        points.new(.5, 1.5)
+        for p in points:
+            p.handle_type = 'VECTOR'
+        mapping.update()
+        values = state.segment_values(chain, rig)
+        assert abs(mapping.evaluate(mapping.curves[0], .5) - 1.5) < .01
+        assert abs(values[left][column] - neutral[left][column] * .5) < 1e-5
+        assert abs(values[1][column] - neutral[1][column]) < 1e-5
+
+    chain.curve_parameter = 'damping'
+    assert curve_op(action='DISABLE') == {'FINISHED'}
+    assert abs(state.segment_values(chain, rig)[left][2] - chain.damping) < 1e-6
+    assert curve_op(action='ENABLE') == {'FINISHED'}
+    chain.tuning_joint = "LeftTip"
+    rig.data.bones.active = rig.data.bones["LeftTip"]
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        mapping = chain.depth_curves.nodes['damping'].mapping
+        mapping.curves[0].points[-1].location = (1., .25)
+        mapping.update()
+        preview.tick(1)
+        assert dynamics._session is preview and abs(state.segment_values(chain, rig)[left][2] - .25 * chain.damping) < 1e-5
+        mapping.curves[0].points[-1].location = (1., .5)
+        mapping.update()
+        before = state.segment_values(chain, rig)
+        assert override_op(parameter='swing') == {'FINISHED'}
+        entry = rig.pose.bones["LeftTip"].xbone_dynamics_override
+        assert abs(entry.swing - before[left][3]) < 1e-5
+        entry.swing = 0.
+        assert override_op(parameter='radius') == {'FINISHED'}
+        entry.radius = .09
+        values = state.segment_values(chain, rig)
+        assert values[left][:3] == before[left][:3] and values[left][3] == 0.
+        assert abs(values[left][4] - .09) < 1e-5 and values[right] == before[right]
+        rig_name = rig.name
+        bpy.ops.ed.undo_push(message="Joint override")
+        entry.radius = .12
+        bpy.ops.ed.undo_push(message="Change bone radius")
+        assert bpy.ops.ed.undo() == {'FINISHED'}
+        rig = bpy.data.objects[rig_name]
+        chain = rig.xbone_dynamics.chains[0]
+        assert dynamics._session and abs(rig.pose.bones["LeftTip"].xbone_dynamics_override.radius - .09) < 1e-5
+        assert bpy.ops.ed.redo() == {'FINISHED'}
+        rig = bpy.data.objects[rig_name]
+        chain = rig.xbone_dynamics.chains[0]
+        preview = dynamics._session
+        assert preview and abs(rig.pose.bones["LeftTip"].xbone_dynamics_override.radius - .12) < 1e-5
+        frame = bpy.context.scene.frame_current
+        for _ in range(20):
+            preview.tick(1)
+        evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        def direction_angle(name):
+            p, b = evaluated.pose.bones[name], rig.data.bones[name]
+            return (p.head - p.parent.head).angle(b.head_local - b.parent.head_local)
+        assert direction_angle("LeftTip") < .001 and direction_angle("RightA") > .01
+        assert bpy.context.scene.frame_current == frame
+        assert override_op(parameter='swing') == {'FINISHED'}
+        assert state.segment_values(chain, rig)[left][3] == before[left][3]
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+
+    # Duplicated objects may share the curve datablock. Editing a private copy
+    # must not change the other rig's curve.
+    dup = rig.copy()
+    bpy.context.scene.collection.objects.link(dup)
+    old = dup.xbone_dynamics.chains[0].depth_curves
+    assert old == chain.depth_curves
+    assert curve_op(action='UNLINK') == {'FINISHED'}
+    assert old != chain.depth_curves
+    saved_name = rig.name
+    rig.data.bones["LeftTip"].name = "Fine tip"
+    assert abs(rig.pose.bones["Fine tip"].xbone_dynamics_override.radius - .12) < 1e-5
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder) / "tuned.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.data.objects[saved_name]
+        cfg = rig.xbone_dynamics
+        chain = cfg.chains[0]
+        state = dynamics.chain_state(rig, chain)
+        value = state.segment_values(chain, rig)[state.names.index("Fine tip")]
+        assert abs(value[4] - .12) < 1e-5 and abs(value[2] - .5 * chain.damping) < 1e-5
+        tree_name = chain.depth_curves.name
+        assert bpy.ops.xbone.dynamics_edit(action='REMOVE_CHAIN', index=0) == {'FINISHED'}
+        assert tree_name not in bpy.data.node_groups
+    print("PASS editable depth curves, live per-joint overrides, fork isolation, undo, rename and reload")
+
+
+def verify_subtree():
+    """A fork has one driven rotation and one shared pivot for all of its branches."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    edit = rig.data.edit_bones
+    root = edit.active
+    root.name = "Trunk"
+    root.head, root.tail = (0, 0, 0), (0, .1, 0)
+    def joint(name, parent, xyz):
+        bone = edit.new(name)
+        bone.head = xyz
+        bone.tail = Vector(xyz) + Vector((0, .1, 0))
+        bone.parent = edit[parent]
+    joint("Fork", "Trunk", (.3, 0, .04))
+    joint("Left", "Fork", (.53, -.2, .07))
+    joint("Right", "Fork", (.51, .17, .08))
+    joint("LeftTip", "Left", (.79, -.3, .08))
+    joint("RightA", "Right", (.72, .31, .13))
+    joint("RightB", "Right", (.75, .13, .03))
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    c = cfg.chains.add()
+    c.root, c.all_descendants = "Trunk", True
+    s = bpy.context.scene
+    frame = s.frame_current
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        chain = preview.chains[0]
+        assert len(chain.names) == 7
+        assert {chain.names[i] for i in chain.drivers} == {"Trunk", "Fork", "Left", "Right"}
+        for _ in range(20):
+            preview.tick(1)
+        evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        for i, name in enumerate(chain.names):
+            assert (evaluated.pose.bones[name].head - chain.positions[i]).length < 3e-5, name
+            assert len(rig.pose.bones[name].constraints) == int(i in chain.drivers)
+        for name in ("LeftTip", "RightA", "RightB"):
+            assert (evaluated.pose.bones[name].head - rig.data.bones[name].head_local).length > .015
+        for parent, first, second in (("Fork", "Left", "Right"), ("Right", "RightA", "RightB")):
+            def angle(get):
+                return (get(first) - get(parent)).angle(get(second) - get(parent))
+            assert abs(angle(lambda n: evaluated.pose.bones[n].head) -
+                       angle(lambda n: rig.data.bones[n].head_local)) < 1e-4
+        assert s.frame_current == frame
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    assert not any(b.constraints for b in rig.pose.bones)
+    # Existing dynamics settings must discover joints inserted afterwards.
+    bpy.ops.object.mode_set(mode='EDIT')
+    for b in rig.data.edit_bones:
+        b.select = b.select_head = b.select_tail = b.name in {"Fork", "Left", "Right"}
+    assert bpy.ops.armature.subdivide(number_cuts=1) == {'FINISHED'}
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        dynamics._session.tick(2)
+        assert len(dynamics._session.chains[0].names) == 9
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    print("PASS XBone subtree, nested forks, shared pivots, pose output and stop")
+    # Chain presets must affect a whole branching subtree even with global gravity enabled.
+    initial_settings = {key: getattr(c, key) for key in dynamics.CHAIN_PRESETS['CHEST']}
+    custom_gravity = c.use_custom_gravity
+    for preset in ('SKIRT', 'CHEST'):
+        assert bpy.ops.xbone.dynamics_chain_preset(preset=preset) == {'FINISHED'}
+        assert c.use_custom_gravity and c.gravity == dynamics.CHAIN_PRESETS[preset]['gravity']
+        assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+        try:
+            preview = dynamics._session
+            preview.tick(0)
+            chain = preview.chains[0]
+            initial = chain.positions[-1].copy()
+            for _ in range(20):
+                preview.tick(1)
+            delta = (chain.positions[-1] - initial).length
+            assert (delta < 1e-5 if preset == 'CHEST' else delta > .001), (preset, delta)
+        finally:
+            bpy.ops.xbone.dynamics_stop()
+    for key, value in initial_settings.items():
+        setattr(c, key, value)
+    c.use_custom_gravity = custom_gravity
+    verify_depth_tuning(rig)
+
+
 def window_test(rig):
-    """Exercise the real clock and the viewport header using Blender APIs."""
+    """Exercise the real timer and the native 3D View header in both gizmo modes."""
+    from types import SimpleNamespace
+
     tip = rig.xbone_dynamics.chains[0].tip
     initial = rig.pose.bones[tip].head.copy()
     frame = bpy.context.scene.frame_current
-    drawn = []
-    def observe_header(self, context):
-        if dynamics._session and context.scene == dynamics._session.scene:
-            drawn.append(context.area.type == 'VIEW_3D')
+    drawn = set()
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
 
-    bpy.types.VIEW3D_HT_header.append(observe_header)
+    def observed_header(header, context):
+        def operator(identifier, **kw):
+            if identifier == "xbone.dynamics_stop" and kw.get("icon") == 'PAUSE':
+                drawn.add(context.space_data.show_gizmo)
+            return header.layout.operator(identifier, **kw)
+        dynamics.header_stop(SimpleNamespace(layout=SimpleNamespace(operator=operator)), context)
+
+    bpy.types.VIEW3D_HT_header.prepend(observed_header)
     start = time.monotonic()
 
     def check():
         try:
             if dynamics._session is None:
+                area.spaces.active.show_gizmo = True
                 assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
-                return 0.1
-            if (not drawn or (rig.pose.bones[tip].head-initial).length < 0.05) and time.monotonic()-start < 12:
-                return 0.1
-            assert drawn and all(drawn), "Live viewport header did not draw"
-            assert (rig.pose.bones[tip].head-initial).length >= 0.05
+                return .1
+            if True in drawn:
+                area.spaces.active.show_gizmo = False
+            if (len(drawn) < 2 or (rig.pose.bones[tip].head - initial).length < .05) and time.monotonic() - start < 12:
+                return .1
+            assert drawn == {True, False}
+            assert (rig.pose.bones[tip].head - initial).length >= .05
             assert bpy.context.scene.frame_current == frame
             assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
             assert not bpy.ops.xbone.dynamics_stop.poll()
-            assert (rig.pose.bones[tip].head-initial).length < 0.001
-            print("PASS: live timer, paused timeline, viewport header and pose recovery", flush=True)
+            assert (rig.pose.bones[tip].head - initial).length < .001
+            print("PASS: live timer, header stop in both gizmo modes and pose recovery", flush=True)
         except Exception:
             traceback.print_exc()
-        bpy.types.VIEW3D_HT_header.remove(observe_header)
+        bpy.types.VIEW3D_HT_header.remove(observed_header)
         bpy.ops.wm.quit_blender()
         return None
 
-    bpy.app.timers.register(check, first_interval=0.25)
+    bpy.app.timers.register(check, first_interval=.25)
 
 
 def move_gizmo_test():
@@ -395,9 +600,18 @@ def move_gizmo_test():
 if __name__ == "__main__":
     if "--gizmo-test" in sys.argv:
         move_gizmo_test()
+    elif "--window-test" in sys.argv:
+        def begin_window_test():
+            win = bpy.context.window_manager.windows[0]
+            area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
+            region = next(r for r in area.regions if r.type == 'WINDOW')
+            with bpy.context.temp_override(window=win, area=area, region=region):
+                rig, _ = make_demo(reset=False)
+                window_test(rig)
+            return None
+        bpy.app.timers.register(begin_window_test, first_interval=.25)
     else:
         rig, hair = make_demo()
-        if "--window-test" in sys.argv:
-            window_test(rig)
-        elif "--demo" not in sys.argv:
+        if "--demo" not in sys.argv:
             verify(rig, hair)
+            verify_subtree()

@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 import xbone_rigging
 from xbone_rigging import selector_board
 
@@ -277,8 +277,12 @@ close(bpy.context.scene.cursor.location, cursor_position, "cursor position prese
 with Path(xbone_rigging.__file__).with_name("biped_bind.json").open() as stream:
     reference = json.load(stream)
 skin = {b["xbiped_legacy_name"]: b.parent["xbiped_legacy_name"] if b.parent else None
-        for b in rig.data.bones if b.use_deform}
+        for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" in b}
 assert skin == {name: entry[0] for name, entry in reference.items()}
+assert {b.name for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" not in b} == {
+    f"{support}_{side}" for side in "lr"
+    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "elbow_outer",
+                    "hip_outward_tip", "hip_downward_tip", "hip_backward_tip", "hip_reverse_tip")}
 for comp in ("leg_L0", "leg_R0"):
     check_leg(rig, comp)
     check_bend_control(rig, comp)
@@ -288,6 +292,14 @@ for comp in ("arm_L0", "arm_R0"):
 assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
 rig_name = rig.name
 rig.pose.bones["IK.leg_R0_ankle"]["knee_glide"] = 2.5
+rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_max_scale"] = 1.75
+rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_start"] = 75.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_full"] = 150.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_start"] = 45.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] = 110.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] = 2.
+rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] = 1.8
+rig.pose.bones["IK.leg_R0_ankle"]["hip_support_x_only"] = False
 update(rig)
 saved = {n: rig.pose.bones[n].head.copy() for n in
          ("leg_L0_knee", "knee_l", "leg_R0_knee", "foot_r",
@@ -308,6 +320,15 @@ with tempfile.TemporaryDirectory() as directory:
     assert rig["rigging_guide"]["xbiped"]
     assert "knee_glide" in rig.pose.bones["IK.leg_R0_ankle"]
     assert rig.pose.bones["IK.leg_R0_ankle"]["knee_glide"] == 2.5
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_max_scale"] == 1.75
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_start"] == 75.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_full"] == 150.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_start"] == 45.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_full"] == 110.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_downward_max_scale"] == 2.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["hip_backward_max_scale"] == 1.8
+    assert not rig.pose.bones["IK.leg_R0_ankle"]["hip_support_x_only"]
+    assert not any(rig.pose.bones["hip_backward_r"].lock_rotation)
     assert rig.pose.bones["IK.leg_L0_ankle"]["maxstretch"] == 1.
     assert rig.pose.bones["IK.leg_R0_ankle"]["maxstretch"] == 1.25
     assert abs(rig.pose.bones["FK.leg_L0_knee_bend"].rotation_euler.x-math.radians(120)) < .0001
@@ -355,3 +376,256 @@ assert rig.data.bones["knee_l"]["xbiped_legacy_name"] == "leg_L0_5_jnt"
 assert abs(obj.vertex_groups["knee_l"].weight(0) - .8) < 1e-6
 assert rig.data.bones["thigh_roll_03_l"].parent.name == "thigh_roll_02_l"
 print("XBiped legacy migration, conflict preflight, keyed paths and variable leg divisions passed")
+
+
+def check_hip_support(rig, side):
+    pose = rig.pose.bones
+    comp = "leg_" + side + "0"
+    suffix = side.lower()
+    ctl = pose["IK." + comp + "_ankle"]
+    rig[ctl["blend_property"]] = 0.
+    update(rig)
+    fk = pose["FK." + comp]
+    rest_fk = fk.matrix.copy()
+    support = pose["hip_outward_" + suffix]
+    end = pose["MCH.HipOutwardEnd." + suffix]
+    lower = pose["hip_downward_" + suffix]
+    lower_end = pose["MCH.HipDownwardEnd." + suffix]
+    back = pose["hip_backward_" + suffix]
+    back_end = pose["MCH.HipBackwardEnd." + suffix]
+    thigh = pose["thigh_" + suffix]
+    fold_rest_axis = Vector((0, -1, 0))
+    close((lower.bone.tail_local - lower.bone.head_local).normalized(), fold_rest_axis, "fold rest axis")
+    close((lower.tail - lower.head).normalized(), fold_rest_axis, "neutral fold direction")
+    close((back.bone.tail_local - back.bone.head_local).normalized(), Vector((0, 1, 0)), "+Y rest axis")
+    assert back.parent.name == "pelvis" and not back_end.bone.use_deform
+    assert lower.parent.name == "pelvis" and not lower_end.bone.use_deform
+    opposite = pose["hip_outward_" + ("r" if side == "L" else "l")]
+    assert support.parent.name == "pelvis" and not end.bone.use_deform
+    rest_length = support.bone.length
+    outward = (support.tail - support.head).normalized()
+    assert outward.x * (1 if side == "L" else -1) > .99
+    hip = pose[comp]
+    reverse = pose["hip_reverse_" + suffix]
+    parents = (support, lower, back, reverse)
+    tips = [pose[f"hip_{direction}_tip_{suffix}"] for direction in ("outward", "downward", "backward", "reverse")]
+    for parent, tip in zip(parents, tips):
+        assert tip.parent == parent and tip.bone.use_deform
+        assert abs(tip.bone.length / parent.bone.length - .15) < 1e-4
+        close(tip.bone.head_local, parent.bone.tail_local, "connected hip tip at rest")
+    down = (pose["MCH.Curve." + comp + ".femoralPivot"].head - hip.head).normalized()
+    axis = down.cross(outward).normalized()
+    mesh = bpy.data.meshes.new("Outer hip skin")
+    mesh.from_pydata([b.bone.tail_local for b in (*parents, *tips)], [], [])
+    obj = bpy.data.objects.new(mesh.name, mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.matrix_world = rig.matrix_world
+    for i, bone in enumerate((*parents, *tips)):
+        obj.vertex_groups.new(name=bone.name).add([i], 1, 'REPLACE')
+    obj.modifiers.new("Bind", 'ARMATURE').object = rig
+
+    def check_thigh_follow(scale):
+        parent = support.parent
+        pelvis_delta = parent.matrix.to_quaternion() @ parent.bone.matrix_local.to_quaternion().inverted()
+        thigh_delta = thigh.matrix.to_quaternion() @ thigh.bone.matrix_local.to_quaternion().inverted()
+        vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        for i, bone in enumerate(parents):
+            rest_rot = bone.bone.matrix_local.to_quaternion()
+            relative = rest_rot.inverted() @ pelvis_delta.inverted() @ thigh_delta @ rest_rot
+            locked = ctl["hip_support_x_only"]
+            if locked:
+                angle = relative.to_swing_twist('X')[1] + bone.rotation_euler.x
+                local = Quaternion((1, 0, 0), angle)
+            else:
+                local = relative @ bone.rotation_euler.to_quaternion()
+            orientation = pelvis_delta @ rest_rot @ local
+            assert abs(orientation.dot(bone.matrix.to_quaternion())) > .99999, bone.name
+            assert tuple(bone.lock_rotation) == (False, locked, locked)
+            expected = hip.head + orientation @ Vector((0, bone.bone.length * bone.scale.y, 0))
+            close(bone.head, hip.head, "hip pivot")
+            close(bone.tail, expected, "local X extension")
+            close(vertices[i].co, expected, "weighted skin follows hip support")
+            tip = tips[i]
+            close(tip.head, expected, "tip follows parent tail")
+            close(tip.tail, expected + (bone.tail - bone.head) * .15, "tip inherits stretch once")
+            close(vertices[len(parents) + i].co, tip.tail, "weighted tip vertex")
+        assert abs(lower.scale.y - scale) < 1e-4
+
+    assert ctl["hip_support_x_only"]
+    assert ctl["hip_outward_start"] == 90. and ctl["hip_outward_full"] == 180.
+    ctl["hip_outward_start"], ctl["hip_outward_full"] = 60., 135.
+    ctl["hip_downward_start"], ctl["hip_downward_full"], ctl["hip_downward_max_scale"] = 80., 115., 2.
+    ctl["hip_backward_start"], ctl["hip_backward_full"], ctl["hip_backward_max_scale"] = 60., 135., 1.8
+    reverse_axis = (hip.bone.head_local - pose[comp + "_knee"].bone.head_local).normalized()
+    close((reverse.bone.tail_local - reverse.bone.head_local).normalized(), reverse_axis, "reverse rest axis")
+    for bone in (support, lower, back, reverse):
+        assert abs(bone.bone.length - .12 * (hip.bone.head_local - pose[comp + "_knee"].bone.head_local).length) < 1e-6
+    ctl["hip_reverse_start"], ctl["hip_reverse_full"], ctl["hip_reverse_max_scale"] = 60., 135., 1.5
+    for angle, scale in ((0, 1), (59, 1), (60, 1), (97.5, 1.25), (135, 1.5), (165, 1.5), (0, 1)):
+        frame = Matrix.Rotation(math.radians(angle), 4, axis) @ rest_fk
+        frame.translation = rest_fk.translation
+        fk.matrix = frame
+        update(rig)
+        assert abs(support.length / rest_length - scale) < 1e-4, (angle, support.scale[:])
+        assert abs(opposite.scale.y - 1) < 1e-4
+        close(support.head, hip.head, "fixed hip pivot")
+        lower_scale = 1 if angle <= 80 else 2 if angle >= 115 else 1.5
+        assert abs(lower.scale.y - lower_scale) < 1e-4
+        assert abs(back.scale.y - (1 + 1.6 * (scale - 1))) < 1e-4
+        check_thigh_follow(lower_scale)
+        assert abs(reverse.scale.y - scale) < 1e-4
+        vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        close(vertices[len(parents)].co, end.head, "outer hip tip display endpoint")
+        if angle == 97.5:
+            assert bpy.ops.xbone.match_limb(control=ctl.name, mode='IK') == {'FINISHED'}
+            update(rig)
+            assert abs(support.scale.y - scale) < 1e-4
+            assert abs(lower.scale.y - lower_scale) < 1e-4
+            assert abs(back.scale.y - 1.4) < 1e-4
+            check_thigh_follow(lower_scale)
+            ctl["hip_support_x_only"] = False
+            update(rig)
+            check_thigh_follow(lower_scale)
+            assert tuple(opposite.lock_rotation) == (False, True, True)
+            ctl["hip_support_x_only"] = True
+            ctl["hip_downward_max_scale"] = 1.
+            update(rig)
+            assert abs(lower.scale.y - 1) < 1e-4 and abs(support.scale.y - scale) < 1e-4
+            assert abs(back.scale.y - 1.4) < 1e-4
+            check_thigh_follow(1.)
+            ctl["hip_downward_max_scale"] = 2.
+            ctl["hip_outward_max_scale"] = 1.
+            update(rig)
+            assert abs(support.length - rest_length) < 1e-5
+            ctl["hip_outward_max_scale"] = 2.
+            update(rig)
+            assert abs(support.scale.y - 1.5) < 1e-4
+            ctl["hip_outward_full"] = ctl["hip_outward_start"]
+            update(rig)
+            assert abs(support.scale.y - 1) < 1e-4
+            ctl["hip_outward_full"] = 135.
+            ctl["hip_outward_max_scale"] = 1.5
+            assert bpy.ops.xbone.match_limb(control=ctl.name, mode='FK') == {'FINISHED'}
+    # A quarter turn about armature X carries the rest -Y shaft toward -Z.
+    frame = Matrix.Rotation(math.radians(90), 4, 'X') @ rest_fk
+    frame.translation = rest_fk.translation
+    fk.matrix = frame
+    update(rig)
+    assert (lower.tail - lower.head).normalized().z < -.95
+    check_thigh_follow(lower.scale.y)
+    # Axial twist and moving the entire character must not activate a hip support.
+    frame = Matrix.Rotation(math.radians(150), 4, down) @ rest_fk
+    frame.translation = rest_fk.translation
+    fk.matrix = frame
+    update(rig)
+    assert abs(support.scale.y - 1) < 1e-4
+    check_thigh_follow(1.)
+    # Rotation limits also apply to values assigned directly or via animation.
+    for bone in (support, lower, back, reverse):
+        bone.rotation_euler = (.24, -.21, .17)
+    update(rig)
+    check_thigh_follow(1.)
+    ctl["hip_support_x_only"] = False
+    update(rig)
+    check_thigh_follow(1.)
+    ctl["hip_support_x_only"] = True
+    for bone in (support, lower, back, reverse):
+        bone.rotation_euler = (0, 0, 0)
+    fk.matrix = rest_fk
+    update(rig)
+
+
+def check_bisector(rig, comp, kind, tip_name, pivot):
+    p = rig.pose.bones
+    mid_name = comp + "_" + kind
+    tip_name = comp + "_" + tip_name
+    ctl, fk = p["IK." + tip_name], p["FK." + mid_name]
+    prefix = kind + "_outer"
+    support = p[prefix + "_" + comp[-2].lower()]
+    rig[ctl["blend_property"]] = 0.
+    ctl[prefix + "_start"], ctl[prefix + "_full"], ctl[prefix + "_max_scale"] = 60., 150., 2.
+    update(rig)
+    proximal, mid, tip = p["MCH.Curve." + comp + "." + pivot + "Pivot"], p[mid_name], p[tip_name]
+    def segments():
+        return (proximal.head - p[comp].head).normalized(), (tip.head - mid.head).normalized()
+    u, v = segments()
+    axis = u.cross(v).normalized()
+    rest = fk.matrix.copy()
+    skin = bpy.data.meshes.new("Bisector skin")
+    skin.from_pydata([support.bone.tail_local], [], [])
+    obj = bpy.data.objects.new(skin.name, skin)
+    bpy.context.collection.objects.link(obj)
+    obj.matrix_world = rig.matrix_world
+    obj.vertex_groups.new(name=support.name).add([0], 1, 'REPLACE')
+    obj.modifiers.new("Bind", 'ARMATURE').object = rig
+
+    def verify(angle, length_ratio):
+        a, b = segments()
+        assert abs(math.degrees(a.angle(b)) - angle) < .15
+        assert abs(support.scale.y - length_ratio) < .002
+        if angle <= 8:
+            assert support.constraints[-1].influence < 1e-5
+        elif angle == 11.5:
+            assert abs(support.constraints[-1].influence - .5) < .002
+        close(support.head, (proximal.head + mid.head) * .5, "bend center", .0003)
+        if angle >= 15:
+            assert (support.tail - support.head).normalized().dot((a - b).normalized()) > .999
+        close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co,
+              support.tail, "weighted outer bend", .0003)
+
+    for angle, ratio in ((0, 1), (4, 1), (8, 1), (11.5, 1), (15, 1), (60, 1), (105, 1.5), (150, 2), (30, 1)):
+        frame = Matrix.Rotation(math.radians(angle) - u.angle(v), 4, axis) @ rest
+        frame.translation = rest.translation
+        fk.matrix = frame
+        update(rig)
+        verify(angle, ratio)
+        if angle == 105:
+            for mode in ('IK', 'FK'):
+                assert bpy.ops.xbone.match_limb(control=ctl.name, mode=mode) == {'FINISHED'}
+                update(rig)
+                verify(angle, ratio)
+
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.xbone.biped_guide(template='xbiped')
+bpy.ops.xbone.build_rig()
+rig = bpy.context.object
+rig.rotation_euler.x = math.radians(112)
+rig.location = (2, 3, 4)
+rig.scale = (1.3, 1.3, 1.3)
+for side in "LR":
+    check_hip_support(rig, side)
+    check_bisector(rig, "leg_" + side + "0", "knee", "ankle", "femoral")
+    check_bisector(rig, "arm_" + side + "0", "elbow", "wrist", "humeral")
+assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
+print("XBiped lateral hip supports: thresholds, actual skin deformation, IK/FK and independent gains passed")
+
+# A fitted guide can have a tiny sideways offset even with a forward knee pole
+# or a backward elbow pole. The near-straight bisector alone would point sideways.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.xbone.biped_guide(template='xbiped')
+guide = bpy.context.object
+bpy.ops.object.mode_set(mode='EDIT')
+edit = guide.data.edit_bones
+limbs = [(f"{kind}_{s}0", mid, end) for s in "LR"
+         for kind, mid, end in (("leg", "knee", "ankle"), ("arm", "elbow", "wrist"))]
+for comp, mid, end in limbs:
+    a, b, c = (edit[n].head.copy() for n in (comp, comp + "_" + mid, comp + "_" + end))
+    along = (c - a).normalized()
+    lateral = along.cross(b - a).normalized()
+    pivot = a + along * (b - a).dot(along) + lateral * (.015 * (b - a).length)
+    edit[comp + "_" + mid].translate(pivot - b)
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.xbone.build_rig()
+rig = bpy.context.object
+for comp, mid, end in limbs:
+    bones = rig.data.bones
+    a, b, c = (bones[n].head_local for n in (comp, comp + "_" + mid, comp + "_" + end))
+    upper, lower = (b - a).normalized(), (c - b).normalized()
+    along = (upper + lower).normalized()
+    pole = bones["Pole." + comp + "_" + mid].head_local - b
+    expected = (pole - along * pole.dot(along)).normalized()
+    assert expected.dot((upper - lower).normalized()) < .5
+    support = rig.pose.bones[mid + "_outer_" + comp[-2].lower()]
+    close((support.bone.tail_local - support.bone.head_local).normalized(), expected, "rest pole direction")
+    close((support.tail - support.head).normalized(), expected, "neutral pose pole direction")

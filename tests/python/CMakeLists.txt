@@ -1992,6 +1992,9 @@ if(WITH_UI_TESTS)
     test_render.animation_rendering_and_player
     test_bpy_types.unregister_referenced_type
     test_drag_interactions.view3d_object_drag
+    test_drag_interactions.skin_box_fill
+    test_drag_interactions.skin_brush_radius_undo
+    test_drag_interactions.viewport_weight_slider
     test_drag_interactions.viewport_navigation_drags
     test_drag_interactions.node_single_drag
     test_drag_interactions.node_multiple_drag
@@ -2000,6 +2003,7 @@ if(WITH_UI_TESTS)
     test_drag_interactions.uv_editor_drag
     test_drag_interactions.image_editor_pan
     test_drop_interactions.view3d_drop_world
+    test_drop_interactions.outliner_reorder_referenced_object
     test_drop_interactions.view3d_drop_world_session_uid
     test_drop_interactions.view3d_drop_world_cancel
     test_drop_interactions.ui_drop_material_slot

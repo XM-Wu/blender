@@ -81,6 +81,42 @@ scaled to forearm length. Rotate the outer elbow arc around local X in FK, or se
 **Elbow FK** in the Selector. In IK the wrist position, pole and independent wrist rotation
 controls remain available. XBiped arms also start with **Max Stretch = 1**.
 
+### Hip supports
+
+Each XBiped leg has four pelvis-parented hip supports. Paint `hip_outward_l` or
+`hip_outward_r` for the outer hip and `hip_downward_l` or `hip_downward_r` for the
+lower gluteal fold. Both start at the hip pivot. In Rest Pose the fold support on
+both sides points along the armature's local **−Y** axis. Paint `hip_backward_l`
+or `hip_backward_r` for the opposing **+Y** direction. The fourth support,
+`hip_reverse_l` or `hip_reverse_r`, points away from the knee at rest. All four
+start at the hip and are 12% of the fitted thigh length. In Pose Mode each support
+extracts the thigh's rotation about its own local X axis relative to the pelvis.
+Manual X rotation adds to that motion. **Rigging → Pose Controls → Left Leg / Right
+Leg → Hip Supports: Local X Only** switches all four supports on that side together.
+It defaults to on. Turn it off for full thigh rotation and free manual rotation.
+Both settings use the same stretch thresholds and local Y length driver. Each support
+ends in a connected, separately paintable tip, such as `hip_downward_tip_l`.
+The tip is 15% of its parent's rest length and inherits the parent's stretch and rotation.
+Under **Rigging → Pose Controls**, each leg and direction has its own **Stretch
+Start (°)**, **Full Stretch (°)** and **Max Stretch Scale**. The defaults are
+90°, 180° and 1.5×. For example, a range of 60° to 135°
+reaches half its extension at 97.5° and holds its maximum above 135°. A maximum of 1
+or a full-stretch angle at or below the start angle gives the rest length.
+
+The driver measures the solved thigh direction relative to its rest direction in the
+pelvis frame, so FK and IK share the same response. For an existing rig use **Guide →
+Apply Guide and Rebuild**, then assign the new influences in Weight Paint.
+
+### Outer knee and elbow supports
+
+Paint `knee_outer_l/r` over the kneecap and `elbow_outer_l/r` over the elbow point.
+Each joint follows the midpoint between the two solved bend pivots. Its shaft
+bisects the outer bend angle in both FK and IK. For a guide bent by 8° or less in
+rest pose, the support points toward the guide's knee or elbow pole, projected
+perpendicular to the limb. In pose, the support follows its inherited rest direction
+through 8° and blends into the geometric outer bisector from 8° to 15°. Each limb has its own
+stretch settings in **Pose Controls**, defaulting to 60° start, 150° full and 1.5×.
+
 ### XBiped deform bone names
 
 New XBiped rigs use anatomical skin joint names in Weight Paint, vertex groups and deform-only

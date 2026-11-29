@@ -536,23 +536,6 @@ class USERPREF_PT_edit_annotations(EditingPanel, CenterAlignMixIn, Panel):
         col.prop(edit, "grease_pencil_eraser_radius", text="Eraser Radius")
 
 
-class USERPREF_PT_edit_weight_paint(EditingPanel, CenterAlignMixIn, Panel):
-    bl_label = "Weight Paint"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw_centered(self, context, layout):
-        prefs = context.preferences
-        view = prefs.view
-
-        layout.use_property_split = False
-
-        layout.prop(view, "use_weight_color_range", text="Custom Gradient")
-
-        col = layout.column()
-        col.active = view.use_weight_color_range
-        col.template_color_ramp(view, "weight_color_range", expand=True)
-
-
 class USERPREF_PT_edit_text_editor(EditingPanel, CenterAlignMixIn, Panel):
     bl_label = "Text Editor"
     bl_options = {'DEFAULT_CLOSED'}
@@ -3136,7 +3119,6 @@ classes = (
     USERPREF_PT_edit_objects_duplicate_data,
     USERPREF_PT_edit_cursor,
     USERPREF_PT_edit_annotations,
-    USERPREF_PT_edit_weight_paint,
     USERPREF_PT_edit_gpencil,
     USERPREF_PT_edit_text_editor,
     USERPREF_PT_edit_node_editor,

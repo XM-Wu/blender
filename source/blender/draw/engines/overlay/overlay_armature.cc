@@ -2175,8 +2175,11 @@ void Armatures::draw_armature_edit(Armatures::DrawContext *ctx)
     if (xbone && guide.enabled()) {
       float4x4 frame;
       ED_armature_ebone_to_mat4(eBone, frame.ptr());
-      guide.add(frame, eBone->prop, eBone->parent ? eBone->parent->head : nullptr,
-                select_id, boneflag & BONE_SELECTED);
+      guide.add(frame,
+                eBone->prop,
+                eBone->parent ? eBone->parent->head : nullptr,
+                select_id,
+                boneflag & BONE_SELECTED);
       draw_bone_update_disp_matrix_default(bone);
     }
     else if (xbone) {
@@ -2338,8 +2341,11 @@ void Armatures::draw_armature_pose(Armatures::DrawContext *ctx)
     }
 
     if (xbone && guide.enabled()) {
-      guide.add(float4x4(pchan->pose_mat), bone->prop, pchan->parent ? pchan->parent->pose_head : nullptr,
-                select_id, boneflag & BONE_SELECTED);
+      guide.add(float4x4(pchan->pose_mat),
+                bone->prop,
+                pchan->parent ? pchan->parent->pose_head : nullptr,
+                select_id,
+                boneflag & BONE_SELECTED);
       draw_bone_update_disp_matrix_default(bone_ptr);
     }
     else if (xbone && !use_custom_shape) {

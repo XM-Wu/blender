@@ -4,8 +4,8 @@ from pathlib import Path
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import EnumProperty, FloatProperty, StringProperty
-from bpy.types import Header, Operator, Panel
+from bpy.props import CollectionProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.types import Header, Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Vector
 
@@ -509,6 +509,10 @@ class RIGGING_PT_guide(RiggingPanel, Panel):
                                    ("supportJoints", "Support Joints"), ("division", "Divisions")):
                     if key in bone:
                         layout.prop(bone, '["' + key + '"]', text=label)
+                if bone.select and not bone.lock and guide_display.custom_fk_locator(bone):
+                    box = layout.box()
+                    box.label(text="FK Controller")
+                    box.prop(obj.data, "xbone_guide_fk_scale")
         label = "Apply Guide and Rebuild" if rebuild.target_for(context, obj) else "Build Rig"
         layout.operator("xbone.build_rig", text=label)
 
@@ -629,6 +633,37 @@ class RIGGING_PT_hands(RiggingPanel, Panel):
                     body.prop(host, '["' + key + '"]', text=key.replace("_", " ").title(), slider=True)
 
 
+class XBONE_PG_open_pose_section(PropertyGroup):
+    """The name identifies an expanded pose section on this screen"""
+
+
+class XBONE_OT_toggle_pose_section(Operator):
+    bl_idname = "xbone.toggle_pose_section"
+    bl_label = "Expand or Collapse Pose Controls"
+    bl_options = {'INTERNAL'}
+
+    section: StringProperty()
+
+    def execute(self, context):
+        sections = context.screen.xbone_open_pose_sections
+        index = sections.find(self.section)
+        if index < 0:
+            sections.add().name = self.section
+        else:
+            sections.remove(index)
+        context.area.tag_redraw()
+        return {'FINISHED'}
+
+
+def draw_pose_foldout(layout, sections, identifier, title):
+    expanded = identifier in sections
+    row = layout.row()
+    row.alignment = 'LEFT'
+    row.operator("xbone.toggle_pose_section", text=title, emboss=False,
+                 icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT').section = identifier
+    return expanded
+
+
 class RIGGING_PT_pose(RiggingPanel, Panel):
     bl_label = "Pose Controls"
 
@@ -644,7 +679,8 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
             for key in active.keys():
                 if key.startswith(("mouth_","neck_","spine_","shoulder_","control_")):
                     layout.prop(active,'["'+bpy.utils.escape_identifier(key)+'"]',text=key)
-        limbs = layout.grid_flow(row_major=True, columns=-2, even_columns=True)
+        sections = context.screen.xbone_open_pose_sections
+        limbs = layout.grid_flow(row_major=True, columns=2, even_columns=True)
         for control in obj.pose.bones:
             prop = control.get("blend_property")
             if prop:
@@ -652,7 +688,9 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                 limb = prop.removeprefix("IK ")
                 title = {"arm_L0": "Left Arm", "arm_R0": "Right Arm",
                          "leg_L0": "Left Leg", "leg_R0": "Right Leg"}.get(limb)
-                box.label(text=title or control.name.removeprefix("IK."))
+                panel_id = "pose_limb_" + prop
+                if not draw_pose_foldout(box, sections, panel_id, title or control.name.removeprefix("IK.")):
+                    continue
                 box.prop(obj, '["' + bpy.utils.escape_identifier(prop) + '"]', text="FK / IK Blend", slider=True)
                 if "elbow_glide" in control:
                     box.prop(control, '["elbow_glide"]', text="Elbow Glide", slider=True)
@@ -660,6 +698,22 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                 if "knee_glide" in control:
                     box.prop(control, '["knee_glide"]', text="Knee Glide", slider=True)
                     box.prop(control, '["knee_internal_rotation"]', text="Tibial Rotation (°)")
+                if "hip_support_x_only" in control:
+                    box.prop(control, '["hip_support_x_only"]', text="Hip Supports: Local X Only")
+                for prefix, title in (("hip_outward", "Outward Hip Support"),
+                                      ("hip_downward", "Downward Hip Support"),
+                                      ("hip_backward", "Hip Support (+Y)"), ("hip_reverse", "Reverse Thigh Support"),
+                                      ("knee_outer", "Outer Knee Support"), ("elbow_outer", "Outer Elbow Support")):
+                    if prefix + "_start" not in control:
+                        continue
+                    settings = box.box()
+                    if not draw_pose_foldout(settings, sections, f"{panel_id}_{prefix}", title):
+                        continue
+                    settings.prop(control, f'["{prefix}_start"]', text="Stretch Start (°)")
+                    settings.prop(control, f'["{prefix}_full"]', text="Full Stretch (°)")
+                    settings.prop(control, f'["{prefix}_max_scale"]', text="Max Stretch Scale")
+                    if control[prefix + "_full"] <= control[prefix + "_start"]:
+                        settings.label(text="Full stretch angle must exceed start angle", icon='ERROR')
                 if active and (active == control or active.get("limb_control") == control.name) and "ikscale" in control:
                     from .limb_parameters import PARAMETERS
                     for key, label, *_ in PARAMETERS:
@@ -682,6 +736,7 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
 
 
 classes = (ARMATURE_OT_resample_chain, XBONE_OT_workspace, XBONE_OT_biped_guide, XBONE_OT_import_guide, XBONE_OT_new_guide,
+           XBONE_PG_open_pose_section, XBONE_OT_toggle_pose_section,
            XBONE_OT_copy_guide, XBONE_OT_tag_limb, XBONE_OT_add_component, XBONE_OT_build_rig,
            XBONE_OT_match_limb, XBONE_OT_edit_source_guide, XBONE_OT_return_to_rig, XBONE_OT_symmetrize_guide,
            XBONE_OT_toggle_guide_display, XBONE_OT_toggle_controls, RIGGING_HT_header, RIGGING_PT_templates,
@@ -693,6 +748,12 @@ def register():
     smart_guide.register()
     mesh_bindings.register()
     _register()
+    bpy.types.Armature.xbone_guide_fk_scale = FloatProperty(
+        name="FK Control Size", description="Scale the locator and FK ring of each selected custom guide joint",
+        default=1.0, min=0.001, soft_max=5.0, options=set(),
+        get=guide_display.selected_fk_scale, set=guide_display.set_selected_fk_scale,
+        update=guide_display.redraw_fk_locators)
+    bpy.types.Screen.xbone_open_pose_sections = CollectionProperty(type=XBONE_PG_open_pose_section)
     selector.register()
     bpy.app.handlers.load_post.append(add_startup_workspace)
 
@@ -700,6 +761,8 @@ def register():
 def unregister():
     bpy.app.handlers.load_post.remove(add_startup_workspace)
     selector.unregister()
+    del bpy.types.Armature.xbone_guide_fk_scale
+    del bpy.types.Screen.xbone_open_pose_sections
     _unregister()
     mesh_bindings.unregister()
     smart_guide.unregister()

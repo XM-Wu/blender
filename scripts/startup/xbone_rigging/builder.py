@@ -177,7 +177,10 @@ def build(context, guide):
         if name not in eye_targets:
             follow = copy_pose(pose[name], rig, fk[name])
             follow.owner_space = follow.target_space = 'LOCAL'
-        style(fk[name], "FK", max(0.015, pose[name].length * 0.24), name)
+        # The Guide overlay uses the same radius for its custom joint locator.
+        src = guide.data.bones[name]
+        scale = src.get("xbone_fk_scale", 1.0) if "biped_locator" not in src else 1.0
+        style(fk[name], "FK", max(0.015, src.length * 0.24) * scale, name)
         if "biped_locator" not in arm.bones[name] and pose[fk[name]].custom_shape == shapes["FK"]:
             orient_fk_ring(pose[fk[name]], guide.data.bones[name], arm.xbone_primary_axis)
     for name, (eye, _) in eye_targets.items():
@@ -254,9 +257,9 @@ def build(context, guide):
         from . import biped_endpoints
         biped_endpoints.build(rig, guide)
         from . import biped_roundness
-        biped_roundness.build(rig, guide, bind_plan)
+        bend_bind_points = biped_roundness.build(rig, guide, bind_plan)
         if guide.get("xbiped"):
-            biped_skeleton.bind_neutral_outputs(context, rig, bind_plan)
+            biped_skeleton.bind_neutral_outputs(context, rig, [*bind_plan, *bend_bind_points])
         for name, frame in widget_frames.items():
             p = rig.pose.bones[name]
             p.custom_shape.data.transform(p.bone.matrix_local.inverted_safe() @ frame)

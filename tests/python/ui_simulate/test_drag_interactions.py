@@ -12,10 +12,231 @@ OS drag-and-drop.
 import modules.ui_test_utils as ui
 
 
+def skin_box_fill():
+    import bpy
+    import numpy as np
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from bl_operators import skin_layers as skin
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    area.spaces.active.region_3d.view_rotation = (1, 0, 0, 0)
+    area.spaces.active.region_3d.view_perspective = 'ORTHO'
+    area.spaces.active.region_3d.view_distance = 5
+    area.spaces.active.region_3d.view_location = (0, 0, 0)
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    panel = next(a for a in window.screen.areas if a != area)
+    panel.type = 'WEIGHT_LAYERS'
+    yield
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.select_all(action='SELECT')
+        bpy.ops.object.delete()
+        bpy.ops.object.armature_add()
+        rig = ctx.object
+        rig.hide_set(True)
+        mesh = bpy.data.meshes.new("Box Fill")
+        mesh.from_pydata([(x, y, z) for z in (0, -.4) for x, y in
+                          ((-1, -1), (1, -1), (1, 1), (-1, 1))], [], [(0, 1, 2, 3), (4, 5, 6, 7)])
+        obj = bpy.data.objects.new(mesh.name, mesh)
+        ctx.collection.objects.link(obj)
+        ctx.view_layer.objects.active = obj
+        obj.select_set(True)
+        obj.modifiers.new("Bind", 'ARMATURE').object = rig
+        bpy.ops.paint.skin_source()
+        bpy.ops.paint.skin_layer_edit(action='ADD')
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+    name = obj.name
+    obj.skin_layers.value = .375
+    obj.skin_layers.strength = .01
+    obj.skin_layers.brush = 'SMOOTH'
+    bpy.ops.ed.undo_push(message="Box Fill Fixture")
+    yield
+
+    def drag(cancel=False):
+        with ctx.temp_override(window=window, area=panel, region=next(r for r in panel.regions if r.type == 'WINDOW')):
+            t.assertEqual(bpy.ops.paint.skin_box_fill('INVOKE_DEFAULT'), {'RUNNING_MODAL'})
+        coords = [location_3d_to_region_2d(region, area.spaces.active.region_3d, mesh.vertices[i].co)
+                  for i in (0, 3)]
+        e.cursor_position_set(region.x + round(coords[1].x) + 12, region.y + round(coords[1].y) + 12, move=True)
+        e.leftmouse.press()
+        yield
+        e.cursor_position_set(region.x + round(coords[0].x) - 12, region.y + round(coords[0].y) - 12, move=True)
+        yield
+        if cancel:
+            yield e.esc()
+        e.leftmouse.release()
+        yield
+
+    def values():
+        obj = bpy.data.objects[name]
+        state = obj.skin_layers
+        return skin.read_values(obj.data, skin.layer_key(state, skin.current_layer(state)) + "_" + str(state.influence))
+
+    yield from drag(cancel=True)
+    np.testing.assert_array_equal(values(), 0)
+    yield from drag()
+    np.testing.assert_array_equal(values(), [.375, 0, 0, .375, 0, 0, 0, 0])
+    t.assertFalse(mesh.use_paint_mask_vertex)
+    yield e.ctrl.z()
+    yield
+    np.testing.assert_array_equal(values(), 0)
+    obj = bpy.data.objects[name]
+    mesh = obj.data
+    area.spaces.active.shading.show_xray = True
+    obj.skin_layers.target = 'MASK'
+    obj.skin_layers.value = 0
+    yield
+    yield from drag()
+    state = obj.skin_layers
+    mask = skin.read_values(mesh, skin.layer_key(state, skin.current_layer(state)) + "_mask")
+    np.testing.assert_array_equal(mask, [0, 1, 1, 0, 0, 1, 1, 0])
+
+    state.target = 'WEIGHT'
+    state.value = .625
+    mesh.use_paint_mask = True
+    mesh.polygons[0].select = False
+    mesh.polygons[1].select = True
+    mesh.update()
+    yield
+    yield from drag()
+    np.testing.assert_array_equal(values(), [0, 0, 0, 0, .625, 0, 0, .625])
+    t.assertTrue(mesh.use_paint_mask)
+    t.assertEqual([f.select for f in mesh.polygons], [False, True])
+
+    mesh.use_paint_mask_vertex = True
+    for v in mesh.vertices:
+        v.select = False
+    mesh.update()
+    state.value = 0
+    yield
+    yield from drag()
+    np.testing.assert_array_equal(values(), 0)
+    t.assertEqual([v.index for v in mesh.vertices if v.select], [0, 3, 4, 7])
+
+    # Independent depth policies override the view only for the selection query.
+    state.box_depth = 'VISIBLE'
+    state.value = .5
+    yield from drag()
+    np.testing.assert_array_equal(values(), [.5, 0, 0, .5, 0, 0, 0, 0])
+    t.assertTrue(area.spaces.active.shading.show_xray)
+    area.spaces.active.shading.show_xray = False
+    area.spaces.active.shading.xray_alpha = 1
+    state.box_depth = 'THROUGH'
+    state.value = .25
+    yield from drag()
+    np.testing.assert_array_equal(values(), [.25, 0, 0, .25, .25, 0, 0, .25])
+    t.assertFalse(area.spaces.active.shading.show_xray)
+    t.assertEqual(area.spaces.active.shading.xray_alpha, 1)
+
+
 def _window_area(window, area_type):
     area = ui.largest_area(window.screen)
     area.type = area_type
     return area
+
+
+def viewport_weight_slider():
+    import bpy
+    from bl_operators.skin_weight_slider import slider_bounds, weight_target
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.armature_add()
+        rig = ctx.object
+        rig.hide_set(True)
+        bpy.ops.mesh.primitive_grid_add()
+        obj = ctx.object
+        obj.modifiers.new("Bind", 'ARMATURE').object = rig
+        bpy.ops.paint.skin_source()
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+    yield
+    for layered in (True, False):
+        if not layered:
+            with ctx.temp_override(window=window, area=area, region=region):
+                bpy.ops.paint.skin_source(layered=False)
+            yield
+        with ctx.temp_override(window=window, area=area, region=region):
+            x, bottom, top, _ = slider_bounds(ctx)
+            owner, prop = weight_target(ctx)
+        x = region.x + round(x)
+        def move(fraction):
+            e.cursor_position_set(x, region.y + round(bottom + fraction * (top - bottom)), move=True)
+
+        move(.25)
+        yield e.leftmouse()
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
+        e.leftmouse.press()
+        yield
+        move(.8)
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .8, delta=.005)
+        yield e.esc()
+        e.leftmouse.release()
+        yield
+        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
+        if not layered:
+            t.assertAlmostEqual(obj.skin_layers.value, .25, delta=.005)
+
+
+def skin_brush_radius_undo():
+    import bpy
+    import numpy as np
+    from bl_operators import skin_layers as skin
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+    space.region_3d.view_rotation = (1, 0, 0, 0)
+    space.region_3d.view_perspective = 'ORTHO'
+    space.region_3d.view_location = (0, 0, 0)
+    space.region_3d.view_distance = 4
+    yield
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.select_all(action='SELECT')
+        bpy.ops.object.delete()
+        bpy.ops.object.armature_add()
+        rig = ctx.object
+        rig.hide_set(True)
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16, size=2)
+        obj = ctx.object
+        name = obj.name
+        obj.modifiers.new("Bind", 'ARMATURE').object = rig
+        bpy.ops.paint.skin_source()
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        obj.skin_layers.brush = 'HARD'
+        obj.skin_layers.value = .625
+        obj.skin_layers.radius = 45
+        bpy.ops.ed.undo_push(message="Before brush resize")
+        bpy.ops.paint.weight_brush_scale_size(scalar=2)
+    yield
+    xy = location_3d_to_region_2d(region, space.region_3d, Vector((0, 0, 0)))
+    e.cursor_position_set(region.x + round(xy.x), region.y + round(xy.y), move=True)
+    yield e.leftmouse()
+    yield
+
+    def verify(expected_max):
+        obj = bpy.data.objects[name]
+        state = obj.skin_layers
+        weight = skin.layer_key(state, skin.current_layer(state)) + "_" + str(state.influence)
+        t.assertEqual(float(np.max(skin.read_values(obj.data, weight))), expected_max)
+        t.assertEqual(state.radius, 90)
+
+    verify(.625)
+    yield e.ctrl.z()
+    yield
+    verify(0.)
+    yield e.ctrl.shift.z()
+    yield
+    verify(.625)
 
 
 def _mouse_move_line(e, start_xy, end_xy, steps=8):

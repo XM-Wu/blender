@@ -270,6 +270,24 @@ static void xbone_orient_new_child(Object &ob, EditBone &child)
 
 /* For XBone the edit bone is a storage adapter for a pivot and an orthonormal
  * frame. The unit Y vector encodes orientation only. Parent links join pivots. */
+static EditBone *xbone_insert_child(bArmature *arm, EditBone *parent, const float position[3])
+{
+  float frame[3][3];
+  ED_armature_ebone_to_mat3(parent, frame);
+  EditBone *child = ED_armature_ebone_add(arm, "Joint");
+  child->parent = parent;
+  BLI_duplicatelist(&child->bone_collections, &parent->bone_collections);
+  if (const IDProperty *scale = IDP_GetPropertyFromGroup_null(parent->prop, "xbone_fk_scale")) {
+    child->prop = bke::idprop::create_group("").release();
+    IDP_AddToGroup(child->prop, IDP_CopyProperty(scale));
+  }
+  copy_v3_v3(child->head, position);
+  madd_v3_v3v3fl(child->tail, child->head, frame[1], len_v3v3(parent->head, parent->tail));
+  ED_armature_ebone_from_mat3(child, frame);
+  child->flag |= BONE_SELECTED | BONE_ROOTSEL | BONE_TIPSEL;
+  return child;
+}
+
 static bool xbone_add_child(Object *ob, const float *position)
 {
   bArmature *arm = id_cast<bArmature *>(ob->data);
@@ -289,20 +307,12 @@ static bool xbone_add_child(Object *ob, const float *position)
     return false;
   }
 
-  float frame[3][3];
-  ED_armature_ebone_to_mat3(parent, frame);
   if (position && len_squared_v3v3(position, parent->head) < 1e-12f) {
     return false;
   }
 
   ED_armature_edit_deselect_all(ob);
-  EditBone *child = ED_armature_ebone_add(arm, "Joint");
-  child->parent = parent;
-  BLI_duplicatelist(&child->bone_collections, &parent->bone_collections);
-  copy_v3_v3(child->head, position ? position : parent->head);
-  madd_v3_v3v3fl(child->tail, child->head, frame[1], len_v3v3(parent->head, parent->tail));
-  ED_armature_ebone_from_mat3(child, frame);
-  child->flag |= BONE_SELECTED | BONE_ROOTSEL | BONE_TIPSEL;
+  EditBone *child = xbone_insert_child(arm, parent, position ? position : parent->head);
   arm->act_edbone = child;
   if (position) {
     xbone_orient_new_child(*ob, *child);
@@ -2413,6 +2423,20 @@ static wmOperatorStatus armature_subdivide_exec(bContext *C, wmOperator *op)
 
   /* loop over all editable bones */
   CTX_DATA_BEGIN_WITH_ID (C, EditBone *, ebone, selected_editable_bones, bArmature *, arm) {
+    if (arm->flag & ARM_XBONE) {
+      EditBone *parent = ebone->parent;
+      if (parent && (parent->flag & BONE_SELECTED) && animrig::bone_is_visible(arm, parent)) {
+        EditBone *previous = parent;
+        for (int cut = 1; cut <= cuts; cut++) {
+          float position[3];
+          interp_v3_v3v3(position, parent->head, ebone->head, float(cut) / float(cuts + 1));
+          previous = xbone_insert_child(arm, previous, position);
+        }
+        ebone->parent = previous;
+        DEG_id_tag_update(&arm->id, ID_RECALC_GEOMETRY);
+      }
+      continue;
+    }
     /* Keep track of the last bone in the editbone list. The newly created ones
      * will be appended after this one. */
     EditBone *last_bone_before_cutting = arm->edbo->last();

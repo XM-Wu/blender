@@ -811,6 +811,8 @@ class VIEW3D_HT_header(Header):
                 row.prop_enum(obj.data, "display_type", 'OCTAHEDRAL', text="Solid")
                 row.prop_enum(obj.data, "display_type", 'STICK', text="Stick")
                 row.prop_enum(obj.data, "display_type", 'WIRE', text="Wire")
+            if object_mode == 'POSE':
+                layout.operator("paint.skin_rest_pose", icon='LOOP_BACK')
 
         if context.mode == 'EDIT_ARMATURE' and obj.data.is_xbone:
             layout.prop(obj.data, "use_xbone_transform_children", text="Transform Children",
@@ -5876,6 +5878,7 @@ class VIEW3D_MT_edit_armature(Menu):
         if arm.is_xbone:
             layout.operator("armature.xbone_joint_add", icon='ADD')
             layout.operator("armature.extrude_move", text="Extrude Joint")
+            layout.operator("armature.subdivide", text="Subdivide Between Joints")
             layout.operator("armature.resample_chain")
             layout.operator("armature.symmetrize")
             layout.operator("armature.batch_rename_hierarchy")
@@ -5948,6 +5951,7 @@ class VIEW3D_MT_armature_context_menu(Menu):
         if arm.is_xbone:
             layout.operator("armature.xbone_joint_add", icon='ADD')
             layout.operator("armature.extrude_move", text="Extrude Joint")
+            layout.operator("armature.subdivide", text="Subdivide Between Joints")
             layout.operator("armature.resample_chain")
             layout.operator("armature.symmetrize")
             layout.operator("armature.batch_rename_hierarchy")

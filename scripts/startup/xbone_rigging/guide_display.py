@@ -7,6 +7,31 @@ from pathlib import Path
 from mathutils import Matrix, Vector
 
 
+def custom_fk_locator(bone):
+    return bone is not None and "biped_locator" not in bone and not bone.get("widget_FK")
+
+
+def selected_fk_scale(armature):
+    active = armature.edit_bones.active if armature.is_editmode else None
+    return active.get("xbone_fk_scale", 1.0) if active else 1.0
+
+
+def set_selected_fk_scale(armature, value):
+    if not armature.is_editmode:
+        return
+    for bone in armature.edit_bones:
+        if bone.select and not bone.lock and custom_fk_locator(bone):
+            bone["xbone_fk_scale"] = value
+    armature.update_tag()
+
+
+def redraw_fk_locators(armature, context):
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
 def install(obj, names, preset, scale, up):
     with Path(__file__).with_name("guide_display.json").open() as stream:
         source = json.load(stream)

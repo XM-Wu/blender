@@ -4,7 +4,7 @@
 
 from bpy.types import Header, Menu, Panel, UIList
 from bl_operators.skin_layers_tools import can_paste_weights
-from bl_operators.skin_layers import children, current_layer, layer_key, rig_modifier, subtree, used_channels
+from bl_operators.skin_layers import current_layer, layer_key, rig_modifier, subtree, used_channels
 
 
 def draw_source(layout, obj):
@@ -20,36 +20,6 @@ class WEIGHT_LAYERS_HT_header(Header):
     def draw(self, context):
         self.layout.template_header()
         self.layout.label(text="Weight Layers")
-
-
-class WEIGHT_LAYERS_UL_layers(UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        row = layout.row(align=True)
-        parents = {layer.key: layer for layer in data.layers}
-        parent = item.parent_key
-        while parent in parents:
-            row.separator(factor=1)
-            parent = parents[parent].parent_key
-        if item.is_group:
-            row.prop(item, "expanded", text="", emboss=False, icon='TRIA_DOWN' if item.expanded else 'TRIA_RIGHT')
-        row.prop(item, "enabled", text="", emboss=False, icon='HIDE_OFF' if item.enabled else 'HIDE_ON')
-        row.prop(item, "name", text="", emboss=False, icon='FILE_FOLDER' if item.is_group else 'MOD_VERTEX_WEIGHT')
-
-    def filter_items(self, context, data, propname):
-        indices = {item.key: i for i, item in enumerate(data.layers)}
-        order, flags = [0] * len(indices), [0] * len(indices)
-        rank = 0
-
-        def visit(parent, visible):
-            nonlocal rank
-            for item in reversed(children(data, parent)):
-                i = indices[item.key]
-                order[i] = rank
-                flags[i] = self.bitflag_filter_item if visible else 0
-                rank += 1
-                visit(item.key, visible and item.expanded)
-        visit("", True)
-        return flags, order
 
 
 class WEIGHT_LAYERS_UL_bones(UIList):
@@ -103,12 +73,17 @@ class WEIGHT_LAYERS_MT_move(Menu):
     def draw(self, context):
         state = context.active_object.skin_layers
         layer = current_layer(state)
-        excluded = {node.key for node in subtree(state, layer)} | {layer.parent_key}
-        if layer.parent_key:
+        picked = [item for item in state.layers if item.selected] if layer.selected else [layer]
+        excluded = {node.key for item in picked for node in subtree(state, item)}
+        parents = {item.parent_key for item in picked}
+        if len(parents) == 1:
+            excluded.update(parents)
+        if parents != {""}:
             self.layout.operator("paint.skin_reparent", text="Root").parent_key = ""
         for item in state.layers:
-            if item.is_group and item.key not in excluded:
-                self.layout.operator("paint.skin_reparent", text=item.name, icon='FILE_FOLDER').parent_key = item.key
+            if item.key not in excluded:
+                icon = 'FILE_FOLDER' if item.is_group else 'MOD_VERTEX_WEIGHT'
+                self.layout.operator("paint.skin_reparent", text=item.name, icon=icon).parent_key = item.key
 
 
 class WEIGHT_LAYERS_PT_layers(Panel):
@@ -122,12 +97,26 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         title = layout.row(align=True)
         title.prop(context.area, "ui_type", text="", icon_only=True)
         obj = context.active_object
+        header, mapping = layout.panel("skin_display_mapping", default_closed=True)
+        header.label(text="Weight Display Mapping")
+        if mapping:
+            view = context.preferences.view
+            mapping.prop(view, "use_weight_color_range", text="Custom Gradient")
+            ramp = mapping.column()
+            ramp.active = view.use_weight_color_range
+            ramp.template_color_ramp(view, "weight_color_range", expand=True)
+            if obj and obj.type == 'MESH' and "_skin_source" in obj and not obj.skin_layers.use_active_weight_ramp:
+                state = obj.skin_layers
+                mapping.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
+                mapping.prop(state, "preview_exponent", slider=True)
+                mapping.prop(state, "preview_white", slider=True)
         if not obj or obj.type != 'MESH':
             title.label(text="Select a mesh to paint.", icon='MESH_DATA')
             return
         title.label(text=obj.name, icon='MESH_DATA')
         mod = rig_modifier(obj)
         state = obj.skin_layers
+        layout.operator("paint.skin_map_from_object", icon='EYEDROPPER')
         if not mod:
             layout.label(text="Requires one Armature modifier", icon='INFO')
             if "_skin_source" in obj:
@@ -145,14 +134,10 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         if context.mode == 'OBJECT':
             tools.operator("object.mode_set", text="Enter Weight Paint", icon='WPAINT_HLT').mode = 'WEIGHT_PAINT'
         tools.prop(state, "display", text="Preview")
-        header, mapping = tools.panel("skin_display_mapping", default_closed=True)
-        header.label(text="Weight Display Mapping")
-        if mapping:
-            mapping.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
-            mapping.prop(state, "preview_exponent", slider=True)
-            mapping.prop(state, "preview_white", slider=True)
+        tools.prop(state, "use_active_weight_ramp")
+        tools.prop(state, "show_vertex_weights")
         row = tools.row()
-        row.template_list("WEIGHT_LAYERS_UL_layers", "", state, "layers", state, "index", rows=5)
+        row.template_skin_layer_tree()
         ops = row.column(align=True)
         for action, icon in [('ADD', 'ADD'), ('DELETE', 'REMOVE'), ('DUPLICATE', 'DUPLICATE'),
                              ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN')]:
@@ -161,7 +146,7 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         row.operator("paint.skin_layer_edit", text="New Group", icon='FILE_FOLDER').action = 'GROUP'
         row.operator("paint.skin_layer_edit", text="Add Child").action = 'CHILD'
         row.operator("paint.skin_layer_edit", text="Merge Down").action = 'MERGE'
-        if any(item.is_group for item in state.layers):
+        if len(state.layers) > 1:
             row.menu("WEIGHT_LAYERS_MT_move", text="", icon='FILE_PARENT')
         layer = current_layer(state)
         if layer:
@@ -184,12 +169,19 @@ class WEIGHT_LAYERS_PT_layers(Panel):
                                   layer_key(state, layer) + "_" + str(state.influence) in obj.data.attributes)
                 button.operator("paint.skin_bone_weights", text=label, icon=icon).action = action
         tools.separator()
-        tools.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
-        tools.operator("paint.skin_pick", icon='EYEDROPPER')
+        row = tools.row(align=True)
+        row.operator("paint.skin_box_fill", icon='SELECT_SET')
+        row.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
+        tools.prop(state, "box_depth")
+        row = tools.row(align=True)
+        for action, label in (('BLUR', "Blur Edges"), ('GROW', "Grow Weights"), ('SHRINK', "Shrink Weights")):
+            row.operator("paint.skin_weight_edge", text=label).mode = action
+        tools.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
+        tools.operator("paint.skin_pick", icon='BONE_DATA').sample_weight = False
         tools.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')
         if not layer.is_group:
             tools.operator_menu_enum("paint.skin_closest", "scope", text="Assign from Closest Joint")
         tools.operator("paint.skin_bake", icon='GROUP_VERTEX')
 
 
-classes = (WEIGHT_LAYERS_HT_header, WEIGHT_LAYERS_UL_layers, WEIGHT_LAYERS_UL_bones, WEIGHT_LAYERS_MT_move, VIEW3D_PT_weight_paint_rig, WEIGHT_LAYERS_PT_layers)
+classes = (WEIGHT_LAYERS_HT_header, WEIGHT_LAYERS_UL_bones, WEIGHT_LAYERS_MT_move, VIEW3D_PT_weight_paint_rig, WEIGHT_LAYERS_PT_layers)

@@ -12,7 +12,7 @@ from bl_operators import skin_layers as skin
 from bl_operators.skin_layers_tools import mirror_geometry
 
 
-def setup_mesh():
+def setup_mesh(geometry=None):
     bpy.ops.object.armature_add()
     rig = bpy.context.object
     bpy.ops.object.mode_set(mode='EDIT')
@@ -22,14 +22,14 @@ def setup_mesh():
     right.head, right.tail = (-1, 0, 0), (-1, 1, 0)
     bpy.ops.object.mode_set(mode='OBJECT')
     mesh = bpy.data.meshes.new("Skin V2")
-    mesh.from_pydata([(1, 0, 0), (-1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    mesh.from_pydata(*(geometry or ([(1, 0, 0), (-1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])))
     obj = bpy.data.objects.new("Skin V2", mesh)
     bpy.context.collection.objects.link(obj)
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
     rig.select_set(False)
     obj.modifiers.new("Rig", 'ARMATURE').object = rig
-    obj.vertex_groups.new(name="Arm.L").add([0, 1, 2], 1, 'REPLACE')
+    obj.vertex_groups.new(name="Arm.L").add(range(len(mesh.vertices)), 1, 'REPLACE')
     assert bpy.ops.paint.skin_source() == {'FINISHED'}
     return obj, rig
 
@@ -57,37 +57,43 @@ def run():
     assert rig.data.bones.active.name == 'Arm.R' and rig.pose.bones['Arm.R'].select
     assert bpy.context.active_object == obj
     state.value, state.strength = 1, 1
-    # A partially painted upper influence still owns the vertex at full mask and opacity.
+    # Maya 2027 ngSkinTools: a partially painted upper layer transmits its remainder.
     skin.SkinBrush(obj).paint(np.array([0, 1, 2]), np.array([0., .5, 1.]), 'REPLACE')
     for compose in (False, True):
         if compose:
             skin.composite(obj)
-        np.testing.assert_allclose(result('Arm.L'), [1, 0, 0])
-        np.testing.assert_allclose(result('Arm.R'), [0, 1, 1])
-    # Two influences in one layer retain their ratio, independently of the lower bone.
+        np.testing.assert_allclose(result('Arm.L'), [1, .5, 0])
+        np.testing.assert_allclose(result('Arm.R'), [0, .5, 1])
+    # A and B sum to .4 on top. The other .6 comes from A in the base.
     prefix = skin.layer_key(state, layer()) + "_"
     skin.write_values(obj.data, prefix + str(left), [.1, .1, .1])
     skin.write_values(obj.data, prefix + str(right), [.3, .3, .3])
     skin.composite(obj)
-    np.testing.assert_allclose(result('Arm.L'), .25)
-    np.testing.assert_allclose(result('Arm.R'), .75)
+    np.testing.assert_allclose(result('Arm.L'), .7)
+    np.testing.assert_allclose(result('Arm.R'), .3)
     flood()
     assert skin.used_channels(obj, layer()) == {right}
+    painted = layer().key
+    edit(action='GROUP')
+    group = layer().key
+    select(painted)
+    bpy.ops.paint.skin_reparent(parent_key=group)
+    select(group)
     edit(action='CHILD')
-    child, group = layer().key, layer().parent_key
+    child = layer().key
     assert len(skin.children(state, group)) == 2
     pick(bone='Arm.L')
     state.value = 0.5
     flood()
     select(group)
     layer().opacity = 0.5
-    np.testing.assert_allclose(result('Arm.L'), 1)
-    np.testing.assert_allclose(result('Arm.R'), 0)
+    np.testing.assert_allclose(result('Arm.L'), .75)
+    np.testing.assert_allclose(result('Arm.R'), .25)
     assert skin.used_channels(obj, layer()) == {right, left}
     state.value = 0.5
     flood()  # The group brush writes its shared mask.
-    np.testing.assert_allclose(result('Arm.L'), 1)
-    np.testing.assert_allclose(result('Arm.R'), 0)
+    np.testing.assert_allclose(result('Arm.L'), .875)
+    np.testing.assert_allclose(result('Arm.R'), .125)
     select(child)
     state.value = 0
     flood()
@@ -139,15 +145,15 @@ def run():
     skin.write_values(obj.data, rw, [0.1, 0.05, 0.2])
     skin.composite(obj)
     assert bpy.ops.paint.skin_mirror(scope='CURRENT', direction='NEGATIVE') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.1, 0.4, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.3, 0.4, 0.2])
     np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.4, 0.3, 0.2])
     pick(bone='Arm.R')
     skin.write_values(obj.data, rw, [0.7, 0.6, 0.2])
     assert bpy.ops.paint.skin_mirror(scope='CURRENT') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.6, 0.3, 0.2])
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.4, 0.6, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, lw), [0.6/1.3, 0.7/1.3, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.7/1.3, 0.6/1.3, 0.2])
     assert bpy.ops.paint.skin_mirror(scope='ALL', direction='NEGATIVE') == {'FINISHED'}
-    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.3, 0.6, 0.2])
+    np.testing.assert_allclose(skin.read_values(obj.data, rw), [0.7/1.3, 0.6/1.3, 0.2])
     pick(bone='Arm.L')
     state.target = 'MASK'
     state.value = 0.35
@@ -175,7 +181,21 @@ def run():
     assert bpy.ops.paint.skin_switch_pose() == {'FINISHED'}
     assert bpy.context.mode == 'POSE' and bpy.context.active_object == rig
     assert not VIEW3D_PT_weight_paint_rig.poll(bpy.context)
-    assert not bpy.ops.paint.skin_rest_pose.poll()
+    # Reset from the Pose header with just one bone selected and the other hidden.
+    left_pose, right_pose = (rig.pose.bones[n] for n in ('Arm.L', 'Arm.R'))
+    left_pose.select, right_pose.select = True, False
+    rig.data.bones.active = left_pose.bone
+    right_pose.hide = True
+    left_pose.location.x = .25
+    right_pose.rotation_mode = 'XYZ'
+    right_pose.rotation_euler.y = .75
+    right_pose.scale = (1.2, .8, 1.1)
+    assert bpy.ops.paint.skin_rest_pose() == {'FINISHED'}
+    assert bpy.context.mode == 'POSE' and bpy.context.active_pose_bone == left_pose
+    assert right_pose.hide and not right_pose.select
+    for bone in (left_pose, right_pose):
+        np.testing.assert_allclose(bone.matrix_basis, np.eye(4), atol=1e-6)
+    right_pose.hide = False
     rig.pose.bones['Arm.L'].rotation_euler.z = 0.4
     obj.name = "Renamed Skin V2"
     with tempfile.TemporaryDirectory() as tmp:
@@ -212,7 +232,7 @@ def run():
         bpy.ops.wm.open_mainfile(filepath=path)
         state = bpy.data.objects["Skin V2"].skin_layers
         assert skin.current_layer(state).parent_key
-        assert len(skin.children(state, skin.current_layer(state).parent_key)) == 2
+        assert len(skin.children(state, skin.current_layer(state).parent_key)) == 1
     print("PASS nested masks, grouped incremental strokes, influence membership, merge, mirror, closest joint, rest pose and reload")
 
 
@@ -235,7 +255,7 @@ def check_bone_weight_tools():
         bpy.context.view_layer.update()
         return obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co.x
 
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
     assert abs(x() - 1) < 1e-5
     np.testing.assert_array_equal(skin.read_values(obj.data, current() + str(right)), raw)
@@ -253,14 +273,14 @@ def check_bone_weight_tools():
     assert current() + str(left) not in obj.data.attributes
     np.testing.assert_array_equal(skin.read_values(obj.data, skin.layer_key(state, state.layers[0]) + "_" + str(left)), 1)
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     ops.skin_influence(bone="Arm.R")
     assert edit(action='DELETE') == {'FINISHED'}
     assert abs(x() - 1) < 1e-5
     ops.skin_layer_edit(action='ADD')
     assert edit(action='PASTE') == {'FINISHED'}
     np.testing.assert_array_equal(skin.read_values(obj.data, current() + str(right)), raw)
-    assert abs(x() - 2) < 1e-5
+    assert abs(x() - 1.2) < 1e-5
     assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'}
     name = obj.name
     with tempfile.TemporaryDirectory() as temp:
@@ -269,9 +289,224 @@ def check_bone_weight_tools():
         bpy.ops.wm.open_mainfile(filepath=path)
         obj = bpy.data.objects[name]
         assert skin.muted_channels(obj) == {right} and abs(x() - 1) < 1e-5
-        assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'} and abs(x() - 2) < 1e-5
+        assert ops.skin_toggle_influence(bone="Arm.R") == {'FINISHED'} and abs(x() - 1.2) < 1e-5
+
+
+def check_ng_layer_mix():
+    """Reference vectors from Maya 2027 ngSkinTools, read back from its skinCluster."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, rig = setup_mesh()
+    state = obj.skin_layers
+    left = obj.vertex_groups["Arm.L"].skin_channel
+    bpy.ops.paint.skin_influence(bone="Arm.R")
+    right = state.influence
+    base = state.layers[0]
+    group = skin.add_layer(obj, "Folder", group=True)
+    top = skin.add_layer(obj, "Top", parent=group.key)
+    key = skin.layer_key(state, top) + "_"
+    rig.pose.bones["Arm.R"].location.x = 1
+    ids = np.arange(3)
+
+    def read_result():
+        return skin.read_values(obj.data, state.prefix + "_r" + str(right))
+
+    # A unit translation measures the actual contribution of R at each vertex.
+    def check(expected):
+        np.testing.assert_allclose(read_result(), expected, atol=1e-7)
+        for dq in (False, True):
+            obj.modifiers[0].use_deform_preserve_volume = dq
+            bpy.context.view_layer.update()
+            posed = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            displacement = [p.co.x - v.co.x for p, v in zip(posed.vertices, obj.data.vertices)]
+            np.testing.assert_allclose(displacement, expected, atol=3e-7)
+
+    amounts = np.array([0, .005, .2], dtype=np.float32)
+    state.value = 1
+    skin.SkinBrush(obj).paint(ids, amounts, 'REPLACE')
+    check(amounts)
+    skin.composite(obj)
+    check(amounts)
+    # Painting a different bone can reduce an existing influence, but only
+    # by the amount required to fit into the remaining layer capacity.
+    state.influence = left
+    state.value = .95
+    skin.SkinBrush(obj).paint(ids, 1., 'REPLACE')
+    check(np.minimum(amounts, .05))
+    np.testing.assert_allclose(skin.read_values(obj.data, key + str(left)), .95)
+    state.value = 0
+    skin.SkinBrush(obj).paint(ids, 1., 'REPLACE')
+    check(np.minimum(amounts, .05))
+    skin.write_values(obj.data, key + str(right), amounts)
+    skin.composite(obj)
+    top.opacity = .4
+    skin.write_values(obj.data, key + "mask", np.full(3, .5))
+    skin.composite(obj)
+    check(amounts * .2)
+    skin.write_values(obj.data, skin.layer_key(state, group) + "_mask", np.full(3, .5))
+    group.opacity = .6
+    check(amounts * .06)
+    base.enabled = False
+    check(amounts * .06)
+    np.testing.assert_array_equal(skin.read_values(obj.data, state.prefix + "_r" + str(left)), 0)
+    group.enabled = False
+    check(0)
+    # A pre-change file can contain stale full-coverage results. Reload must
+    # recompute them from the authored layers even outside Weight Paint Mode.
+    group.enabled = True
+    obj["_skin_mix_version"] = 2
+    skin.write_values(obj.data, state.prefix + "_r" + str(right), np.ones(3))
+    name = obj.name
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "legacy.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        obj = bpy.data.objects[name]
+        state = obj.skin_layers
+        assert obj["_skin_mix_version"] == 3
+        check(amounts * .06)
+
+
+def check_weight_edge_filters():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh(([(x, 0, 0) for x in (0, 1, 2, 3, 1, 2, 2)], [(0, 1), (1, 2), (2, 3), (4, 5)], []))
+    bpy.ops.paint.skin_layer_edit(action='ADD')
+    bpy.ops.paint.skin_influence(bone="Arm.R")
+    state = obj.skin_layers
+    prefix = skin.layer_key(state, skin.current_layer(state)) + "_"
+    channel = prefix + str(state.influence)
+    other = prefix + str(obj.vertex_groups["Arm.L"].skin_channel)
+    start = [0, 1, 1, 0, .25, .25, .375]
+    for mode, expected in (('BLUR', [.5, .75, .75, .5]), ('GROW', [1, 1, 1, 1]), ('SHRINK', [0, 0, 0, 0])):
+        skin.write_values(obj.data, channel, start)
+        skin.write_values(obj.data, other, [.6, 0, 0, .6, 0, 0, 0])
+        skin.composite(obj)
+        assert bpy.ops.paint.skin_weight_edge(mode=mode) == {'FINISHED'}
+        np.testing.assert_allclose(skin.read_values(obj.data, channel), expected + start[4:])
+        if mode == 'GROW':
+            np.testing.assert_allclose(skin.read_values(obj.data, other), 0)
+    state.target = 'MASK'
+    skin.write_values(obj.data, prefix + "mask", [1, 0, 0, 0, 0, 0, 0])
+    obj.data.use_paint_mask_vertex = True
+    for v in obj.data.vertices:
+        v.select = v.index in (1, 2)
+    assert bpy.ops.paint.skin_weight_edge(mode='GROW', steps=3) == {'FINISHED'}
+    np.testing.assert_array_equal(skin.read_values(obj.data, prefix + "mask"), [1, 1, 1, 0, 0, 0, 0])
+
+
+def check_cross_seam_mirroring():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh(([(x, 0, 0) for x in (-1, -.5, 0, .5, 1)], [], []))
+    state = obj.skin_layers
+    bpy.ops.paint.skin_layer_edit(action='ADD')
+    bpy.ops.paint.skin_influence(bone='Arm.R')
+    prefix = skin.layer_key(state, skin.current_layer(state)) + "_"
+    keys = [prefix + str(obj.vertex_groups[n].skin_channel) for n in ("Arm.L", "Arm.R")]
+    original = [[.35, 0, .15, .6, .5], [.4, .7, .45, .2, 0]]
+    # Reference results from ngSkinTools in Maya 2027, for the same object-space positions.
+    for direction, width, expected in (
+            ('POSITIVE', .1, [[0, .2, .3, .6, .5], [.5, .6, .3, .2, 0]]),
+            ('NEGATIVE', .1, [[.35, 0, .3, .7, .4], [.4, .7, .3, 0, .35]]),
+            ('POSITIVE', 10, [[.105, .12, .3, .64, .47], [.47, .64, .3, .12, .105]]),
+            ('FLIP', .1, [[0, .2, .45, .7, .4], [.5, .6, .15, 0, .35]])):
+        for key, values in zip(keys, original):
+            skin.write_values(obj.data, key, values)
+        skin.composite(obj)
+        for i in range(2):
+            assert bpy.ops.paint.skin_mirror(scope='ALL', direction=direction, seam_width=width) == {'FINISHED'}
+            result = original if direction == 'FLIP' and i else expected
+            for key, values in zip(keys, result):
+                np.testing.assert_allclose(skin.read_values(obj.data, key), values, atol=1e-7)
+
+
+def check_ng_group_file():
+    """Round-trip an actual Maya 2027 export with per-vertex masks and dormant parent weights."""
+    import json
+    from pathlib import Path
+    from bl_operators import skin_layers_io as io
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, rig = setup_mesh(([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)], [], [(0, 1, 2), (2, 1, 3)]))
+    bpy.context.view_layer.objects.active = rig
+    rig.data.bones["Arm.L"].name = "J0"
+    rig.data.bones["Arm.R"].name = "J1"
+    bpy.ops.object.mode_set(mode='EDIT')
+    joint = rig.data.edit_bones.new("J2")
+    joint.head, joint.tail = (0, 0, 0), (0, 1, 0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.objects.active = obj
+    state = obj.skin_layers
+
+    def load(data):
+        plan = io.plan_import(data, obj, 'vertexId', 1, None)
+        io.append_layers(bpy.context, obj, plan, replace=True)
+
+    def results():
+        return np.column_stack([skin.read_values(obj.data, state.prefix + "_r" + str(obj.vertex_groups[name].skin_channel))
+                                for name in ("J0", "J1", "J2")])
+
+    expected = [[.3075, .6025, .09], [.45, .46, .09], [.6, .4, 0], [.555, .445, 0]]
+    load(json.loads(Path(__file__).with_name("skin_ngst2_groups.json").read_text()))
+    np.testing.assert_allclose(results(), expected, atol=1e-7)
+    load(io.export_data(obj, 1))
+    np.testing.assert_allclose(results(), expected, atol=1e-7)
+    state.index = state.layers.find("newchild")
+    assert bpy.ops.paint.skin_reparent(parent_key="") == {'FINISHED'}
+    assert not state.layers["painted"].is_group
+    np.testing.assert_allclose(results(), [[.107625, .470875, .4215], [.1575, .421, .4215],
+                                           [.21, .4, .39], [.19425, .41575, .39]], atol=1e-7)
+    # Editing a deeply nested child must recompute the available capacity in all
+    # higher siblings at the touched vertices, including siblings outside the group.
+    state.index = state.layers.find("child2")
+    bpy.ops.paint.skin_influence(bone="J2")
+    for amount in (.005, .9, 0):
+        state.value = amount
+        skin.SkinBrush(obj).paint(np.array([0, 2]), 1, 'HARD')
+        incremental = results()
+        skin.composite(obj)
+        np.testing.assert_allclose(results(), incremental, atol=1e-7)
+    # A merge above a populated base preserves its contribution as well.
+    state.index = state.layers.find("newchild")
+    before = results()
+    assert bpy.ops.paint.skin_layer_edit(action='MERGE') == {'FINISHED'}
+    np.testing.assert_allclose(results(), before, atol=1e-7)
+
+
+def check_layer_drag():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    obj, _ = setup_mesh()
+    state = obj.skin_layers
+    base = skin.current_layer(state).key
+    a = skin.add_layer(obj, "Same name").key
+    b = skin.add_layer(obj, "Same name").key
+    folder = skin.add_layer(obj, "Folder", group=True).key
+    child = skin.add_layer(obj, "Child", parent=folder).key
+    target = skin.add_layer(obj, "Destination", group=True).key
+    def item(key):
+        return state.layers[skin.layer_index(state, key)]
+    def order(parent):
+        return [l.key for l in reversed(skin.children(state, parent))]
+    for key in (a, folder, child):
+        item(key).selected = True
+    state.index = skin.layer_index(state, a)
+    move = bpy.ops.paint.skin_layer_drop
+    assert move(source=a, target=child, position='INTO') == {'CANCELLED'}
+    assert move(source=a, target=target, position='INTO') == {'FINISHED'}
+    assert order(target) == [folder, a] and order(folder) == [child]
+    assert skin.current_layer(state).key == a
+    assert bpy.ops.paint.skin_reparent(parent_key="") == {'FINISHED'}
+    assert order("")[:2] == [folder, a] and item(child).parent_key == folder
+    assert move(source=a, target=base, position='BELOW') == {'FINISHED'}
+    assert order("") == [target, b, base, folder, a]
+    assert move(source=b, target=folder, position='ABOVE') == {'FINISHED'}
+    assert order("") == [target, base, b, folder, a] and skin.current_layer(state).key == b
+    assert [l.key for l in state.layers if l.selected] == [b]
 
 
 if __name__ == "__main__":
     run()
     check_bone_weight_tools()
+    check_ng_layer_mix()
+    check_weight_edge_filters()
+    check_ng_group_file()
+    check_cross_seam_mirroring()
+    check_layer_drag()

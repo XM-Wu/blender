@@ -83,44 +83,57 @@ def update_preview(self, context):
 
 
 def layer_contribution(weights, mix, group_coverage=None):
-    """Authored weights define relative influence within a layer; its mask controls blending."""
+    """Weights and occupied capacity after applying this layer's mask and opacity."""
     if group_coverage is not None:
-        # The child stack already contains its coverage-weighted contribution.
-        return {j: w * mix for j, w in weights.items()}, 1 - mix * group_coverage
+        return {j: w * mix for j, w in weights.items()}, mix * group_coverage
     total = sum(weights.values())
-    painted = total > 0
-    divisor = np.where(painted, total, 1.0)
-    return {j: (w / divisor) * mix for j, w in weights.items()}, 1 - mix * painted
+    factor = mix / np.maximum(1.0, total)
+    return {j: w * factor for j, w in weights.items()}, mix * np.minimum(1.0, total)
 
 
-def compose_stack(obj, layers, joint_ids):
+def stack_contributions(obj, layers, joint_ids):
     mesh = obj.data
-    results = {}
-    transmission = np.ones(len(mesh.vertices), dtype=np.float32)
     for layer in layers:
         if not layer.enabled or layer.opacity <= 0:
             continue
         prefix = layer_key(obj.skin_layers, layer) + "_"
         if layer.is_group:
-            weights, child_transmission = compose_stack(obj, children(obj.skin_layers, layer.key), joint_ids)
-            coverage = 1 - child_transmission
+            weights, coverage = compose_stack(obj, children(obj.skin_layers, layer.key), joint_ids)
         else:
+            coverage = None
             weights = {j: read_values(mesh, prefix + str(j)) for j in joint_ids
                        if mesh.attributes.get(prefix + str(j)) is not None}
-            coverage = None
-        if not weights:
-            continue
-        k = layer.opacity * read_values(mesh, prefix + "mask", 1)
-        weights, remaining = layer_contribution(weights, k, coverage)
-        transmission *= remaining
-        for values in results.values():
-            values *= remaining
-        for j, values in weights.items():
-            if j in results:
-                results[j] += values
+        if weights:
+            mix = layer.opacity * read_values(mesh, prefix + "mask", 1)
+            yield layer_contribution(weights, mix, coverage)
+
+
+def mix_contributions(layers, count, initial_coverage=None):
+    # ngSkinTools fills spare capacity first. Attenuate what is already in the
+    # stack only when its sum with the incoming contribution would exceed one.
+    occupied = np.zeros(count, dtype=np.float32) if initial_coverage is None else initial_coverage
+    passes = []
+    for weights, coverage in layers:
+        keep = np.ones(count, dtype=np.float32)
+        np.divide(1 - coverage, occupied, out=keep, where=(occupied + coverage > 1) & (occupied > 0))
+        passes.append((weights, keep))
+        occupied = np.minimum(1.0, occupied + coverage)
+    # Apply each lower layer's accumulated attenuation once per channel.
+    result = {}
+    gain = np.ones(count, dtype=np.float32)
+    for weights, keep in reversed(passes):
+        for joint, values in weights.items():
+            contribution = values * gain
+            if joint in result:
+                result[joint] += contribution
             else:
-                results[j] = values
-    return results, transmission
+                result[joint] = contribution
+        gain *= keep
+    return result, occupied
+
+
+def compose_stack(obj, layers, joint_ids):
+    return mix_contributions(stack_contributions(obj, layers, joint_ids), len(obj.data.vertices))
 
 
 def muted_channels(obj):
@@ -140,7 +153,7 @@ def composite(obj):
                 mesh.attributes.remove(mesh.attributes[key])
     for j, values in results.items():
         write_values(mesh, result_prefix + str(j), values)
-    obj["_skin_mix_version"] = 1
+    obj["_skin_mix_version"] = 3
     update_preview(state, None)
     mesh.update()
 
@@ -153,8 +166,10 @@ def on_mix_changed(self, context):
 
 
 class SkinWeightLayer(PropertyGroup):
+    selected: BoolProperty(options={'HIDDEN'})
     parent_key: StringProperty()
     is_group: BoolProperty()
+    restore_leaf: BoolProperty()  # A painted layer acts as a group while it has children.
     expanded: BoolProperty(name="Show Children", default=True)
     key: StringProperty()
     enabled: BoolProperty(name="Visible", default=True, update=on_mix_changed)
@@ -230,7 +245,44 @@ def update_display_mapping(self, context):
     self.id_data.update_tag()
 
 
+# The radius is saved per mesh object, but it is a tool setting: undoing a
+# paint stroke should restore the weights without also resizing the next stroke.
+_brush_radii = {}
+
+
+def redraw_brush_settings(self, context):
+    # A sample initiated in the Weight Layers editor also changes the value
+    # shown in the 3D View's tool header, which has its own redraw cycle.
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                for region in area.regions:
+                    if region.type in {'TOOL_HEADER', 'WINDOW'}:
+                        region.tag_redraw()
+
+
+def remember_brush_radius(self, context):
+    _brush_radii[self.id_data.session_uid] = self.radius
+    redraw_brush_settings(self, context)
+
+
+@bpy.app.handlers.persistent
+def restore_brush_radii(_):
+    if _brush_radii:
+        for obj in bpy.data.objects:
+            radius = _brush_radii.get(obj.session_uid)
+            if radius is not None and obj.is_editable and obj.skin_layers.radius != radius:
+                obj.skin_layers.radius = radius
+
+
+@bpy.app.handlers.persistent
+def clear_brush_radii(_):
+    _brush_radii.clear()
+
+
 class SkinWeightSettings(PropertyGroup):
+    transfer_source: PointerProperty(name="Source Mesh", type=bpy.types.Object, options={'SKIP_SAVE'},
+                                     poll=lambda self, obj: obj != self.id_data and rig_modifier(obj) is not None)
     prefix: StringProperty()
     vertex_count: IntProperty()
     native_tool: StringProperty(default="builtin.brush")
@@ -253,15 +305,23 @@ class SkinWeightSettings(PropertyGroup):
                                     description="Lower values brighten small weights", update=update_display_mapping)
     preview_white: FloatProperty(name="White Point", default=1, min=0.001, max=1, precision=3,
                                  description="Weight displayed at full intensity", update=update_display_mapping)
+    use_active_weight_ramp: BoolProperty(name="Active Bone Color Ramp", update=update_display_mapping,
+                                         description="Show the current bone's weight using the weight paint gradient")
+    show_vertex_weights: BoolProperty(name="Vertex Weight Values", update=update_display_mapping,
+                                      description="Show numeric weights at mesh vertices; zoom in to separate labels")
     brush: EnumProperty(name="Brush", items=[
         ('REPLACE', "Replace", ""), ('ADD', "Add", ""), ('SCALE', "Scale", ""), ('SMOOTH', "Smooth", ""),
         ('HARD', "Hard Replace", "Set every vertex inside the radius to the target value in one dab")])
     brush_area: EnumProperty(name="Brush Area", default='SURFACE', items=[
         ('SURFACE', "Surface", "Paint connected vertices around the hit face"),
         ('VOLUME', "Volume", "Paint vertices on any shell of this mesh inside the 3D brush sphere")])
-    value: FloatProperty(name="Weight", default=1, min=0, max=1)
+    value: FloatProperty(name="Weight", default=1, min=0, max=1, update=redraw_brush_settings)
     strength: FloatProperty(name="Strength", default=1.0, min=0, max=1)
-    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50)
+    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50, update=remember_brush_radius)
+    box_depth: EnumProperty(name="Box Fill Depth", items=(
+        ('VIEW', "Follow Viewport", "Use the viewport X-Ray setting"),
+        ('VISIBLE', "Visible Only", "Fill visible vertices"),
+        ('THROUGH', "Select Through", "Fill front and back vertices inside the box")), default='VIEW')
 
 
 def add_layer(obj, name, parent="", group=False):
@@ -283,13 +343,24 @@ def assign_channel(group, used):
     used.add(group.skin_channel)
 
 
-def initialize(obj, mod):
+def native_weights(obj, groups):
+    weights = {}
+    for vertex in obj.data.vertices:
+        for membership in vertex.groups:
+            if membership.group in groups and membership.weight:
+                key = groups[membership.group]
+                if key not in weights:
+                    weights[key] = np.zeros(len(obj.data.vertices), dtype=np.float32)
+                weights[key][vertex.index] = membership.weight
+    return weights
+
+
+def initialize(obj, mod, *, include_base=True):
     state = obj.skin_layers
     mesh = obj.data
     state.prefix = ".skin_" + token()
     state.vertex_count = len(mesh.vertices)
     copy_marker(mesh, None, state.prefix)
-    base = add_layer(obj, "Base")
     used = set()
     groups = {}
     for group in obj.vertex_groups:
@@ -297,16 +368,10 @@ def initialize(obj, mod):
         if bone and bone.use_deform:
             assign_channel(group, used)
             groups[group.index] = group.skin_channel
-    weights = {}
-    for vertex in mesh.vertices:
-        for membership in vertex.groups:
-            channel = groups.get(membership.group)
-            if channel and membership.weight:
-                if channel not in weights:
-                    weights[channel] = np.zeros(len(mesh.vertices), dtype=np.float32)
-                weights[channel][vertex.index] = membership.weight
-    for channel, values in weights.items():
-        write_values(mesh, layer_key(state, base) + "_" + str(channel), values)
+    if include_base:
+        base = add_layer(obj, "Base")
+        for channel, values in native_weights(obj, groups).items():
+            write_values(mesh, layer_key(state, base) + "_" + str(channel), values)
     state.influence = groups.get(obj.vertex_groups.active_index, next(iter(groups.values()), 0))
     chosen = next((g for g in obj.vertex_groups if g.skin_channel == state.influence and state.influence), None)
     if chosen:
@@ -380,11 +445,27 @@ def remove_subtree(obj, root):
             state.layers.remove(i)
 
 
+def make_parent_layer(layer):
+    if not layer.is_group:
+        layer.is_group = True
+        layer.restore_leaf = True
+    layer.expanded = True
+
+
+def restore_empty_parent(state, key):
+    if key and not children(state, key):
+        parent = state.layers[layer_index(state, key)]
+        if parent.restore_leaf:
+            parent.is_group = parent.restore_leaf = False
+
+
 def duplicate_subtree(obj, item, parent):
     state = obj.skin_layers
     key, name, opacity, enabled, group = item.key, item.name, item.opacity, item.enabled, item.is_group
+    restore_leaf = item.restore_leaf
     child_keys = [child.key for child in children(state, key)]
     clone = add_layer(obj, name + " Copy", parent, group)
+    clone.restore_leaf = restore_leaf
     clone_key = clone.key
     clone["opacity"], clone["enabled"] = opacity, enabled
     src, dst = state.prefix + "_" + key + "_", layer_key(state, clone) + "_"
@@ -398,26 +479,105 @@ def duplicate_subtree(obj, item, parent):
 
 def merge_down(obj, lower, upper):
     state = obj.skin_layers
-    values, trans = compose_stack(obj, [lower, upper], {g.skin_channel for g in channels(obj)})
     name, parent = lower.name, lower.parent_key
     peers = [item.key for item in children(state, parent)]
     rank = peers.index(upper.key)
+    ids = {g.skin_channel for g in channels(obj)}
+    _, below_coverage = compose_stack(obj, children(state, parent)[:rank - 1], ids)
+    values, _ = mix_contributions(stack_contributions(obj, (lower, upper), ids),
+                                  len(obj.data.vertices), initial_coverage=below_coverage)
     next_key = peers[rank + 1] if rank + 1 < len(peers) else None
     upper_key = upper.key
     remove_subtree(obj, lower)
     remove_subtree(obj, state.layers[layer_index(state, upper_key)])
     merged = add_layer(obj, name, parent)
     prefix = layer_key(state, merged) + "_"
-    # Preserve the merged stack's effective coverage independently of bone ratios.
-    coverage = 1 - trans
-    mask = np.where(coverage > 0, coverage, 1.0)
-    write_values(obj.data, prefix + "mask", mask)
+    # The sum of the merged contributions already encodes their coverage.
     for channel, weight in values.items():
-        write_values(obj.data, prefix + str(channel), weight / mask)
+        write_values(obj.data, prefix + str(channel), weight)
     if next_key:
         destination = layer_index(state, next_key)
         state.layers.move(len(state.layers) - 1, destination)
         state.index = destination
+
+
+class PAINT_OT_skin_layer_drop(Operator):
+    bl_idname = "paint.skin_layer_drop"
+    bl_label = "Move Weight Layers"
+    bl_options = {'UNDO', 'INTERNAL'}
+    source: StringProperty()
+    target: StringProperty()
+    position: EnumProperty(items=[('ABOVE', "Above", ""), ('BELOW', "Below", ""), ('INTO', "Into", ""),
+                                 ('ROOT', "Root", "")])
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+
+    def execute(self, context):
+        obj = context.active_object
+        state = obj.skin_layers
+        layers = {layer.key: layer for layer in state.layers}
+        if self.source not in layers or (self.position != 'ROOT' and self.target not in layers):
+            return {'CANCELLED'}
+        if error := topology_error(obj):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        selected = ({k for k, layer in layers.items() if layer.selected}
+                    if layers[self.source].selected else {self.source})
+        target = layers.get(self.target)
+        parent = ""
+        if self.position != 'ROOT':
+            parent = target.key if self.position == 'INTO' else target.parent_key
+        ancestor = target.key if target else ""
+        while ancestor:
+            if ancestor in selected:
+                return {'CANCELLED'}
+            ancestor = layers[ancestor].parent_key
+
+        # Collect selected subtree roots in visible top-to-bottom order.
+        siblings = {}
+        for key, layer in layers.items():
+            siblings.setdefault(layer.parent_key, []).append(key)
+        moving = []
+
+        def collect(parent_key):
+            for key in reversed(siblings.get(parent_key, ())):
+                if key in selected:
+                    moving.append(key)
+                else:
+                    collect(key)
+
+        collect("")
+        moving_set = set(moving)
+        remaining = [k for k in layers if k not in moving_set]
+        # Siblings in storage are bottom-first.
+        insertion = (len(remaining) if self.position in {'ROOT', 'INTO'} else
+                     remaining.index(target.key) + int(self.position == 'ABOVE'))
+        order = remaining[:insertion] + moving[::-1] + remaining[insertion:]
+        old_parents = {layers[k].parent_key for k in moving}
+        active = current_layer(state).key
+        if active not in selected:
+            active = self.source
+        unique_storage(obj)
+        for key, layer in layers.items():
+            layer.selected = key in selected
+            if key in moving_set:
+                layer.parent_key = parent
+        if self.position == 'INTO':
+            make_parent_layer(target)
+        for old_parent in old_parents:
+            restore_empty_parent(state, old_parent)
+        current = list(layers)
+        for i, key in enumerate(order):
+            if current[i] != key:
+                j = current.index(key, i)
+                state.layers.move(j, i)
+                current.insert(i, current.pop(j))
+        state.index = order.index(active)
+        composite(obj)
+        return {'FINISHED'}
 
 
 class PAINT_OT_skin_layer_edit(Operator):
@@ -461,13 +621,7 @@ class PAINT_OT_skin_layer_edit(Operator):
             state.layers.move(layer_index(state, item.key), i + 1)
             state.index = i + 1
         elif self.action == 'CHILD':
-            if not layer.is_group:
-                wrapper = add_layer(obj, layer.name + " Group", parent, True)
-                wrapper_key = wrapper.key
-                state.layers.move(len(state.layers) - 1, i)
-                state.layers[layer_index(state, key)].parent_key = wrapper_key
-                key = wrapper_key
-            state.layers[layer_index(state, key)].expanded = True
+            make_parent_layer(layer)
             add_layer(obj, "Child Layer", key)
         elif self.action == 'MERGE':
             merge_down(obj, state.layers[layer_index(state, siblings[rank - 1])], layer)
@@ -477,6 +631,7 @@ class PAINT_OT_skin_layer_edit(Operator):
             state.index = i + 1
         elif self.action == 'DELETE':
             remove_subtree(obj, layer)
+            restore_empty_parent(state, parent)
             state.index = min(i, len(state.layers) - 1)
         else:
             destination = layer_index(state, siblings[next_rank])
@@ -643,28 +798,27 @@ class SkinBrush:
                 self.original[channel] = self.weights[channel].copy() if key in mesh.attributes else None
         self.muted_members = (used_channels(obj, self.layer) & muted) if muted and not self.mask else set()
         self.nonzero_counts = {key: np.count_nonzero(values) for key, values in self.weights.items()} if not self.mask else {}
-        # Upper layers are an affine transform of the current layer result. Cache both
-        # sides once per stroke; dabs only recomposite vertices inside the brush.
+        # Cache siblings once per stroke. The capacity available to each upper
+        # sibling can change with the dab, so keep their contributions separate.
         ids = [g.skin_channel for g in groups]
         self.contexts = []
         node = self.layer
         while True:
             siblings = children(state, node.parent_key)
             rank = next(i for i, item in enumerate(siblings) if item.key == node.key)
-            below, bottom_t = compose_stack(obj, siblings[:rank], ids)
-            above, top_t = compose_stack(obj, siblings[rank + 1:], ids)
+            below = compose_stack(obj, siblings[:rank], ids)
+            above = list(stack_contributions(obj, siblings[rank + 1:], ids))
             parent_mix = None
             if node.parent_key:
                 node = state.layers[layer_index(state, node.parent_key)]
                 parent_mix = node.opacity * read_values(mesh, layer_key(state, node) + "_mask", 1)
-            self.contexts.append((below, bottom_t, above, top_t, parent_mix))
+            self.contexts.append((below, above, parent_mix))
             if parent_mix is None:
                 break
         self.group_coverage = None
         self.local = {int(k): v for k, v in self.weights.items() if k != "mask"}
         if self.layer.is_group:
-            self.local, t = compose_stack(obj, children(state, self.layer.key), ids)
-            self.group_coverage = 1 - t
+            self.local, self.group_coverage = compose_stack(obj, children(state, self.layer.key), ids)
         elif self.mask:
             self.local = {j: read_values(mesh, self.prefix + str(j)) for j in ids
                           if self.prefix + str(j) in mesh.attributes}
@@ -706,7 +860,7 @@ class SkinBrush:
             averages = np.add.reduceat(values[neighbors], starts) / counts
             values[vertices] += strength * (averages - values[vertices])
 
-    def paint(self, indices, amount, mode):
+    def paint(self, indices, amount, mode, *, value=None):
         if not len(indices):
             return False
         state = self.obj.skin_layers
@@ -717,7 +871,7 @@ class SkinBrush:
         else:
             old = active[indices]
             if mode == 'HARD':
-                new = np.full_like(old, state.value)
+                new = np.full_like(old, state.value) if value is None else value
             elif mode == 'ADD':
                 new = np.minimum(1.0, old + amount * state.value)
             elif mode == 'SCALE':
@@ -735,25 +889,24 @@ class SkinBrush:
             self.store_changed(self.prefix + channel, values, indices)
         k = self.layer.opacity * self.layer_mask[indices]
         coverage = self.group_coverage[indices] if self.group_coverage is not None else None
-        result, remaining = layer_contribution({j: w[indices] for j, w in self.local.items()}, k, coverage)
-        for below, bottom_t, above, top_t, parent_mix in self.contexts:
-            for j in result.keys() | below.keys() | above.keys():
-                value = result.get(j, 0)
-                if j in below:
-                    value = value + remaining * below[j][indices]
-                result[j] = top_t[indices] * value
-                if j in above:
-                    result[j] += above[j][indices]
-            remaining = top_t[indices] * remaining * bottom_t[indices]
+        result, coverage = layer_contribution({j: w[indices] for j, w in self.local.items()}, k, coverage)
+
+        def subset(contribution):
+            weights, occupied = contribution
+            return {j: w[indices] for j, w in weights.items()}, occupied[indices]
+
+        for below, above, parent_mix in self.contexts:
+            layers = [subset(below), (result, coverage)]
+            layers.extend(subset(sibling) for sibling in above)
+            result, coverage = mix_contributions(layers, len(indices))
             if parent_mix is not None:
-                mix = parent_mix[indices]
-                remaining = 1 - mix * (1 - remaining)
-                for value in result.values():
-                    value *= mix
+                result, coverage = layer_contribution(result, parent_mix[indices], coverage)
         for j, value in result.items():
             key = state.prefix + "_r" + str(j)
             if j not in self.output:
                 self.output[j] = read_values(self.mesh, key)
+            if np.array_equal(self.output[j][indices], value):
+                continue
             self.output[j][indices] = value
             self.store_changed(key, self.output[j], indices)
         if not self.mask:
@@ -827,6 +980,9 @@ class SkinBrush:
         from bpy_extras.view3d_utils import (
             region_2d_to_location_3d, region_2d_to_origin_3d, region_2d_to_vector_3d,
         )
+        pressure = event.pressure if event.is_tablet else 1.0
+        if pressure <= 0:
+            return False
         region, view = context.region, context.region_data
         mouse = (event.mouse_region_x, event.mouse_region_y)
         origin = region_2d_to_origin_3d(region, view, mouse)
@@ -847,11 +1003,21 @@ class SkinBrush:
             picked, distances = self.volume_vertices(evaluated, location, radius)
         else:
             picked, distances = self.surface_vertices(evaluated, face, world, radius)
+            if not len(picked):
+                # On a coarse polygon a small brush can hit the surface without
+                # containing a vertex. Use its nearest corner, respecting paint masks.
+                corners = self.mesh.polygons[face].vertices
+                closest = min(corners, key=lambda i: (matrix @ evaluated.data.vertices[i].co - world).length_squared)
+                if self.allowed[closest]:
+                    picked, distances = np.array([closest]), np.zeros(1)
         t = 1 - distances / radius
         falloff = t * t * (3 - 2 * t)
-        pressure = event.pressure if event.is_tablet else 1.0
         mode = 'SMOOTH' if event.shift else state.brush
         amounts = falloff * state.strength * pressure
+        if mode == 'SMOOTH':
+            # Keep the center in the brush stencil, even at full mouse pressure.
+            # Otherwise successive dabs can swap neighboring high and low values.
+            amounts *= .5
         if self.mirror_pair is None or not len(picked):
             return self.paint(picked, amounts, mode)
         ids = np.asarray(picked)
@@ -871,6 +1037,17 @@ class SkinBrush:
         finally:
             self.active = original
         return True
+
+    def event_dab(self, context, event):
+        xy = (event.mouse_region_x, event.mouse_region_y)
+        previous = getattr(self, "last_dab", None)
+        spacing = max(1., min(5., self.obj.skin_layers.radius * .1))
+        if previous and sum((a - b) ** 2 for a, b in zip(xy, previous)) < spacing ** 2:
+            return False
+        if self.dab(context, event):
+            self.last_dab = xy
+            return True
+        return False
 
 
 def brush_error(obj):
@@ -953,6 +1130,219 @@ class PAINT_OT_skin_flood(Operator):
         return {'FINISHED'}
 
 
+class PAINT_OT_skin_weight_edge(Operator):
+    bl_idname = "paint.skin_weight_edge"
+    bl_label = "Filter Weight Edges"
+    bl_description = "Filter the current bone weights or mask along connected mesh edges"
+    bl_options = {'REGISTER', 'UNDO'}
+    mode: EnumProperty(items=(('BLUR', "Blur", ""), ('GROW', "Grow", ""), ('SHRINK', "Shrink", "")))
+    steps: IntProperty(name="Steps", default=1, min=1, max=100)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj is not None and obj.type == 'MESH' and obj.mode in {'OBJECT', 'WEIGHT_PAINT'}
+                and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+
+    def execute(self, context):
+        obj = context.active_object
+        if error := brush_error(obj):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        unique_storage(obj)
+        try:
+            brush = SkinBrush(obj)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        mesh = obj.data
+        edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edges)
+        a, b = edges.reshape(-1, 2).T
+        visible = np.ones(len(a), dtype=bool)
+        for domain in ('.hide_edge', '.hide_vert'):
+            attr = mesh.attributes.get(domain)
+            if attr:
+                hidden = np.empty(len(attr.data), dtype=bool)
+                attr.data.foreach_get("value", hidden)
+                visible &= ~(hidden if domain == '.hide_edge' else hidden[a] | hidden[b])
+        a, b = a[visible], b[visible]
+        values = brush.weights[brush.active].copy()
+        if self.mode == 'BLUR':
+            degree = np.bincount(a, minlength=len(values)) + np.bincount(b, minlength=len(values))
+            movable = brush.allowed & (degree > 0)
+        for _ in range(self.steps):
+            if self.mode == 'BLUR':
+                total = (np.bincount(a, weights=values[b], minlength=len(values)) +
+                         np.bincount(b, weights=values[a], minlength=len(values)))
+                values[movable] = .5 * (values[movable] + total[movable] / degree[movable])
+            else:
+                adjacent = values.copy()
+                reduce = np.maximum if self.mode == 'GROW' else np.minimum
+                reduce.at(adjacent, a, values[b])
+                reduce.at(adjacent, b, values[a])
+                values[brush.allowed] = adjacent[brush.allowed]
+        changed = np.flatnonzero(values != brush.weights[brush.active])
+        if not len(changed):
+            return {'CANCELLED'}
+        brush.paint(changed, 1., 'HARD', value=values[changed])
+        return {'FINISHED'}
+
+
+def box_fill(context, rect):
+    """Use the viewport's posed, depth-tested box selection for the fill."""
+    obj = context.active_object
+    mesh = obj.data
+    if error := brush_error(obj):
+        raise ValueError(error)
+    if not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
+        raise ValueError("Painting requires a viewport mesh with original vertex correspondence")
+
+    face_mask = mesh.use_paint_mask
+    vertex_mask = mesh.use_paint_mask_vertex
+    allowed = paintable_vertices(mesh) if face_mask else None
+    # Vertex mask users keep the new box selection. With any other paint target,
+    # selection is only used for picking and its previous state must survive.
+    previous = []
+    for elements in (mesh.vertices, mesh.edges, mesh.polygons):
+        selected = np.empty(len(elements), dtype=bool)
+        elements.foreach_get("select", selected)
+        previous.append((elements, selected))
+    filled = False
+    try:
+        if not vertex_mask:
+            mesh.use_paint_mask_vertex = True
+            context.view_layer.update()
+        xmin, ymin, xmax, ymax = rect
+        shading = context.space_data.shading
+        wire = shading.type == 'WIREFRAME'
+        flag = "show_xray_wireframe" if wire else "show_xray"
+        alpha = "xray_alpha_wireframe" if wire else "xray_alpha"
+        was_xray, was_alpha = getattr(shading, flag), getattr(shading, alpha)
+        depth = obj.skin_layers.box_depth
+        try:
+            if depth != 'VIEW':
+                setattr(shading, flag, depth == 'THROUGH')
+                if depth == 'THROUGH' and was_alpha == 1:
+                    setattr(shading, alpha, .5)
+            bpy.ops.view3d.select_box('EXEC_DEFAULT', False, xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax, mode='SET')
+        finally:
+            if getattr(shading, flag) != was_xray:
+                setattr(shading, flag, was_xray)
+            if getattr(shading, alpha) != was_alpha:
+                setattr(shading, alpha, was_alpha)
+        selected = paintable_vertices(mesh)
+        if allowed is not None:
+            selected &= allowed
+        indices = np.flatnonzero(selected)
+        if not len(indices):
+            return 0
+        unique_storage(obj)
+        brush = SkinBrush(obj)
+        brush.paint(indices, 1.0, 'HARD')
+        filled = True
+        return len(indices)
+    finally:
+        if not vertex_mask or not filled:
+            mesh.use_paint_mask_vertex = vertex_mask
+            mesh.use_paint_mask = face_mask
+            for elements, selected in previous:
+                elements.foreach_set("select", selected)
+            mesh.update()
+
+
+class PAINT_OT_skin_box_fill(Operator):
+    bl_idname = "paint.skin_box_fill"
+    bl_label = "Box Fill"
+    bl_description = "Drag a box in the 3D Viewport to assign the current weight to its vertices"
+    bl_options = {'UNDO', 'BLOCKING'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == 'PAINT_WEIGHT' and obj is not None and "_skin_source" in obj
+                and obj.is_editable and obj.data.is_editable and context.screen is not None
+                and any(a.type == 'VIEW_3D' for a in context.screen.areas))
+
+    def invoke(self, context, event):
+        if error := brush_error(context.active_object):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        self.obj = context.active_object
+        self.area = self.region = self.handle = None
+        context.window.cursor_modal_set('CROSSHAIR')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def draw_box(self):
+        if bpy.context.region != self.region:
+            return
+        import gpu
+        from gpu_extras.batch import batch_for_shader
+        x, y = self.start
+        u, v = self.end
+        coords = ((x, y), (u, y), (u, v), (x, v))
+        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+        blend = gpu.state.blend_get()
+        try:
+            gpu.state.blend_set('ALPHA')
+            shader.bind()
+            shader.uniform_float("color", (.3, .55, 1, .16))
+            batch_for_shader(shader, 'TRI_FAN', {"pos": coords}).draw(shader)
+            shader.uniform_float("color", (.8, .9, 1, 1))
+            batch_for_shader(shader, 'LINE_STRIP', {"pos": (*coords, coords[0])}).draw(shader)
+        finally:
+            gpu.state.blend_set(blend)
+
+    def cancel(self, context):
+        if self.handle is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+            self.handle = None
+        if self.area and self.area in context.screen.areas[:]:
+            self.area.tag_redraw()
+        context.window.cursor_modal_restore()
+
+    def modal(self, context, event):
+        if (event.type in {'ESC', 'RIGHTMOUSE', 'WINDOW_DEACTIVATE'} or
+                context.active_object != self.obj or context.mode != 'PAINT_WEIGHT'):
+            self.cancel(context)
+            return {'CANCELLED'}
+        if self.region is None:
+            if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+                for area in context.screen.areas:
+                    if area.type != 'VIEW_3D':
+                        continue
+                    for region in area.regions:
+                        x, y = event.mouse_x - region.x, event.mouse_y - region.y
+                        if region.type == 'WINDOW' and 0 <= x < region.width and 0 <= y < region.height:
+                            self.area, self.region = area, region
+                            self.start = self.end = (x, y)
+                            self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_box, (), 'WINDOW', 'POST_PIXEL')
+                            return {'RUNNING_MODAL'}
+            return {'RUNNING_MODAL'}
+        self.end = (min(max(0, event.mouse_x - self.region.x), self.region.width - 1),
+                    min(max(0, event.mouse_y - self.region.y), self.region.height - 1))
+        self.area.tag_redraw()
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            xmin, xmax = sorted((self.start[0], self.end[0]))
+            ymin, ymax = sorted((self.start[1], self.end[1]))
+            try:
+                if xmin == xmax or ymin == ymax:
+                    return {'CANCELLED'}
+                with context.temp_override(area=self.area, region=self.region):
+                    count = box_fill(context, (xmin, ymin, xmax, ymax))
+                if not count:
+                    self.report({'INFO'}, "No paintable vertices inside the box")
+                    return {'CANCELLED'}
+                return {'FINISHED'}
+            except (ValueError, RuntimeError) as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            finally:
+                self.cancel(context)
+        return {'RUNNING_MODAL'}
+
+
 class PAINT_OT_skin_layer_stroke(Operator):
     bl_idname = "paint.skin_layer_stroke"
     bl_label = "Paint Skin Layer"
@@ -975,7 +1365,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
         self.button = event.type
-        self.changed = self.stroke.dab(context, event)
+        self.changed = self.stroke.event_dab(context, event)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -989,7 +1379,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
                 return {'CANCELLED'}
             return {'FINISHED'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            self.changed |= self.stroke.dab(context, event)
+            self.changed |= self.stroke.event_dab(context, event)
             if event.type == 'MOUSEMOVE':
                 context.area.tag_redraw()
         return {'RUNNING_MODAL'}
@@ -999,9 +1389,9 @@ class PAINT_OT_skin_layer_stroke(Operator):
 
 
 classes = (
-    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit,
+    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
-    PAINT_OT_skin_layer_stroke,
+    PAINT_OT_skin_weight_edge, PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )
 
 
@@ -1052,13 +1442,16 @@ def refresh_saved_composites(_):
     # The modifier reads serialized result attributes directly, even in Object Mode.
     for obj in bpy.data.objects:
         if (obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and
-                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 1 and
+                "_skin_source" in obj and obj.get("_skin_mix_version", 0) < 3 and
                 rig_modifier(obj) and not topology_error(obj)):
             composite(obj)
 
 
 def register():
     bpy.types.Object.skin_layers = PointerProperty(type=SkinWeightSettings)
+    bpy.app.handlers.load_pre.append(clear_brush_radii)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.append(restore_brush_radii)
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(clear_influence_cache)
     bpy.app.handlers.load_post.append(refresh_saved_composites)
@@ -1067,6 +1460,10 @@ def register():
 
 
 def unregister():
+    bpy.app.handlers.load_pre.remove(clear_brush_radii)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.remove(restore_brush_radii)
+    _brush_radii.clear()
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(clear_influence_cache)
     clear_influence_cache()

@@ -1,0 +1,175 @@
+{
+    "mesh":{"triangles":[0,1,2,2,1,3],"vertPositions":[-0.5,0.0,0.5,0.5,0.0,0.5,-0.5,0.0,-0.5,0.5,0.0,-0.5]},
+    "influences": [{
+            "pivot": [0.0, 0.0, 0.0],
+            "path": "|J0",
+            "index": 0,
+            "labelText": "",
+            "labelSide": 0
+        }, {
+            "pivot": [0.0, 1.0, 0.0],
+            "path": "|J1",
+            "index": 1,
+            "labelText": "",
+            "labelSide": 0
+        }, {
+            "pivot": [0.0, 2.0, 0.0],
+            "path": "|J2",
+            "index": 2,
+            "labelText": "",
+            "labelSide": 0
+        }],
+    "layers": [{
+            "id": 1,
+            "name": "base",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 0,
+            "paintTarget": null,
+            "paintTargets": [],
+            "parentId": null,
+            "children": [],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "0": [1.0, 1.0, 1.0, 1.0],
+                "1": [0.0, 0.0, 0.0, 0.0],
+                "2": [0.0, 0.0, 0.0, 0.0]
+            }
+        }, {
+            "id": 2,
+            "name": "outer",
+            "enabled": true,
+            "opacity": 0.5,
+            "index": 1,
+            "paintTarget": "mask",
+            "paintTargets": ["mask"],
+            "parentId": null,
+            "children": [3, 4],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "mask": [1.0, 0.5, 0.0, 0.25],
+            "influences": {}
+        }, {
+            "id": 3,
+            "name": "lower",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 0,
+            "paintTarget": null,
+            "paintTargets": [],
+            "parentId": 2,
+            "children": [],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "1": [0.6, 0.6, 0.6, 0.6]
+            }
+        }, {
+            "id": 4,
+            "name": "inner",
+            "enabled": true,
+            "opacity": 0.75,
+            "index": 1,
+            "paintTarget": "mask",
+            "paintTargets": ["mask"],
+            "parentId": 2,
+            "children": [6, 5],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "mask": [0.5, 1.0, 0.25, 0.0],
+            "influences": {}
+        }, {
+            "id": 6,
+            "name": "child2",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 0,
+            "paintTarget": null,
+            "paintTargets": [],
+            "parentId": 4,
+            "children": [],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "2": [0.8, 0.8, 0.8, 0.8]
+            }
+        }, {
+            "id": 5,
+            "name": "child1",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 1,
+            "paintTarget": null,
+            "paintTargets": [],
+            "parentId": 4,
+            "children": [],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "1": [0.2, 0.2, 0.2, 0.2]
+            }
+        }, {
+            "id": 7,
+            "name": "painted",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 2,
+            "paintTarget": "mask",
+            "paintTargets": ["mask"],
+            "parentId": null,
+            "children": [8],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "2": [0.65, 0.65, 0.65, 0.65]
+            }
+        }, {
+            "id": 8,
+            "name": "newchild",
+            "enabled": true,
+            "opacity": 1.0,
+            "index": 0,
+            "paintTarget": null,
+            "paintTargets": [],
+            "parentId": 7,
+            "children": [],
+            "effects": {
+                "mirrorMask": false,
+                "mirrorWeights": false,
+                "mirrorDq": false,
+                "mirrorDirection": 1
+            },
+            "influences": {
+                "1": [0.4, 0.4, 0.4, 0.4]
+            }
+        }]
+}

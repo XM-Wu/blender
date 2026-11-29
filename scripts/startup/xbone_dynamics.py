@@ -5,13 +5,10 @@ import math
 import traceback
 
 import bpy
-import blf
-import gpu
 from bpy.app.handlers import persistent
 from bpy.app.translations import pgettext_data as data_, pgettext_iface as iface_, pgettext_rpt as rpt_
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Quaternion, Vector
-from gpu_extras.batch import batch_for_shader
 
 from _xblender_live import PreviewClock, publish_sample, redraw_preview_controls
 
@@ -26,6 +23,8 @@ _undo_preview = None
 class XBD_Chain(bpy.types.PropertyGroup):
     root: StringProperty(name="Root Bone")
     tip: StringProperty(name="Tip Bone")
+    use_custom_gravity: BoolProperty(name="Override Gravity", default=False)
+    gravity: FloatProperty(name="Gravity Strength", default=9.81, min=0, max=100)
     stiffness: FloatProperty(name="Pose Stiffness", default=24, min=0, max=240)
     bend_stiffness: FloatProperty(name="Bend Stiffness", subtype='FACTOR', default=0.5, min=0, max=1,
                                   description="Resistance to changes in the angle between adjacent segments")
@@ -322,7 +321,6 @@ class Preview:
         colliders = [(world @ bones[c.bone].head,
                       world @ bones[c.end if c.shape == 'CAPSULE' else c.bone].head,
                       c.radius) for c in cfg.colliders]
-        gravity = Vector((0, 0, -cfg.gravity))
         jumped = abs(self.scene.frame_current - self.frame) > 1
         self.frame = self.scene.frame_current
         for chain, settings in zip(self.chains, cfg.chains):
@@ -330,6 +328,7 @@ class Preview:
             reach = sum((b - a).length for a, b in zip(pose, pose[1:]))
             if not chain.positions or jumped or (pose[0] - chain.anchor).length > max(2 * reach, EPS):
                 chain.reset(pose)
+            gravity = Vector((0, 0, -(settings.gravity if settings.use_custom_gravity else cfg.gravity)))
             for _ in range(steps):
                 chain.advance(pose, settings, gravity, colliders)
             chain.anchor = pose[0].copy()
@@ -531,6 +530,44 @@ class XBD_OT_edit(bpy.types.Operator):
         return {'FINISHED'}
 
 
+CHAIN_PRESETS = {
+    'CHEST': dict(stiffness=92, bend_stiffness=.09, damping=8.5, tip_stiffness=.70,
+                  root_angle=math.radians(22), tip_angle=math.radians(32), radius=.012, gravity=0),
+    'SKIRT': dict(stiffness=34, bend_stiffness=.53, damping=9, tip_stiffness=.35,
+                  root_angle=math.radians(95), tip_angle=math.radians(110), radius=.008, gravity=8),
+    'TAIL': dict(stiffness=65, bend_stiffness=.82, damping=10, tip_stiffness=.65,
+                 root_angle=math.radians(23), tip_angle=math.radians(38), radius=.015, gravity=0),
+}
+
+
+class XBD_OT_chain_preset(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_chain_preset"
+    bl_label = "Apply Chain Preset"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preset: EnumProperty(items=(
+        ('CHEST', "Segmented Chest Rebound", ""),
+        ('SKIRT', "Front Skirt Drape", ""),
+        ('TAIL', "Tail Follow", ""),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        rig = context.object
+        if not is_xbone(rig) or not rig.is_editable:
+            return False
+        cfg = rig.xbone_dynamics
+        return cfg.enabled and 0 <= cfg.chain_index < len(cfg.chains)
+
+    def execute(self, context):
+        cfg = context.object.xbone_dynamics
+        chain = cfg.chains[cfg.chain_index]
+        chain.use_custom_gravity = True
+        for name, value in CHAIN_PRESETS[self.preset].items():
+            setattr(chain, name, value)
+        return {'FINISHED'}
+
+
 class XBD_OT_start(bpy.types.Operator):
     bl_idname = "xbone.dynamics_start"
     bl_label = "Start Live Simulation"
@@ -628,11 +665,15 @@ class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
                               "XBD_UL_chains", 'CHAIN', 'REMOVE_CHAIN')
         if chain is None:
             return
+        layout.operator_menu_enum(XBD_OT_chain_preset.bl_idname, "preset", text="Presets", icon='PRESET')
         layout.use_property_split = True
         anchors = layout.column()
         anchors.enabled = _session is None
         for key in ('root', 'tip'):
             anchors.prop_search(chain, key, rig.data, "bones")
+        layout.prop(chain, "use_custom_gravity")
+        if chain.use_custom_gravity:
+            layout.prop(chain, "gravity")
         for key in ('stiffness', 'tip_stiffness', 'bend_stiffness', 'damping', 'root_angle', 'tip_angle', 'radius'):
             layout.prop(chain, key)
 
@@ -660,68 +701,13 @@ class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
         layout.prop(collider, "radius")
 
 
-def stop_bounds(context):
-    toolbar = next((r for r in context.area.regions if r.type == 'TOOLS'), None)
-    scale = context.preferences.system.ui_scale
-    left = toolbar.width if toolbar and context.space_data.show_region_toolbar else 0
-    region = context.region
-    top = region.height
-    for other in context.area.regions:
-        if (other.type in {'HEADER', 'TOOL_HEADER'} and other.alignment == 'TOP' and
-                other.height > 1 and region.y < other.y < region.y + top):
-            top = other.y - region.y
-    x, y = left + 8 * scale, top - 35 * scale
-    blf.size(0, 14 * scale)
-    width, _ = blf.dimensions(0, iface_("Stop Simulation"))
-    return x, y, width + 20 * scale, 27 * scale, scale
-
-
-class XBD_GT_stop(bpy.types.Gizmo):
-    bl_idname = "XBD_GT_stop"
-
-    def draw(self, context):
-        x, y, w, h, scale = stop_bounds(context)
-        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-        shader.bind()
-        shader.uniform_float('color', (0.45 if self.is_highlight else 0.28, 0.075, 0.055, 1))
-        batch_for_shader(shader, 'TRI_FAN', {'pos': ((x, y), (x+w, y), (x+w, y+h), (x, y+h))}).draw(shader)
-        text = iface_("Stop Simulation")
-        # Use the host's UI font (including its CJK fallback).
-        blf.size(0, 14 * scale)
-        tw, th = blf.dimensions(0, text)
-        blf.position(0, x + (w-tw)/2, y + (h-th)/2, 0)
-        blf.color(0, 1, 1, 1, 1)
-        blf.draw(0, text)
-
-    def test_select(self, context, location):
-        x, y, w, h, _ = stop_bounds(context)
-        return 0 if x <= location[0] <= x+w and y <= location[1] <= y+h else -1
-
-
-class XBD_GGT_stop(bpy.types.GizmoGroup):
-    bl_idname = "XBD_GGT_stop"
-    bl_label = "Stop Simulation"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'WINDOW'
-    bl_options = {'PERSISTENT', 'SCALE'}
-
-    @classmethod
-    def poll(cls, context):
-        return _session is not None
-
-    def setup(self, context):
-        self.button = self.gizmos.new('XBD_GT_stop')
-        self.button.target_set_operator("xbone.dynamics_stop")
-
-
 def header_stop(self, context):
-    if _session and not context.space_data.show_gizmo:
-        self.layout.operator("xbone.dynamics_stop", icon='CANCEL')
+    if _session and context.scene == _session.scene:
+        self.layout.operator("xbone.dynamics_stop", icon='PAUSE')
 
 
-classes = (XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
-           XBD_PT_physics, XBD_PT_chains, XBD_PT_colliders,
-           XBD_GT_stop, XBD_GGT_stop)
+classes = (XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
+           XBD_PT_physics, XBD_PT_chains, XBD_PT_colliders)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))

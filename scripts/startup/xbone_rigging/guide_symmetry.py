@@ -157,6 +157,10 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
                 for key in ("div0", "div1", "supportJoints", "division", "maxstretch", "ik_default", "rollAngle"):
                     if key in src:
                         dst[key] = src[key]
+                if "xbone_fk_scale" in src:
+                    dst["xbone_fk_scale"] = src["xbone_fk_scale"]
+                elif "xbone_fk_scale" in dst:
+                    del dst["xbone_fk_scale"]
             if not pairs:
                 self.report({'WARNING'}, "No editable joints on the source side in this mirror scope")
                 return {'CANCELLED'}

@@ -8,7 +8,7 @@ import re
 
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 from mathutils.kdtree import KDTree
 from . import skin_layers as skin
@@ -55,8 +55,9 @@ def mirror_geometry(mesh):
 def mirrored_bone(obj, group):
     name = bpy.utils.flip_name(group.name)
     if name == group.name:
-        # Shifter components keep the side before an index, e.g. arm_L0_4_jnt.
-        name = re.sub(r"_([LR])(?=\d+(?:_|$))", lambda m: "_R" if m[1] == "L" else "_L", name, count=1)
+        # Side tokens may be internal, e.g. arm_L0_4_jnt or Bip001_L_Thigh.
+        name = re.sub(r"(^|_)([LlRr])(?=\d*(?:_|$))",
+                      lambda m: m[1] + {"L": "R", "R": "L", "l": "r", "r": "l"}[m[2]], name, count=1)
     target = skin.rig_modifier(obj).object.data.bones.get(name)
     return target if target and target.use_deform else None
 
@@ -186,20 +187,11 @@ class PAINT_OT_skin_reparent(LayerTool, Operator):
         obj = context.active_object
         state = obj.skin_layers
         layer = skin.current_layer(state)
-        if self.parent_key == layer.parent_key:
+        picked = [item for item in state.layers if item.selected] if layer.selected else [layer]
+        if all(item.parent_key == self.parent_key for item in picked):
             return {'CANCELLED'}
-        if self.parent_key:
-            parent = next((item for item in state.layers if item.key == self.parent_key), None)
-            if not parent or not parent.is_group or any(item.key == parent.key for item in skin.subtree(state, layer)):
-                self.report({'WARNING'}, "Choose a group outside this subtree")
-                return {'CANCELLED'}
-            parent.expanded = True
-        skin.unique_storage(obj)
-        layer.parent_key = self.parent_key
-        state.layers.move(state.index, len(state.layers) - 1)
-        state.index = len(state.layers) - 1
-        skin.composite(obj)
-        return {'FINISHED'}
+        return bpy.ops.paint.skin_layer_drop('EXEC_DEFAULT', False, source=layer.key, target=self.parent_key,
+                                             position='INTO' if self.parent_key else 'ROOT')
 
 
 class PaintRigTool:
@@ -208,16 +200,21 @@ class PaintRigTool:
         return context.mode == 'PAINT_WEIGHT' and bool(skin.rig_modifier(context.active_object))
 
 
-class PAINT_OT_skin_rest_pose(PaintRigTool, Operator):
+class PAINT_OT_skin_rest_pose(Operator):
     bl_idname = "paint.skin_rest_pose"
     bl_label = "Reset Pose"
-    bl_description = "Clear local pose transforms and XBiped hand gestures and continue posing"
+    bl_description = "Reset location, rotation and scale on all bones of the active rig, including hidden bones, and clear XBiped hand gestures"
     bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return ((context.mode == 'POSE' and context.pose_object is not None) or
+                PaintRigTool.poll(context))
 
     def execute(self, context):
         from mathutils import Matrix
 
-        rig = skin.rig_modifier(context.active_object).object
+        rig = context.pose_object if context.mode == 'POSE' else skin.rig_modifier(context.active_object).object
         if not rig.is_editable or (rig.data.pose_position == 'REST' and not rig.data.is_editable):
             self.report({'WARNING'}, "The rig is read-only")
             return {'CANCELLED'}
@@ -413,44 +410,53 @@ def current_mirror_target(obj):
     if group is None:
         raise ValueError("Choose a deform bone to mirror")
     name = mirror_name(obj, group)
-    direction = None
-    if name != group.name:
-        rig = skin.rig_modifier(obj).object
-        to_mesh = obj.matrix_world.inverted_safe() @ rig.matrix_world
-        bone, other = rig.data.bones[group.name], rig.data.bones[name]
-        for a, b in ((bone.head_local, other.head_local), (bone.tail_local, other.tail_local)):
-            delta_x = (to_mesh @ a).x - (to_mesh @ b).x
-            if abs(delta_x) > 1e-6:
-                direction = 'POSITIVE' if delta_x > 0 else 'NEGATIVE'
-                break
-    return group, name, direction
+    return group, name
 
 
-def mirror_one_channel(obj, prefix, source, counterpart, src, dst):
+def mirror_one_channel(obj, prefix, source, counterpart, vertices, reflected):
+    """Mirror the entire active influence, including weights painted across the plane."""
     mesh = obj.data
-    values = skin.read_values(mesh, prefix + str(source.skin_channel))[src]
     target = group_for_bone(obj, counterpart)
-    key = prefix + str(target.skin_channel)
-    weights = skin.read_values(mesh, key)
-    # Respect layer transparency. Only growing weights can need room on the target side.
-    growing = values > weights[dst]
-    if np.any(growing):
-        vertices = dst[growing]
-        other_keys = [prefix + str(g.skin_channel) for g in skin.channels(obj)
-                      if g.skin_channel != target.skin_channel and prefix + str(g.skin_channel) in mesh.attributes]
-        total = np.zeros(len(vertices), dtype=np.float32)
-        for other_key in other_keys:
-            total += skin.read_values(mesh, other_key)[vertices]
-        room = 1 - values[growing]
+    source_key = prefix + str(source.skin_channel)
+    target_key = prefix + str(target.skin_channel)
+    source_values = skin.read_values(mesh, source_key)
+    target_values = skin.read_values(mesh, target_key)
+    original = source_values[vertices]
+    mirrored = source_values[reflected]
+    # Both sides must agree even if the source spills heavily across the plane.
+    # If the pair alone exceeds capacity, preserve their ratio on both vertices.
+    divisor = np.maximum(1., original + mirrored)
+    original, mirrored = original / divisor, mirrored / divisor
+    make_mirror_room(obj, prefix, vertices, original + mirrored, {source.skin_channel, target.skin_channel})
+    source_values[vertices], target_values[vertices] = original, mirrored
+    skin.write_values(mesh, source_key, source_values)
+    skin.write_values(mesh, target_key, target_values)
+
+
+def make_mirror_room(obj, prefix, vertices, reserved, channels):
+    mesh = obj.data
+    other_keys = [prefix + str(g.skin_channel) for g in skin.channels(obj)
+                  if g.skin_channel not in channels and prefix + str(g.skin_channel) in mesh.attributes]
+    if other_keys:
+        total = sum(skin.read_values(mesh, key)[vertices] for key in other_keys)
+        room = np.maximum(0., 1 - reserved)
         over = total > room
         if np.any(over):
             scale = room[over] / total[over]
-            for other_key in other_keys:
-                other = skin.read_values(mesh, other_key)
-                other[vertices[over]] *= scale
-                skin.write_values(mesh, other_key, other)
-    weights[dst] = values
-    skin.write_values(mesh, key, weights)
+            for key in other_keys:
+                values = skin.read_values(mesh, key)
+                values[vertices[over]] *= scale
+                skin.write_values(mesh, key, values)
+
+
+def mirror_layer_fields(mesh, fields, vertices, reflected, blend, default=0.):
+    # Read every source before writing either side. A zero/absent input must
+    # replace old destination weights just as a positive input does.
+    samples = {key: skin.read_values(mesh, key, default)[reflected] for key in fields.values()}
+    for target, source in fields.items():
+        values = skin.read_values(mesh, target, default)
+        values[vertices] = (1 - blend) * values[vertices] + blend * samples[source]
+        skin.write_values(mesh, target, values)
 
 
 class PAINT_OT_skin_mirror(LayerTool, Operator):
@@ -460,12 +466,16 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
     bl_options = {'REGISTER', 'UNDO'}
     scope: EnumProperty(name="Bones", items=[
         ('ALL', "All Bones", "Copy the full weight distribution of this layer"),
-        ('CURRENT', "Current Bone", "Copy the active influence to its mirrored bone"),
+        ('CURRENT', "Current Bone", "Copy the entire active influence to its counterpart, including across the seam"),
     ])
     direction: EnumProperty(name="Direction", items=[
         ('POSITIVE', "Left to Right (+X to -X)", ""),
         ('NEGATIVE', "Right to Left (-X to +X)", ""),
+        ('FLIP', "Flip Both Sides", "Exchange both sides from their original values"),
     ])
+
+    seam_width: FloatProperty(name="Seam Width", subtype='DISTANCE', min=0, default=.001,
+                              precision=4, description="Blend across the local X plane in mesh units")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=360, confirm_text="Mirror")
@@ -482,14 +492,16 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
             layout.row(align=True).prop(self, "scope", expand=True)
             if self.scope == 'CURRENT':
                 try:
-                    source, counterpart, direction = current_mirror_target(obj)
+                    source, counterpart = current_mirror_target(obj)
                 except ValueError as exc:
                     layout.label(text=str(exc), icon='INFO')
                     return
                 layout.label(text=f"{source.name} → {counterpart}", icon='BONE_DATA')
-                if direction is not None:
+                if counterpart != source.name:
                     return
         layout.prop(self, "direction", text="Direction")
+        if self.direction != 'FLIP':
+            layout.prop(self, "seam_width")
 
     def execute(self, context):
         obj = context.active_object
@@ -500,44 +512,52 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
         layer = skin.current_layer(state)
         mask = layer.is_group or state.target == 'MASK'
         single = self.scope == 'CURRENT' and not mask
-        direction = self.direction
         try:
             if single:
-                source, counterpart, inferred = current_mirror_target(obj)
-                direction = inferred or direction
+                source, counterpart = current_mirror_target(obj)
             elif not mask:
                 used = skin.used_channels(obj, layer)
-                names = {g.skin_channel: mirror_name(obj, g) for g in skin.channels(obj)
-                         if g.skin_channel in used}
+                names = {g.skin_channel: mirror_name(obj, g) for g in skin.channels(obj) if g.skin_channel in used}
         except ValueError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
         x, pair = mirror_geometry(mesh)
-        valid = (pair >= 0) & (pair != np.arange(len(pair)))
-        side = x > 0 if direction == 'POSITIVE' else x < 0
-        src = np.flatnonzero(valid & side)
-        if not len(src):
+        vertices = np.flatnonzero(pair >= 0)
+        if not len(vertices):
             self.report({'WARNING'}, "No matching vertices across local X")
             return {'CANCELLED'}
+        reflected = pair[vertices]
         skin.unique_storage(obj)
         prefix = skin.layer_key(state, layer) + "_"
-        if mask:
-            weights = skin.read_values(mesh, prefix + "mask", 1)
-            weights[pair[src]] = weights[src]
-            skin.write_values(mesh, prefix + "mask", weights)
-        elif single:
-            mirror_one_channel(obj, prefix, source, counterpart, src, pair[src])
+        if single and counterpart != source.name:
+            mirror_one_channel(obj, prefix, source, counterpart, vertices, reflected)
         else:
-            mapping = {j: group_for_bone(obj, name).skin_channel for j, name in names.items()}
-            inputs = {j: skin.read_values(mesh, prefix + str(j))[src] for j in mapping}
-            reverse = {dest: j for j, dest in mapping.items()}
-            for j in mapping.keys() | reverse.keys():
-                key = prefix + str(j)
-                weights = skin.read_values(mesh, key)
-                weights[pair[src]] = inputs.get(reverse.get(j), 0)
-                skin.write_values(mesh, key, weights)
+            if self.direction == 'FLIP':
+                blend = 1.
+            else:
+                # Signed pair separation is zero at fixed points and opposite
+                # at reciprocal matches, including slightly asymmetric ones.
+                dx = x[vertices] - x[reflected]
+                if self.direction == 'NEGATIVE':
+                    dx = -dx
+                blend = (np.clip(.5 - dx / self.seam_width, 0., 1.) if self.seam_width
+                         else .5 - .5 * np.sign(dx))
+            if mask:
+                fields = {prefix + "mask": prefix + "mask"}
+            elif single:
+                key = prefix + str(source.skin_channel)
+                fields = {key: key}
+            else:
+                fields = {}
+                for channel, name in names.items():
+                    left = prefix + str(channel)
+                    right = prefix + str(group_for_bone(obj, name).skin_channel)
+                    fields[left], fields[right] = right, left
+            mirror_layer_fields(mesh, fields, vertices, reflected, blend, default=1. if mask else 0.)
+            if single:
+                make_mirror_room(obj, prefix, vertices, skin.read_values(mesh, key)[vertices], {source.skin_channel})
         skin.composite(obj)
-        self.report({'INFO'}, "Mirrored %d vertex pairs; %d unmatched vertices" % (len(src), np.sum(pair < 0)))
+        self.report({'INFO'}, "Mirrored %d matched vertices; %d unmatched" % (len(vertices), np.sum(pair < 0)))
         return {'FINISHED'}
 
 
@@ -546,6 +566,13 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
     bl_label = "Pick Bone from Surface"
     bl_description = "Click the mesh to select the strongest interpolated influence"
     bl_options = {'UNDO', 'BLOCKING'}
+    sample_weight: BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.sample_weight:
+            return "Set the brush weight from the current preview channel at the clicked surface point"
+        return cls.bl_description
 
     def invoke(self, context, event):
         context.window.cursor_modal_set('EYEDROPPER')
@@ -570,23 +597,45 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
         for area in context.screen.areas:
             if area.type != 'VIEW_3D':
                 continue
-            r = next(r for r in area.regions if r.type == 'WINDOW')
-            xy = (event.mouse_x - r.x, event.mouse_y - r.y)
-            if not (0 <= xy[0] < r.width and 0 <= xy[1] < r.height):
+            r = next((r for r in area.regions if r.type == 'WINDOW' and
+                      r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height), None)
+            if r is None:
                 continue
+            xy = (event.mouse_x - r.x, event.mouse_y - r.y)
             with context.temp_override(area=area, region=r):
                 view = context.region_data
                 ob = obj.evaluated_get(context.evaluated_depsgraph_get())
                 inv = ob.matrix_world.inverted_safe()
                 origin = region_2d_to_origin_3d(r, view, xy)
                 ray = region_2d_to_vector_3d(r, view, xy)
-                hit, point, _, face = ob.ray_cast(inv @ origin, inv.to_3x3() @ ray)
-                if not hit or face < 0 or face >= len(ob.data.polygons):
+                # Object.ray_cast returns an original polygon index. Sample attributes on
+                # the actual evaluated triangle, including when subdivision adds vertices.
+                from mathutils.bvhtree import BVHTree
+                mesh = ob.data
+                mesh.calc_loop_triangles()
+                triangles = [tri.vertices[:] for tri in mesh.loop_triangles]
+                if not triangles:
                     continue
-                ids = list(ob.data.polygons[face].vertices)
-                coords = [ob.data.vertices[i].co for i in ids]
+                tree = BVHTree.FromPolygons([v.co for v in mesh.vertices], triangles, all_triangles=True)
+                point, _, face, _ = tree.ray_cast(inv @ origin, inv.to_3x3() @ ray)
+                if face is None:
+                    continue
+                ids = triangles[face]
+                coords = [mesh.vertices[i].co for i in ids]
                 factors = poly_3d_calc(coords, point)
                 state = obj.skin_layers
+                if self.sample_weight:
+                    key = obj["_skin_preview"]
+                    attr = mesh.attributes.get(key)
+                    if attr:
+                        a, b, c = (attr.data[i].value for i in ids)
+                        # Affine interpolation preserves constant weights exactly,
+                        # even if float barycentric coordinates sum to just under one.
+                        state.value = a + factors[1] * (b - a) + factors[2] * (c - a)
+                    else:
+                        state.value = float(key.endswith("_mask"))
+                    self.cancel(context)
+                    return {'FINISHED'}
                 layer = skin.current_layer(state)
                 prefix = state.prefix + "_r" if state.display == 'FINAL' or layer.is_group else skin.layer_key(state, layer) + "_"
                 strongest, best = None, 0.0
@@ -600,7 +649,9 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
                     skin.select_influence(obj, skin.rig_modifier(obj).object.data.bones[strongest])
                     self.cancel(context)
                     return {'FINISHED'}
-        self.report({'INFO'}, "No weighted surface at this position")
+                self.report({'INFO'}, "No bone influences this surface point")
+                return {'RUNNING_MODAL'}
+        self.report({'INFO'}, "Click the active mesh in the 3D Viewport")
         return {'RUNNING_MODAL'}
 
 

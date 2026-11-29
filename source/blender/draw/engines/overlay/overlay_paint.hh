@@ -8,16 +8,22 @@
 
 #pragma once
 
+#include "BKE_attribute.hh"
 #include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_image_gpu.hh"
+#include "BKE_mesh.hh"
 #include "BKE_paint.hh"
 #include "BKE_scene.hh"
 
 #include "DEG_depsgraph_query.hh"
+#include "ED_view3d.hh"
+#include "BLI_string_utf8.hh"
+#include "UI_interface_c.hh"
 
 #include "draw_cache.hh"
 #include "draw_cache_impl.hh"
+#include "draw_manager_text.hh"
 
 #include "overlay_base.hh"
 
@@ -30,6 +36,74 @@ namespace blender::draw::overlay {
 class Paints : Overlay {
 
  private:
+  static const IDProperty *skin_settings(const Object &object)
+  {
+    return object.id.system_properties ?
+               IDP_GetPropertyTypeFromGroup(object.id.system_properties, "skin_layers", IDP_GROUP) :
+               nullptr;
+  }
+
+  static void add_vertex_weights(const Object &object, const State &state)
+  {
+    const IDProperty *skin = skin_settings(object);
+    if (!skin || !IDP_group_lookup_int(*skin, "show_vertex_weights").value_or(0) ||
+        !object.id.properties)
+    {
+      return;
+    }
+    const auto preview = IDP_group_lookup_string(*object.id.properties, "_skin_preview");
+    const auto prefix = IDP_group_lookup_string(*skin, "prefix");
+    if (!preview || !prefix) {
+      return;
+    }
+    const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
+    const auto attrs = mesh.attributes();
+    const auto ids = attrs.lookup<int>(*prefix, bke::AttrDomain::Point);
+    if (!ids) {
+      return;
+    }
+    const auto weights = attrs.lookup_or_default<float>(*preview, bke::AttrDomain::Point, 0.0f);
+    const auto hidden = attrs.lookup_or_default<bool>(".hide_vert", bke::AttrDomain::Point, false);
+    const auto positions = mesh.vert_positions();
+    const Mesh &original = DRW_object_get_data_for_drawing<Mesh>(*DEG_get_original(&object));
+    /* Limit dense views to one readable label per cell, preferring its nearest vertex. */
+    const int w = std::max(1, int(42 * UI_SCALE_FAC));
+    const int h = std::max(1, int(16 * UI_SCALE_FAC));
+    const int columns = state.region->winx / w + 1;
+    struct Label {
+      int vertex = -1;
+      float depth = 0.0f;
+    };
+    Array<Label> labels(columns * (state.region->winy / h + 1));
+    const float4x4 view = float4x4(state.rv3d->viewmat) * object.object_to_world();
+    for (const int i : IndexRange(std::min(original.verts_num, mesh.verts_num))) {
+      if (ids.varray[i] != i + 1 || hidden.varray[i]) {
+        continue;
+      }
+      const float3 world = math::transform_point(object.object_to_world(), positions[i]);
+      float2 screen;
+      if (ED_view3d_project_float_global(state.region, world, screen, V3D_PROJ_TEST_CLIP_DEFAULT) !=
+          V3D_PROJ_RET_OK)
+      {
+        continue;
+      }
+      Label &label = labels[(int(screen.y) / h) * columns + int(screen.x) / w];
+      const float depth = math::transform_point(view, positions[i]).z;
+      if (label.vertex < 0 || depth > label.depth) {
+        label = {i, depth};
+      }
+    }
+    constexpr uchar4 color(255, 255, 255, 255);
+    for (const Label &label : labels) {
+      if (label.vertex >= 0) {
+        const float3 world = math::transform_point(object.object_to_world(), positions[label.vertex]);
+        char text[16];
+        const int len = SNPRINTF_UTF8_RLEN(text, "%.3f", weights.varray[label.vertex]);
+        DRW_text_cache_add(state.dt, world, text, len, 2, 2, DRW_TEXT_CACHE_GLOBALSPACE, color, true);
+      }
+    }
+  }
+
   /* Draw selection state on top of the mesh to communicate which areas can be painted on. */
   PassSimple paint_region_ps_ = {"paint_region_ps_"};
   PassSimple::Sub *paint_region_edge_ps_ = nullptr;
@@ -123,13 +197,14 @@ class Paints : Overlay {
                                                            nullptr;
         const auto preview = settings ? IDP_group_lookup_string(*settings, "_skin_preview") :
                                         std::nullopt;
-        sub.push_constant("skin_colors", preview.has_value());
+        const IDProperty *skin = preview ? skin_settings(*state.object_active) : nullptr;
+        const bool active_ramp = skin &&
+                                 IDP_group_lookup_int(*skin, "use_active_weight_ramp").value_or(0);
+        sub.push_constant("skin_colors", preview && (!active_ramp || preview->endswith("_mask")));
         float2 mapping(1.0f);
         if (preview && !preview->endswith("_mask")) {
           mapping.x = 0.5f;
-          const IDProperty *skin = IDP_GetPropertyFromGroup_null(state.object_active->id.system_properties,
-                                                                "skin_layers");
-          if (skin && skin->type == IDP_GROUP) {
+          if (skin) {
             mapping.x = IDP_group_lookup_float(*skin, "preview_exponent").value_or(0.5f);
             mapping.y = IDP_group_lookup_float(*skin, "preview_white").value_or(1.0f);
           }
@@ -195,6 +270,9 @@ class Paints : Overlay {
         if (ob_ref.object->mode != OB_MODE_WEIGHT_PAINT) {
           /* Not matching context mode. */
           return;
+        }
+        if (state.show_text && state.rv3d && ob_ref.object == state.object_active) {
+          add_vertex_weights(*ob_ref.object, state);
         }
         break;
       case CTX_MODE_PAINT_VERTEX:

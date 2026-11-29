@@ -27744,6 +27744,30 @@ msgid "Match Finger Joints"
 msgstr "匹配手指关节"
 
 
+msgid "FK Control Scale"
+msgstr "FK 控制器缩放"
+
+
+msgid "Scale the locator and FK ring of each selected custom guide joint"
+msgstr "同时缩放选中自定义 Guide 关节的定位器和 FK 控制环"
+
+
+msgid "Match Toe Joints"
+msgstr "匹配脚趾关节"
+
+
+msgid "Ball of Foot (Toe Base)"
+msgstr "前脚掌（趾根关节）"
+
+
+msgid "Toe Bend Joint"
+msgstr "趾间关节"
+
+
+msgid "Place the ball of the foot and the next toe joint independently"
+msgstr "分别放置前脚掌的趾根关节和前方的趾间关节"
+
+
 msgid "Match Face"
 msgstr "匹配面部"
 
@@ -27826,6 +27850,87 @@ msgstr "下唇"
 
 msgid "Place XBiped Landmarks"
 msgstr "放置 XBiped 标记"
+
+
+msgid "Reverse Thigh Support"
+msgstr "大腿反向辅助骨"
+
+
+msgid "Outer Knee Support"
+msgstr "膝盖外侧辅助骨"
+
+
+msgid "Outer Elbow Support"
+msgstr "肘尖辅助骨"
+
+
+msgid "Stretch Start (°)"
+msgstr "开始拉伸角度 (°)"
+
+
+msgid "Full Stretch (°)"
+msgstr "完全拉伸角度 (°)"
+
+
+msgid "Flip Both Sides"
+msgstr "交换两侧"
+
+
+msgid "Seam Width"
+msgstr "接缝宽度"
+
+
+msgid "Mirrored %d matched vertices; %d unmatched"
+msgstr "已镜像 %d 个配对顶点，%d 个顶点未匹配"
+
+
+msgid "Hip Supports: Local X Only"
+msgstr "髋部辅助骨仅绕局部 X 轴"
+
+
+msgid "Limit this leg's four hip supports to rotation about their own local X axes"
+msgstr "将本侧四根髋部辅助骨的跟转和手动旋转限制在各自的局部 X 轴"
+
+
+msgctxt "Operator"
+msgid "Reset Pose"
+msgstr "重置姿势"
+
+
+msgid "Reset location, rotation and scale on all bones of the active rig, including hidden bones, and clear XBiped hand gestures"
+msgstr "清除当前骨架全部骨骼的位置、旋转和缩放，包括隐藏骨，并重置 XBiped 手势"
+
+
+msgid "Outward Hip Support"
+msgstr "臀外侧辅助骨"
+
+
+msgid "Downward Hip Support"
+msgstr "臀下缘辅助骨"
+
+
+msgid "Hip Support (+Y)"
+msgstr "髋部辅助骨 (+Y)"
+
+
+msgid "Max Stretch Scale"
+msgstr "最大拉伸倍率"
+
+
+msgid "Hip Stretch Start (°)"
+msgstr "髋部开始拉伸角度 (°)"
+
+
+msgid "Hip Full Stretch (°)"
+msgstr "髋部完全拉伸角度 (°)"
+
+
+msgid "Hip Outward Max Scale"
+msgstr "臀外侧最大拉伸倍率"
+
+
+msgid "Full stretch angle must exceed start angle"
+msgstr "完全拉伸角度须大于开始角度"
 
 
 msgid "XBiped Landmarks"
@@ -27974,6 +28079,22 @@ msgstr "没有绑定的网格"
 
 msgid "Import Layers"
 msgstr "导入层"
+
+
+msgid "Map Weights from Object"
+msgstr "从物体映射权重"
+
+
+msgid "Source Mesh"
+msgstr "源网格"
+
+
+msgid "Replace Existing Layers"
+msgstr "替换已有权重层"
+
+
+msgid "Sample the closest surface of the source mesh in its bind position"
+msgstr "在绑定姿势下按源网格的最近表面点映射权重"
 
 
 msgid "Export Layers"
@@ -98703,6 +98824,86 @@ msgstr "平均"
 
 
 msgctxt "Operator"
+msgid "Weight Display Mapping"
+msgstr "权重显示映射"
+
+
+msgid "Active Bone Color Ramp"
+msgstr "当前骨骼色带"
+
+
+msgid "Vertex Weight Values"
+msgstr "顶点权重数值"
+
+
+msgid "Pick Bone from Surface"
+msgstr "从表面拾取骨骼"
+
+
+msgid "Box Fill Depth"
+msgstr "框选范围"
+
+
+msgid "Follow Viewport"
+msgstr "跟随视图"
+
+
+msgid "Visible Only"
+msgstr "仅可见顶点"
+
+
+msgid "Select Through"
+msgstr "穿透选择"
+
+
+msgid "Blur Edges"
+msgstr "模糊边缘"
+
+
+msgid "Grow Weights"
+msgstr "扩张权重"
+
+
+msgid "Shrink Weights"
+msgstr "收缩权重"
+
+
+msgid "Filter Weight Edges"
+msgstr "调整权重边缘"
+
+
+msgid "Filter the current bone weights or mask along connected mesh edges"
+msgstr "沿网格边调整当前骨骼权重或图层遮罩"
+
+
+msgid "Move layers above"
+msgstr "将所选图层移到上方"
+
+
+msgid "Move layers below"
+msgstr "将所选图层移到下方"
+
+
+msgid "Move layers into group"
+msgstr "将所选图层移入组"
+
+
+msgid "Move Weight Layers"
+msgstr "移动权重图层"
+
+
+msgid "Box Fill"
+msgstr "框选填充"
+
+
+msgid "Drag a box in the 3D Viewport to assign the current weight to its vertices"
+msgstr "在 3D 视图中拖框，将当前权重填入框内顶点"
+
+
+msgid "No paintable vertices inside the box"
+msgstr "框内没有可绘制的顶点"
+
+
 msgid "Sample Weight"
 msgstr "采样权重"
 
@@ -168974,6 +169175,23 @@ msgstr "开始时间轴预览"
 msgctxt "Operator"
 msgid "Baked Timeline"
 msgstr "时间轴已烘焙"
+
+
+msgctxt "Operator"
+msgid "Apply Chain Preset"
+msgstr "应用动骨链预设"
+
+
+msgid "Segmented Chest Rebound"
+msgstr "胸部分段回弹"
+
+
+msgid "Front Skirt Drape"
+msgstr "前裙摆自然垂落"
+
+
+msgid "Tail Follow"
+msgstr "尾巴跟随"
 
 
 msgid "Volumetric Soft Body"

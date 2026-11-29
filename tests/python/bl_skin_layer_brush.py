@@ -72,12 +72,13 @@ with bpy.context.temp_override(area=area, region=region):
     unpaired = stroke()
     assert unpaired.mirror_pair is None
     assert "Branch.R" not in obj.vertex_groups
-    assert skin.read_values(mesh, state.prefix + "_r" + str(state.influence))[idx] == 1.0
+    painted = unpaired.weights[unpaired.active][idx]
+    np.testing.assert_allclose(skin.read_values(mesh, state.prefix + "_r" + str(state.influence))[idx], painted)
     movable = rig.pose.bones["Branch.L"]
     movable.location.z = .12
     c.view_layer.update()
     posed = obj.matrix_world @ obj.evaluated_get(dg).data.vertices[idx].co
-    assert abs((posed - world).length - .12) < .001
+    assert abs((posed - world).length - .12 * painted) < .001
     movable.location.z = 0
     c.view_layer.update()
     assert bpy.ops.paint.skin_layer_edit(action='ADD') == {'FINISHED'}
@@ -164,4 +165,35 @@ with bpy.context.temp_override(area=area, region=region):
             hard.cancel()
         state.brush, state.target = 'REPLACE', 'WEIGHT'
         state.value, state.strength, event.is_tablet = 1., 1., False
+
+    from bl_operators.skin_layers_tools import PAINT_OT_skin_pick
+    sample = SimpleNamespace(sample_weight=True, poll=lambda ctx: True, cancel=lambda ctx: None)
+    click = SimpleNamespace(type='LEFTMOUSE', value='PRESS', mouse_x=region.x + round(mouse.x),
+                            mouse_y=region.y + round(mouse.y))
+    for value in (0., .375, 1.):
+        if key in depth_mesh.attributes:
+            depth_mesh.attributes.remove(depth_mesh.attributes[key])
+        if value:
+            skin.write_values(depth_mesh, key, np.full(len(points), value))
+        c.view_layer.update()
+        assert PAINT_OT_skin_pick.modal(sample, c, click) == {'FINISHED'}
+        assert state.value == value
+
+    # A tiny surface brush hits the middle of a coarse triangle between its vertices.
+    state.brush_area, state.radius, state.value, state.brush = 'SURFACE', 1, 1., 'HARD'
+    depth_mesh.use_paint_mask_vertex = False
+    skin.write_values(depth_mesh, key, np.zeros(len(points)))
+    c.view_layer.update()
+    pen = skin.SkinBrush(shells, stroke=True)
+    event.is_tablet, event.pressure = True, 0.
+    assert not pen.event_dab(c, event)
+    event.pressure = .8
+    assert pen.event_dab(c, event)
+    touched = np.flatnonzero(skin.read_values(depth_mesh, key))
+    assert len(touched) == 1
+    state.brush, event.is_tablet = 'SMOOTH', False
+    mouse_brush = skin.SkinBrush(shells, stroke=True)
+    assert mouse_brush.event_dab(c, event)
+    assert 0.49 < skin.read_values(depth_mesh, key)[touched[0]] < 0.51
+    assert not mouse_brush.event_dab(c, event)
 print("XBone brush passed: empty bind, direct and mirrored dabs, unpaired bone, posed subdivision cage")

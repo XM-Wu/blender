@@ -31,6 +31,12 @@ def read_frame(values, scale, basis):
     return Matrix.LocRotScale(position, rotation, None)
 
 
+def matched_toe_locators(guide):
+    if "TOES" not in guide.get("landmark_details", "").split():
+        return set()
+    return {f"foot_{side}0_{i}_loc" for side in "LR" for i in range(3)}
+
+
 def plans(guide):
     with Path(__file__).with_name("biped_bind.json").open() as stream:
         reference = json.load(stream)
@@ -53,6 +59,7 @@ def plans(guide):
     frames = {n: read_frame(v, scale, basis) for n, (_, v) in reference.items()}
     output = {}
     remap = {}
+    toe_locators = matched_toe_locators(guide)
 
     def append(name, parent, frame, anchor, end=None, factor=0):
         if anchor not in locators or (end and end not in locators):
@@ -60,6 +67,8 @@ def plans(guide):
         bone = locators[anchor]
         original = Matrix([bone["biped_frame"][i:i + 4] for i in range(0, 16, 4)])
         rest = bone.matrix_local @ original.inverted_safe() @ frame
+        if anchor in toe_locators:
+            rest.translation = bone.head_local
         if end:
             # Adapt intermediate pivots to edited guide spans as well as rotations.
             end_bone = locators[end]
@@ -181,6 +190,21 @@ def bind_neutral_outputs(context, rig, joint_names):
     finally:
         rig.data.pose_position = position
     context.view_layer.update()
+
+
+def align_xbiped_foot_bones(edit, guide):
+    """Fit the skin bones' local Y to the guide without changing the foot solver frames."""
+    locators = {bone["biped_locator"]: bone for bone in guide.data.bones if "biped_locator" in bone}
+    for side in ("L0", "R0"):
+        leg, foot = "leg_" + side, "foot_" + side
+        start = locators[leg + "_ankle"]
+        for i, name in enumerate((leg + "_end_jnt", foot + "_0_jnt", foot + "_1_jnt")):
+            end = locators[f"{foot}_{i}_loc"]
+            if (end.head_local - start.head_local).length > 1e-6:
+                bone = edit[name]
+                bone.head, bone.tail = start.head_local, end.head_local
+                bone.align_roll(start.matrix_local.to_3x3().col[2])
+            start = end
 
 
 def build(rig, guide, output, skeleton, mechanism, fk):

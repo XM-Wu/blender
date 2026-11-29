@@ -61,8 +61,21 @@ assert bpy.ops.xbone.add_component(kind='FK', side='C') == {'FINISHED'}
 edit.active.name = "Antenna.C"
 edit["arm_L0_wrist"].name = "Wrist.L"
 add_at(guide, "Wrist.L", "Cuff.L", edit["Wrist.L"].head + Vector((.04, .06, .03)))
+bpy.ops.armature.select_all(action='DESELECT')
+edit.active = edit["Branch.L"]
+for name in ("Branch.L", "Segment.L", "shoulder_L0"):
+    edit[name].select = True
+assert guide.data.xbone_guide_fk_scale == 1.0
+guide.data.xbone_guide_fk_scale = .5
+assert "xbone_fk_scale" not in edit["shoulder_L0"] and "xbone_fk_scale" not in edit["Tip.L"]
+def check_control_sizes(rig):
+    for name, scale in (("Branch.L", .5), ("Segment.L", .5), ("Tip.L", 1)):
+        radius = max(.015, rig["rigging_guide"].data.bones[name].length * .24) * scale
+        near(rig.pose.bones["FK." + name].custom_shape_scale_xyz, Vector((radius,) * 3))
+
 assert bpy.ops.xbone.build_rig() == {'FINISHED'}
 rig = bpy.context.object
+check_control_sizes(rig)
 rig.data.collections["Additional FK"].is_visible = True
 check_chain(rig)
 parent = rig.pose.bones["clavicle_l"]
@@ -84,11 +97,13 @@ check_chain(rig)
 assert bpy.ops.xbone.edit_source_guide() == {'FINISHED'}
 assert bpy.ops.xbone.build_rig() == {'FINISHED'}
 assert bpy.context.object == rig
+check_control_sizes(rig)
 check_chain(rig)
 with tempfile.TemporaryDirectory() as directory:
     path = str(Path(directory) / "custom-branch.blend")
     bpy.ops.wm.save_as_mainfile(filepath=path)
     bpy.ops.wm.open_mainfile(filepath=path)
+    check_control_sizes(bpy.context.object)
     check_chain(bpy.context.object)
     rig = bpy.context.object
     bpy.ops.object.mode_set(mode='OBJECT')

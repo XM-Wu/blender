@@ -281,6 +281,8 @@ def clear_brush_radii(_):
 
 
 class SkinWeightSettings(PropertyGroup):
+    transfer_source: PointerProperty(name="Source Mesh", type=bpy.types.Object, options={'SKIP_SAVE'},
+                                     poll=lambda self, obj: obj != self.id_data and rig_modifier(obj) is not None)
     prefix: StringProperty()
     vertex_count: IntProperty()
     native_tool: StringProperty(default="builtin.brush")
@@ -341,13 +343,24 @@ def assign_channel(group, used):
     used.add(group.skin_channel)
 
 
-def initialize(obj, mod):
+def native_weights(obj, groups):
+    weights = {}
+    for vertex in obj.data.vertices:
+        for membership in vertex.groups:
+            if membership.group in groups and membership.weight:
+                key = groups[membership.group]
+                if key not in weights:
+                    weights[key] = np.zeros(len(obj.data.vertices), dtype=np.float32)
+                weights[key][vertex.index] = membership.weight
+    return weights
+
+
+def initialize(obj, mod, *, include_base=True):
     state = obj.skin_layers
     mesh = obj.data
     state.prefix = ".skin_" + token()
     state.vertex_count = len(mesh.vertices)
     copy_marker(mesh, None, state.prefix)
-    base = add_layer(obj, "Base")
     used = set()
     groups = {}
     for group in obj.vertex_groups:
@@ -355,16 +368,10 @@ def initialize(obj, mod):
         if bone and bone.use_deform:
             assign_channel(group, used)
             groups[group.index] = group.skin_channel
-    weights = {}
-    for vertex in mesh.vertices:
-        for membership in vertex.groups:
-            channel = groups.get(membership.group)
-            if channel and membership.weight:
-                if channel not in weights:
-                    weights[channel] = np.zeros(len(mesh.vertices), dtype=np.float32)
-                weights[channel][vertex.index] = membership.weight
-    for channel, values in weights.items():
-        write_values(mesh, layer_key(state, base) + "_" + str(channel), values)
+    if include_base:
+        base = add_layer(obj, "Base")
+        for channel, values in native_weights(obj, groups).items():
+            write_values(mesh, layer_key(state, base) + "_" + str(channel), values)
     state.influence = groups.get(obj.vertex_groups.active_index, next(iter(groups.values()), 0))
     chosen = next((g for g in obj.vertex_groups if g.skin_channel == state.influence and state.influence), None)
     if chosen:

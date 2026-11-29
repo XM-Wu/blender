@@ -50,6 +50,24 @@ fixture = str(Path(__file__).with_name("skin_ngst2_quad.json"))
 op = bpy.ops.paint.skin_import_layers
 assert op(filepath=fixture, mode='vertexId') == {'FINISHED'}
 check(source, [0, .3, .7, 1], [.1, .5, .7, .8])
+sock = make_mesh("Sock", [(-.25, -.25, .3), (.5, -.5, 0), (-.5, .5, 0)], [(0, 1, 2)], [(0, 0)] * 3)
+sock.modifiers.remove(sock.modifiers[0])
+sock.skin_layers.transfer_source = source
+map_object = bpy.ops.paint.skin_map_from_object
+assert map_object() == {'FINISHED'} and skin.rig_modifier(sock).object == rig
+assert len(sock.skin_layers.layers) == len(source.skin_layers.layers)
+check(sock, [.25, .3, .7], [.35, .5, .7])
+# Native weights can be sampled without initializing layers on the source.
+native = make_mesh("Native", [(-.5, -.5, 0), (.5, -.5, 0), (-.5, .5, 0)], [(0, 1, 2)], [(0, 0)] * 3)
+native.vertex_groups.new(name="Arm").add([1], 1, 'REPLACE')
+bpy.context.view_layer.objects.active = sock
+sock.skin_layers.transfer_source = native
+assert map_object() == {'FINISHED'} and not native.skin_layers.prefix
+layer, = sock.skin_layers.layers
+assert layer.name == native.name
+key = skin.layer_key(sock.skin_layers, layer) + "_" + str(sock.vertex_groups["Arm"].skin_channel)
+np.testing.assert_allclose(skin.read_values(sock.data, key), [.25, 1, 0], atol=1e-5)
+bpy.context.view_layer.objects.active = source
 with tempfile.TemporaryDirectory() as temp:
     path = str(Path(temp) / "roundtrip.json")
     assert bpy.ops.paint.skin_export_layers(filepath=path) == {'FINISHED'}
@@ -174,4 +192,42 @@ with tempfile.TemporaryDirectory() as temp:
     assert op(filepath=backup, mode='closestPoint', replace_existing=True)
     assert not edited.data.use_paint_mask_vertex == {'FINISHED'}
     assert [l.name for l in edited.skin_layers.layers] == initial_names
-print("ngSkinTools layer IO: Maya fixture, hierarchy, masks, ID, 3D/UV barycentric matching and failed import passed")
+# A mirrored garment has no authored vertices on its second side. Its evaluated
+# channels must drive the opposite leg, even if only the first source group exists.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.object.xbone_add(enter_editmode=True)
+rig = bpy.context.object
+left = rig.data.edit_bones.active
+left.name = "Leg.L"
+left.head, left.tail = (1, 0, 0), (1, 1, 0)
+right = rig.data.edit_bones.new("Leg.R")
+right.head, right.tail = (-1, 0, 0), (-1, 1, 0)
+bpy.ops.object.mode_set(mode='OBJECT')
+points = [(0, 0, 0), (1, 0, 0), (1, 1, 0)]
+body = make_mesh("Body", points, [(0, 1, 2)], [(0, 0)] * 3)
+body.vertex_groups.new(name="Leg.L").add([0, 1, 2], 1, 'REPLACE')
+sock = make_mesh("Mirrored Sock", points, [(0, 1, 2)], [(0, 0)] * 3)
+sock.modifiers.remove(sock.modifiers[0])
+mirror = sock.modifiers.new("Mirror", 'MIRROR')
+wrap = sock.modifiers.new("Body surface", 'SHRINKWRAP')
+wrap.target = body
+wrap.show_viewport = False
+sock.skin_layers.transfer_source = body
+assert map_object() == {'FINISHED'}
+assert [m.type for m in sock.modifiers] == ['MIRROR', 'ARMATURE', 'SHRINKWRAP']
+assert sock.vertex_groups["Leg.R"].skin_channel
+rig.pose.bones["Leg.L"].location.z = 1
+rig.pose.bones["Leg.R"].location.z = 3
+bpy.context.view_layer.update()
+def garment_points():
+    evaluated = sock.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    return [(v.co.x, v.co.z) for v in evaluated.data.vertices]
+
+weights_on = garment_points()
+assert len(weights_on) == 5
+for x, z in weights_on:
+    assert abs(z - (3 if x < 0 else 1 if x > 0 else 2)) < 1e-5, (x, z)
+mirror.use_mirror_vertex_groups = False
+bpy.context.view_layer.update()
+np.testing.assert_allclose([z for x, z in garment_points()], 1, atol=1e-5)
+print("Skin layer IO, nearest-surface transfer and mirrored garment deformation passed")

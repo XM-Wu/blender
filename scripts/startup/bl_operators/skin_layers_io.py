@@ -52,13 +52,16 @@ def corner_uvs(mesh):
     return values.reshape(-1, 2)
 
 
-def export_data(obj, unit):
+def export_data(obj, unit, *, for_file=True):
+    def pack(values):
+        return values.ravel().tolist() if for_file else values
+
     state, mesh = obj.skin_layers, obj.data
     rig = skin.rig_modifier(obj).object
     verts, loops = triangles(mesh)
-    mesh_data = dict(triangles=verts.ravel().tolist(), vertPositions=positions(obj, unit).ravel().tolist())
+    mesh_data = dict(triangles=pack(verts), vertPositions=pack(positions(obj, unit)))
     extra = {"groups": []}
-    if mesh.uv_layers.active:
+    if for_file and mesh.uv_layers.active:
         extra["triangleUVs"] = corner_uvs(mesh)[loops].ravel().tolist()
     influences = []
     channel_index = {}
@@ -79,12 +82,12 @@ def export_data(obj, unit):
         children = [ids[l.key] for l in skin.children(state, layer.key)]
         if layer.is_group and not layer.restore_leaf:
             extra["groups"].append(ids[layer.key])
-        weights = {str(i): skin.read_values(mesh, prefix + str(ch)).tolist()
+        weights = {str(i): pack(skin.read_values(mesh, prefix + str(ch)))
                    for ch, i in channel_index.items() if prefix + str(ch) in mesh.attributes}
         layers.append(dict(id=ids[layer.key], name=layer.name, enabled=layer.enabled, opacity=layer.opacity,
                            parentId=ids.get(layer.parent_key), children=children,
                            index=next(i for i, l in enumerate(skin.children(state, layer.parent_key)) if l == layer),
-                           paintTarget=None, paintTargets=[], mask=skin.read_values(mesh, prefix + "mask", 1).tolist(),
+                           paintTarget=None, paintTargets=[], mask=pack(skin.read_values(mesh, prefix + "mask", 1)),
                            influences=weights, effects=dict(mirrorMask=False, mirrorWeights=False,
                                                             mirrorDq=False, mirrorDirection=1)))
     return dict(mesh=mesh_data, influences=influences, layers=layers, xblender=extra)
@@ -246,7 +249,8 @@ def plan_import(data, obj, mode, unit, uv_source):
             if target in weights or bound.setdefault(target, index) != index:
                 raise ValueError(f"Ambiguous bone mapping for {target}")
             weights[target] = vec
-        mask = transfer(node["mask"], count, mapping) if node.get("mask") else None
+        mask = node.get("mask")
+        mask = transfer(mask, count, mapping) if mask is not None and len(mask) else None
         plan.append((lid, node["parentId"], node["name"], bool(node["enabled"]), opacity, is_group,
                      bool(kids) and lid not in groups, mask, weights))
     if len(plan) != len(nodes):
@@ -289,6 +293,7 @@ def append_layers(context, obj, plan, *, replace=False):
     group_index = obj.vertex_groups.active_index
     previous_count = len(state.layers)
     old_prefix = state.prefix
+    include_base = not replace
     replace = bool(old_prefix and (replace or skin.topology_error(obj)))
     previous_path = layer_path(state, skin.current_layer(state)) if replace else None
     try:
@@ -302,7 +307,7 @@ def append_layers(context, obj, plan, *, replace=False):
         elif state.prefix:
             skin.unique_storage(obj)
         else:
-            skin.initialize(obj, mod)
+            skin.initialize(obj, mod, include_base=include_base)
         keys = {}
         for lid, parent, name, enabled, opacity, group, restore_leaf, mask, weights in plan:
             layer = state.layers.add()
@@ -317,6 +322,14 @@ def append_layers(context, obj, plan, *, replace=False):
             for bone, vec in weights.items():
                 channel = group_for_bone(obj, bone).skin_channel
                 skin.write_values(mesh, prefix + str(channel), vec)
+        # A half-mesh may only have weights for one side. Mirror still needs a
+        # destination channel for the other bone, even if no layer painted it.
+        if any(m.type == 'MIRROR' and m.use_mirror_vertex_groups for m in obj.modifiers):
+            bones = mod.object.data.bones
+            for channel in skin.channels(obj):
+                opposite = bpy.utils.flip_name(channel.name)
+                if opposite != channel.name and opposite in bones and bones[opposite].use_deform:
+                    group_for_bone(obj, opposite)
         obj["_skin_source"] = state.prefix
         skin.ensure_paint_influence(obj, skin.channels(obj))
         state.index = len(state.layers) - 1
@@ -457,4 +470,109 @@ class PAINT_OT_skin_import_layers(Operator, ImportHelper):
         return {'FINISHED'}
 
 
-classes = (PAINT_OT_skin_import_layers, PAINT_OT_skin_export_layers)
+def object_transfer_data(source, unit):
+    mod = skin.rig_modifier(source)
+    if mod is None or source.mode == 'EDIT':
+        raise ValueError("Choose a source mesh bound to one armature outside Edit Mode")
+    if "_skin_source" in source:
+        check_binding(source)
+        error = skin.topology_error(source)
+        if error:
+            raise ValueError(error)
+        return export_data(source, unit, for_file=False)
+
+    bones = mod.object.data.bones
+    groups = {g.index: g.name for g in source.vertex_groups if g.name in bones and bones[g.name].use_deform}
+    weights = skin.native_weights(source, groups)
+    if not weights:
+        raise ValueError("The source mesh has no weighted deform groups")
+    tris, _ = triangles(source.data)
+    return dict(mesh=dict(vertPositions=positions(source, unit), triangles=tris),
+                influences=[dict(index=i, name=name) for i, name in enumerate(weights)],
+                layers=[dict(id=1, parentId=None, index=0, name=source.name, enabled=True, opacity=1.0,
+                             influences={str(i): vec for i, vec in enumerate(weights.values())})],
+                xblender=dict(legacyBones={name: bones[name]["xbiped_legacy_name"] for name in weights
+                                          if "xbiped_legacy_name" in bones[name]}))
+
+
+class PAINT_OT_skin_map_from_object(Operator):
+    bl_idname = "paint.skin_map_from_object"
+    bl_label = "Map Weights from Object"
+    bl_description = "Sample the closest surface of the source mesh in its bind position"
+    bl_options = {'UNDO'}
+
+    replace_existing: BoolProperty(name="Replace Existing Layers", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj is not None and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable
+                and obj.mode != 'EDIT' and (skin.rig_modifier(obj) is not None or
+                                            not any(m.type == 'ARMATURE' for m in obj.modifiers)))
+
+    def invoke(self, context, event):
+        self._target = context.active_object
+        self._target.skin_layers.transfer_source = None
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def draw(self, context):
+        target = self._target
+        self.layout.label(text=target.name, icon='IMPORT')
+        self.layout.prop(target.skin_layers, "transfer_source")
+        if target.skin_layers.prefix or target.vertex_groups:
+            self.layout.prop(self, "replace_existing")
+
+    def cancel(self, context):
+        self._target.skin_layers.transfer_source = None
+
+    def execute(self, context):
+        target = getattr(self, "_target", context.active_object)
+        source = target.skin_layers.transfer_source
+        target.skin_layers.transfer_source = None
+        if source is None or source == target:
+            self.report({'ERROR'}, "Choose a different mesh as the source")
+            return {'CANCELLED'}
+        new_mod = None
+        shared_mesh = None
+        try:
+            unit = context.scene.unit_settings.scale_length * 100
+            data = object_transfer_data(source, unit)
+            if not any(m.type == 'ARMATURE' for m in target.modifiers):
+                source_mod = skin.rig_modifier(source)
+                new_mod = target.modifiers.new("Armature", 'ARMATURE')
+                new_mod.object = source_mod.object
+                new_mod.use_deform_preserve_volume = source_mod.use_deform_preserve_volume
+            armature = check_binding(target)
+            plan = plan_import(data, target, 'closestPoint', unit, None)
+            if target.data.users > 1:
+                shared_mesh = target.data
+                target.data = shared_mesh.copy()
+            append_layers(context, target, plan, replace=self.replace_existing)
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RuntimeError) as exc:
+            if shared_mesh is not None and target.data != shared_mesh:
+                copy = target.data
+                target.data = shared_mesh
+                bpy.data.meshes.remove(copy)
+            if new_mod is not None:
+                target.modifiers.remove(new_mod)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        # Shrinkwrap to the posed donor is a finishing step. Running it before skinning
+        # moves vertices toward the posed body and then deforms them a second time.
+        modifiers = target.modifiers
+        before_armature = list(modifiers)[:modifiers.find(armature.name)]
+        wraps = [m for m in before_armature if m.type == 'SHRINKWRAP' and m.target == source]
+        if wraps:
+            last_mirror = max((i for i, m in enumerate(before_armature) if m.type == 'MIRROR'), default=-1)
+            insertion = max(last_mirror + 1, modifiers.find(wraps[0].name))
+            modifiers.move(modifiers.find(armature.name), insertion)
+            for wrap in reversed(wraps):
+                index = modifiers.find(wrap.name)
+                arm_index = modifiers.find(armature.name)
+                if index < arm_index:
+                    modifiers.move(index, arm_index)
+        self.report({'INFO'}, f"Mapped {len(plan)} layers from {source.name} to {target.name}")
+        return {'FINISHED'}
+
+
+classes = (PAINT_OT_skin_import_layers, PAINT_OT_skin_export_layers, PAINT_OT_skin_map_from_object)

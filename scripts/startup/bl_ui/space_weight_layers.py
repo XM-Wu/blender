@@ -116,6 +116,7 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         title.label(text=obj.name, icon='MESH_DATA')
         mod = rig_modifier(obj)
         state = obj.skin_layers
+        layout.operator("paint.skin_map_from_object", icon='EYEDROPPER')
         if not mod:
             layout.label(text="Requires one Armature modifier", icon='INFO')
             if "_skin_source" in obj:

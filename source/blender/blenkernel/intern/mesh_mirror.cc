@@ -7,6 +7,7 @@
  */
 
 #include "BLI_array.hh"
+#include "BLI_listbase.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
@@ -17,6 +18,7 @@
 #include "BKE_attribute.hh"
 #include "BKE_attribute_legacy_convert.hh"
 #include "BKE_deform.hh"
+#include "BKE_idprop.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mirror.hh"
@@ -28,6 +30,51 @@
 #include "MEM_guardedalloc.h"
 
 namespace blender {
+
+/* The armature reads the composited skin channels from point attributes. Mirror the channel
+ * pairs just as we do deform groups, including stacks with no native deform weights. */
+static void mirror_skin_weights(const Object &ob,
+                                const StringRef prefix,
+                                Mesh &result,
+                                const int source_size,
+                                const Span<int> flip_map,
+                                const int *merge_map)
+{
+  Vector<int> channels;
+  for (const bDeformGroup &group : *BKE_object_defgroup_list(&ob)) {
+    channels.append(group.skin_channel);
+  }
+  bke::MutableAttributeAccessor attributes = result.attributes_for_write();
+  const std::string stem = std::string(prefix) + "_r";
+  for (const int i : flip_map.index_range()) {
+    const int j = flip_map[i];
+    if (j <= i || !channels[i] || !channels[j]) {
+      continue;
+    }
+    const std::string left = stem + std::to_string(channels[i]);
+    const std::string right = stem + std::to_string(channels[j]);
+    if (!attributes.contains(left) && !attributes.contains(right)) {
+      continue;
+    }
+    auto a = attributes.lookup_or_add_for_write_span<float>(left, bke::AttrDomain::Point);
+    auto b = attributes.lookup_or_add_for_write_span<float>(right, bke::AttrDomain::Point);
+    if (a && b) {
+      for (const int v : IndexRange(source_size)) {
+        const int twin = v + source_size;
+        if (merge_map && (merge_map[v] != v || merge_map[twin] != twin)) {
+          const float mean = (a.span[v] + b.span[v]) * 0.5f;
+          a.span[v] = b.span[v] = a.span[twin] = b.span[twin] = mean;
+        }
+        else {
+          a.span[twin] = b.span[v];
+          b.span[twin] = a.span[v];
+        }
+      }
+    }
+    a.finish();
+    b.finish();
+  }
+}
 
 Mesh *BKE_mesh_mirror_bisect_on_mirror_plane_for_modifier(MirrorModifierData *mmd,
                                                           const Mesh *mesh,
@@ -415,12 +462,22 @@ Mesh *BKE_mesh_mirror_apply_mirror_on_axis_for_modifier(MirrorModifierData *mmd,
 
   /* handle vgroup stuff */
   if (BKE_object_supports_vertex_groups(ob)) {
-    if ((mmd->flag & MOD_MIR_VGROUP) && !result->deform_verts().is_empty()) {
-      MDeformVert *dvert = result->deform_verts_for_write().data() + src_verts_num;
+    const auto skin_prefix = ob->id.properties ?
+                                 IDP_group_lookup_string(*ob->id.properties, "_skin_source") :
+                                 std::nullopt;
+    if ((mmd->flag & MOD_MIR_VGROUP) && (skin_prefix || !result->deform_verts().is_empty())) {
       int flip_map_len = 0;
       int *flip_map = BKE_object_defgroup_flip_map(ob, false, &flip_map_len);
       if (flip_map) {
-        for (int i = 0; i < src_verts_num; dvert++, i++) {
+        if (skin_prefix) {
+          mirror_skin_weights(*ob, *skin_prefix, *result, src_verts_num, {flip_map, flip_map_len},
+                              do_vtargetmap ? *r_vert_merge_map : nullptr);
+        }
+        MutableSpan<MDeformVert> weights = result->deform_verts().is_empty() ?
+                                               MutableSpan<MDeformVert>() :
+                                               result->deform_verts_for_write().drop_front(src_verts_num);
+        for (const int i : weights.index_range()) {
+          MDeformVert *dvert = &weights[i];
           /* merged vertices get both groups, others get flipped */
           /* A vertex that isn't merged points at itself. */
           if (use_correct_order_on_merge && do_vtargetmap &&

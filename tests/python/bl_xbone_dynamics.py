@@ -208,7 +208,7 @@ def verify(rig, hair):
     assert (sample()[0] - initial[0]).length > 0.001
     layer.objects.active = hair
     assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
-    assert not dynamics.XBD_GGT_stop.poll(bpy.context)
+    assert not bpy.ops.xbone.dynamics_stop.poll()
     layer.objects.active = rig
     rig.pose.bones["Head"].rotation_mode = 'XYZ'
     rig.pose.bones["Head"].rotation_euler.y = 0.3
@@ -275,19 +275,16 @@ def verify_parameter_undo(rig):
 
 
 def window_test(rig):
-    """Exercise the real clock and the drawn gizmo using Blender APIs."""
+    """Exercise the real clock and the viewport header using Blender APIs."""
     tip = rig.xbone_dynamics.chains[0].tip
     initial = rig.pose.bones[tip].head.copy()
     frame = bpy.context.scene.frame_current
     drawn = []
-    original_draw = dynamics.XBD_GT_stop.draw
+    def observe_header(self, context):
+        if dynamics._session and context.scene == dynamics._session.scene:
+            drawn.append(context.area.type == 'VIEW_3D')
 
-    def checked_draw(button, context):
-        original_draw(button, context)
-        x, y, w, h, _ = dynamics.stop_bounds(context)
-        drawn.append(button.test_select(context, (x+w/2, y+h/2)) == 0)
-
-    dynamics.XBD_GT_stop.draw = checked_draw
+    bpy.types.VIEW3D_HT_header.append(observe_header)
     start = time.monotonic()
 
     def check():
@@ -297,15 +294,16 @@ def window_test(rig):
                 return 0.1
             if (not drawn or (rig.pose.bones[tip].head-initial).length < 0.05) and time.monotonic()-start < 12:
                 return 0.1
-            assert drawn and all(drawn), "Stop gizmo did not draw with a valid hit target"
+            assert drawn and all(drawn), "Live viewport header did not draw"
             assert (rig.pose.bones[tip].head-initial).length >= 0.05
             assert bpy.context.scene.frame_current == frame
             assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
-            assert not dynamics.XBD_GGT_stop.poll(bpy.context)
+            assert not bpy.ops.xbone.dynamics_stop.poll()
             assert (rig.pose.bones[tip].head-initial).length < 0.001
-            print("PASS: live timer, paused timeline, viewport stop gizmo and pose recovery", flush=True)
+            print("PASS: live timer, paused timeline, viewport header and pose recovery", flush=True)
         except Exception:
             traceback.print_exc()
+        bpy.types.VIEW3D_HT_header.remove(observe_header)
         bpy.ops.wm.quit_blender()
         return None
 

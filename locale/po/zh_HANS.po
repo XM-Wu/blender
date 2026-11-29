@@ -27868,6 +27868,15 @@ msgid "Limit this leg's four hip supports to rotation about their own local X ax
 msgstr "将本侧四根髋部辅助骨的跟转和手动旋转限制在各自的局部 X 轴"
 
 
+msgctxt "Operator"
+msgid "Reset Pose"
+msgstr "重置姿势"
+
+
+msgid "Reset location, rotation and scale on all bones of the active rig, including hidden bones, and clear XBiped hand gestures"
+msgstr "清除当前骨架全部骨骼的位置、旋转和缩放，包括隐藏骨，并重置 XBiped 手势"
+
+
 msgid "Outward Hip Support"
 msgstr "臀外侧辅助骨"
 

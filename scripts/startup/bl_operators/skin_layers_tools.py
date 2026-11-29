@@ -200,16 +200,21 @@ class PaintRigTool:
         return context.mode == 'PAINT_WEIGHT' and bool(skin.rig_modifier(context.active_object))
 
 
-class PAINT_OT_skin_rest_pose(PaintRigTool, Operator):
+class PAINT_OT_skin_rest_pose(Operator):
     bl_idname = "paint.skin_rest_pose"
     bl_label = "Reset Pose"
-    bl_description = "Clear local pose transforms and XBiped hand gestures and continue posing"
+    bl_description = "Reset location, rotation and scale on all bones of the active rig, including hidden bones, and clear XBiped hand gestures"
     bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return ((context.mode == 'POSE' and context.pose_object is not None) or
+                PaintRigTool.poll(context))
 
     def execute(self, context):
         from mathutils import Matrix
 
-        rig = skin.rig_modifier(context.active_object).object
+        rig = context.pose_object if context.mode == 'POSE' else skin.rig_modifier(context.active_object).object
         if not rig.is_editable or (rig.data.pose_position == 'REST' and not rig.data.is_editable):
             self.report({'WARNING'}, "The rig is read-only")
             return {'CANCELLED'}

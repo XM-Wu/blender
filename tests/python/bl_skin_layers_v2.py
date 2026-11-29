@@ -181,7 +181,21 @@ def run():
     assert bpy.ops.paint.skin_switch_pose() == {'FINISHED'}
     assert bpy.context.mode == 'POSE' and bpy.context.active_object == rig
     assert not VIEW3D_PT_weight_paint_rig.poll(bpy.context)
-    assert not bpy.ops.paint.skin_rest_pose.poll()
+    # Reset from the Pose header with just one bone selected and the other hidden.
+    left_pose, right_pose = (rig.pose.bones[n] for n in ('Arm.L', 'Arm.R'))
+    left_pose.select, right_pose.select = True, False
+    rig.data.bones.active = left_pose.bone
+    right_pose.hide = True
+    left_pose.location.x = .25
+    right_pose.rotation_mode = 'XYZ'
+    right_pose.rotation_euler.y = .75
+    right_pose.scale = (1.2, .8, 1.1)
+    assert bpy.ops.paint.skin_rest_pose() == {'FINISHED'}
+    assert bpy.context.mode == 'POSE' and bpy.context.active_pose_bone == left_pose
+    assert right_pose.hide and not right_pose.select
+    for bone in (left_pose, right_pose):
+        np.testing.assert_allclose(bone.matrix_basis, np.eye(4), atol=1e-6)
+    right_pose.hide = False
     rig.pose.bones['Arm.L'].rotation_euler.z = 0.4
     obj.name = "Renamed Skin V2"
     with tempfile.TemporaryDirectory() as tmp:

@@ -963,6 +963,7 @@ class VIEW3D_HT_header(Header):
             draw_rig_visibility(layout, obj.find_armature())
         elif mode_string == 'POSE':
             from xbone_rigging import draw_rig_visibility
+            layout.operator("paint.skin_rest_pose", icon='LOOP_BACK')
             draw_rig_visibility(layout, obj)
             bone = context.active_pose_bone
             if bone and bone.name in (obj.get("xbiped_hand_L"), obj.get("xbiped_hand_R")) and "grip" in bone:

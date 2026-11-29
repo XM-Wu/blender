@@ -24,6 +24,9 @@ DIGITS = (("thumb", "Thumb", "thumb_{}0"), ("index", "Index Finger", "finger_{}0
           ("middle", "Middle Finger", "finger_{}1"), ("ring", "Ring Finger", "finger_{}2"),
           ("little", "Little Finger", "finger_{}3"))
 DIGIT_LOCS = ("root", "0_loc", "1_loc", "2_loc")
+TOE_JOINTS = (("ball", "Ball of Foot (Toe Base)", "0_loc"), ("toe_joint", "Toe Bend Joint", "1_loc"))
+DETAILS = (('FINGERS', "Match Finger Joints", ""), ('FACE', "Match Face", ""),
+           ('TOES', "Match Toe Joints", "Place the ball of the foot and the next toe joint independently"))
 FACE = (("mouth", "Mouth Base", "root"), ("mouth_pivot", "Mouth Rotation Center", "rotcenter"),
         ("jaw", "Jaw", "jaw"), ("upper_lip", "Upper Lip", "lipup"), ("lower_lip", "Lower Lip", "liplow"))
 
@@ -37,7 +40,10 @@ def steps(root):
     order = ([(key, iface_(label)) for key, label in CENTER] +
             [(key + "." + side, iface_(label) + "." + side) for side in sides for key, label in SIDE])
     for detail in root.get("detail_order", "").split():
-        if detail == 'FINGERS':
+        if detail == 'TOES':
+            for side in sides:
+                order.extend((f"{key}.{side}", f"{iface_(label)}.{side}") for key, label, _ in TOE_JOINTS)
+        elif detail == 'FINGERS':
             for side in sides:
                 for digit, label, _ in DIGITS:
                     for i, joint in enumerate(("Base Joint", "Second Joint", "Third Joint", "Fingertip")):
@@ -83,6 +89,8 @@ def landmark_keys():
                 ("hand", f"finger_{side}1", "2_loc"), ("hip", leg, "root"), ("knee", leg, "knee"),
                 ("ankle", leg, "ankle"), ("toe", f"foot_{side}0", "2_loc")):
             keys[f"{name}.{side}"] = (component, locator)
+        for key, _, loc in TOE_JOINTS:
+            keys[f"{key}.{side}"] = (f"foot_{side}0", loc)
         for digit, _, component in DIGITS:
             for i, loc in enumerate(DIGIT_LOCS):
                 keys[digit_key(digit, i, side)] = (component.format(side), loc)
@@ -124,6 +132,8 @@ def suggested_position(root, key, defaults, placed):
     component = landmark_keys()[key][0]
     if component.startswith(("finger_", "thumb_")) and not key.startswith("hand."):
         a, b = "wrist." + key[-1], "hand." + key[-1]
+    elif component.startswith("foot_") and not key.startswith("toe."):
+        a, b = "ankle." + key[-1], "toe." + key[-1]
     elif component.startswith(("eye_", "mouth_")):
         a, b = "head", "crown"
     elif root.get("editing_guide"):
@@ -272,6 +282,15 @@ def fitted_template(root, positions=None, world=None, *, symmetric=None):
                                            pts["wrist." + side], pts["hand." + side])
         transforms[side, "foot"] = Segment(ref[foot, "root"], ref[foot, "2_loc"],
                                            pts["ankle." + side], pts["toe." + side])
+        if "ball." + side in pts:
+            # Keep heel and banking pivots in the whole-foot frame. Each toe FK
+            # pivot uses its own segment, including its direction after fitting.
+            start, a = "ankle", "root"
+            for end, _, b in (*TOE_JOINTS, ("toe", "Toe Tip", "2_loc")):
+                frame = Segment(ref[foot, a], ref[foot, b], pts[f"{start}.{side}"], pts[f"{end}.{side}"])
+                transforms[foot, a] = frame
+                start, a = end, b
+            transforms[foot, "2_loc"] = frame
         transforms[side, "clavicle"] = Segment(ref[clavicle, "root"], ref[clavicle, "tip"],
                                                torso.point(ref[clavicle, "root"]), pts["shoulder." + side])
         if "thumb_0." + side in pts:
@@ -607,7 +626,7 @@ class XBONE_OT_landmark_details(SessionOperator, Operator):
     bl_idname = "xbone.landmark_details"
     bl_label = "Add Detail Landmarks"
     bl_options = {'UNDO'}
-    detail: EnumProperty(items=(('FINGERS', "Match Finger Joints", ""), ('FACE', "Match Face", "")))
+    detail: EnumProperty(items=DETAILS, default='FINGERS')
 
     def execute(self, context):
         root = context.scene.xbone_marker_session
@@ -798,7 +817,7 @@ class RIGGING_PT_landmarks(Panel):
             layout.operator("xbone.place_landmarks")
         placed = markers(root)
         if all(key in placed for key, _ in order):
-            for detail, label in (('FINGERS', "Match Finger Joints"), ('FACE', "Match Face")):
+            for detail, label, _ in DETAILS:
                 if detail not in root.get("detail_order", "").split():
                     layout.operator("xbone.landmark_details", text=label).detail = detail
             if root.get("editing_guide"):

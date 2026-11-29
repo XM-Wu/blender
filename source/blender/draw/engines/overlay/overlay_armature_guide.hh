@@ -127,11 +127,17 @@ class ShifterGuideDrawing {
       return;
     }
     /* Custom Guide joints use Shifter's root cube or locator sphere and three cross axes. */
+    const bool custom_fk = !id && !IDP_GetPropertyFromGroup_null(props, "biped_locator") &&
+                           !IDP_GetPropertyFromGroup_null(props, "widget_FK");
+    const IDProperty *scale = IDP_GetPropertyFromGroup_null(props, "xbone_fk_scale");
+    const float fk_scale = scale && scale->type == IDP_DOUBLE ? float(IDP_double_get(scale)) : 1.0f;
+    const float radius = custom_fk ? radius_ * fk_scale : radius_;
+    const float axis_length = 2 * radius;
     const float4 col = color(parent_head ? 17 : 13, selected);
     for (int axis = 0; axis < 3; axis++) {
       float3 a(0), b(0);
-      a[axis] = -2 * radius_;
-      b[axis] = 2 * radius_;
+      a[axis] = -axis_length;
+      b[axis] = axis_length;
       line(math::transform_point(frame, a), math::transform_point(frame, b), col, joint.select_id);
       for (int i = 0; i < (parent_head ? 16 : 4); i++) {
         for (int j = 0; j < 2; j++) {
@@ -139,13 +145,13 @@ class ShifterGuideDrawing {
           p = float3(0);
           if (parent_head) {
             const float t = float(i + j) * (2 * M_PI / 16);
-            p[(axis + 1) % 3] = radius_ * cosf(t);
-            p[(axis + 2) % 3] = radius_ * sinf(t);
+            p[(axis + 1) % 3] = radius * cosf(t);
+            p[(axis + 2) % 3] = radius * sinf(t);
           }
           else {
-            p[axis] = j ? radius_ : -radius_;
-            p[(axis + 1) % 3] = (i & 1) ? radius_ : -radius_;
-            p[(axis + 2) % 3] = (i & 2) ? radius_ : -radius_;
+            p[axis] = j ? radius : -radius;
+            p[(axis + 1) % 3] = (i & 1) ? radius : -radius;
+            p[(axis + 2) % 3] = (i & 2) ? radius : -radius;
           }
         }
         line(math::transform_point(frame, a),

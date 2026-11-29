@@ -27744,6 +27744,30 @@ msgid "Match Finger Joints"
 msgstr "匹配手指关节"
 
 
+msgid "FK Control Scale"
+msgstr "FK 控制器缩放"
+
+
+msgid "Scale the locator and FK ring of each selected custom guide joint"
+msgstr "同时缩放选中自定义 Guide 关节的定位器和 FK 控制环"
+
+
+msgid "Match Toe Joints"
+msgstr "匹配脚趾关节"
+
+
+msgid "Ball of Foot (Toe Base)"
+msgstr "前脚掌（趾根关节）"
+
+
+msgid "Toe Bend Joint"
+msgstr "趾间关节"
+
+
+msgid "Place the ball of the foot and the next toe joint independently"
+msgstr "分别放置前脚掌的趾根关节和前方的趾间关节"
+
+
 msgid "Match Face"
 msgstr "匹配面部"
 
@@ -28055,6 +28079,22 @@ msgstr "没有绑定的网格"
 
 msgid "Import Layers"
 msgstr "导入层"
+
+
+msgid "Map Weights from Object"
+msgstr "从物体映射权重"
+
+
+msgid "Source Mesh"
+msgstr "源网格"
+
+
+msgid "Replace Existing Layers"
+msgstr "替换已有权重层"
+
+
+msgid "Sample the closest surface of the source mesh in its bind position"
+msgstr "在绑定姿势下按源网格的最近表面点映射权重"
 
 
 msgid "Export Layers"
@@ -169135,3 +169175,20 @@ msgstr "开始时间轴预览"
 msgctxt "Operator"
 msgid "Baked Timeline"
 msgstr "时间轴已烘焙"
+
+
+msgctxt "Operator"
+msgid "Apply Chain Preset"
+msgstr "应用动骨链预设"
+
+
+msgid "Segmented Chest Rebound"
+msgstr "胸部分段回弹"
+
+
+msgid "Front Skirt Drape"
+msgstr "前裙摆自然垂落"
+
+
+msgid "Tail Follow"
+msgstr "尾巴跟随"

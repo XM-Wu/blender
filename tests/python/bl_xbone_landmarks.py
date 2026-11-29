@@ -39,6 +39,14 @@ def check_neutral_skin(rig):
         if joint.bone.use_deform:
             np.testing.assert_allclose(joint.matrix, joint.bone.matrix_local,
                                        rtol=0, atol=2e-5, err_msg=joint.name)
+    guide = rig["rigging_guide"]
+    for side in "LR":
+        pivots = [guide.data.bones[f"leg_{side}0_ankle"].head_local]
+        pivots.extend(guide.data.bones[f"foot_{side}0_{i}_loc"].head_local for i in range(3))
+        for name, start, end in zip(("foot", "ball", "toe"), pivots, pivots[1:]):
+            joint = rig.pose.bones[f"{name}_{side.lower()}"]
+            near(joint.head, start)
+            near(joint.tail, end)
 
 
 def check_current(root, index):
@@ -237,13 +245,16 @@ for symmetric in (True, False):
     finish_steps(root)
     assert ops.landmark_details(detail='FACE') == {'FINISHED'}
     finish_steps(root)
-    assert len(smart.steps(root)) == (38 if symmetric else 67)
+    assert ops.landmark_details(detail='TOES') == {'FINISHED'}
+    assert c.object["xbone_landmark"] == "ball.L"
+    finish_steps(root)
+    assert len(smart.steps(root)) == (40 if symmetric else 71)
     assert ops.isolate_landmark() == {'FINISHED'}
     assert all(ob.visible_get() for ob in root.children)
     expected = {}
     for key, marker in smart.markers(root).items():
         component, locator = smart.landmark_keys()[key]
-        if component.startswith(("thumb_", "finger_", "eye_", "mouth_")):
+        if component.startswith(("thumb_", "finger_", "eye_", "mouth_")) or key.startswith(("ball.", "toe_joint.")):
             # Bend, spread and vary each side independently.
             j = smart.DIGIT_LOCS.index(locator) if locator in smart.DIGIT_LOCS else 0
             marker.location += Vector((.005, .004 * (j + 1), -.003 * j * j)) * (-2 if key.endswith(".R") else 1)
@@ -271,7 +282,7 @@ for symmetric in (True, False):
     initial_mode = rig.mode
     assert ops.edit_landmarks() == {'FINISHED'} and rig.hide_get()
     root = c.scene.xbone_marker_session
-    assert len(smart.markers(root)) == (38 if symmetric else 67)
+    assert len(smart.markers(root)) == (40 if symmetric else 71)
     m = smart.markers(root)
     near(root.matrix_world @ m["eye.L"].location, expected["eye.L"])
     m["eye.L"].location.y += .01
@@ -280,7 +291,8 @@ for symmetric in (True, False):
     assert ops.edit_landmarks() == {'FINISHED'}
     root = c.scene.xbone_marker_session
     m = smart.markers(root)
-    changes = {"index_1.L": Vector((0, -.005, .008)), "eye.L": Vector((.002, -.01, .004))}
+    changes = {"index_1.L": Vector((0, -.005, .008)), "eye.L": Vector((.002, -.01, .004)),
+               "ball.L": Vector((.008, -.004, .003)), "toe_joint.L": Vector((-.004, .002, .007))}
     for key, offset in changes.items():
         m[key].location += offset
         expected[key] = root.matrix_world @ m[key].location
@@ -294,7 +306,10 @@ for symmetric in (True, False):
     assert ops.build_rig() == {'FINISHED'} and c.object == rig
     check_control_shapes(rig)
     check_neutral_skin(rig)
-    for key, name in (("index_1.L", "FK.finger_L0_0_loc"), ("eye.L", "eye_L0")):
+    for key, name in (("index_1.L", "FK.finger_L0_0_loc"), ("eye.L", "eye_L0"),
+                      ("ball.L", "FK.foot_L0_0_loc"), ("toe_joint.L", "FK.foot_L0_1_loc"),
+                      ("ball.L", "ball_l"), ("toe_joint.L", "toe_l"),
+                      ("ball.L", "Display.foot_L0_bk2_ctl"), ("toe_joint.L", "Display.foot_L0_bk1_ctl")):
         near(rig.matrix_world @ rig.data.bones[name].head_local, expected[key])
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -304,6 +319,7 @@ guide.location = (3, -1, 2)
 guide.rotation_euler.z = .4
 bpy.ops.object.mode_set(mode='EDIT')
 guide.data.edit_bones["eye_L0"].translate(Vector((.012, .002, 0)))
+guide.data.edit_bones["foot_R0_0_loc"].translate(Vector((.005, -.011, .008)))
 assert ops.edit_landmarks() == {'FINISHED'} and c.mode == 'OBJECT'
 root = c.scene.xbone_marker_session
 assert not root["symmetric"]
@@ -319,12 +335,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert c.object["xbone_landmark"] == "eye.L" and c.object.visible_get()
     assert all(not ob.visible_get() for ob in root.children if ob != c.object)
     finish_steps(root)
+    # A saved pre-toe session starts from the guide's actual (possibly hand-edited) pivots.
+    assert ops.landmark_details(detail='TOES') == {'FINISHED'}
+    for side in 'LR':
+        for marker, loc in (("ball", "0_loc"), ("toe_joint", "1_loc")):
+            near(smart.markers(root)[f"{marker}.{side}"].location, guide.data.bones[f"foot_{side}0_{loc}"].head_local)
+    finish_steps(root)
     assert ops.landmark_details(detail='FINGERS') == {'FINISHED'}
     finish_steps(root)
     assert ops.fit_landmarks() == {'FINISHED'} and c.object == guide
     assert ops.edit_landmarks() == {'FINISHED'}
     root = c.scene.xbone_marker_session
-    assert root["isolate_marker"] and len(smart.markers(root)) == 67
+    assert root["isolate_marker"] and len(smart.markers(root)) == 71
     assert ops.cancel_landmarks() == {'FINISHED'}
 
 # A once-symmetric guide can have independent manual edits. Even legacy marker

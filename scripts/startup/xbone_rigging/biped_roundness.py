@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from mathutils import Matrix, Vector
 
-from .biped_skeleton import limb_samples, read_frame
+from .biped_skeleton import align_xbiped_foot_bones, limb_samples, read_frame
 from .limb_parameters import drive
 from .affine import LocalFrames
 from . import xbiped_limb
@@ -164,6 +164,8 @@ def build(rig, guide, bind_plan):
     # deep finger hierarchies to edit bones repeatedly accumulates float error.
     for name, (_, rest, *_) in bind_plan.items():
         edit[name].matrix = rest
+    if guide.get("xbiped"):
+        align_xbiped_foot_bones(edit, guide)
     hip_supports = xbiped_limb.create_hip_supports(arm, guide) if guide.get("xbiped") else []
     bend_supports = xbiped_limb.create_bend_supports(arm, guide) if guide.get('xbiped') else []
     bpy.ops.object.mode_set(mode='POSE')

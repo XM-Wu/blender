@@ -48,7 +48,8 @@ def apply(rig, guide, fk):
     up = guide["biped_display_up"]
     with Path(__file__).with_name("biped_display.json").open(encoding="utf-8") as stream:
         source = json.load(stream)
-    from .biped_skeleton import read_frame
+    from .biped_skeleton import matched_toe_locators, read_frame
+    toe_locators = matched_toe_locators(guide)
     with Path(__file__).with_name("biped_pivots.json").open() as stream:
         pivots = json.load(stream)
     basis = Matrix.Rotation(1.5707963267948966, 3, 'X') if up == 'Y' else Matrix.Identity(3)
@@ -117,7 +118,10 @@ def apply(rig, guide, fk):
 
         pivot = read_frame(pivots[name], scale, basis)
         original = edit[target].matrix.copy()
-        edit[target].matrix = transforms[label] @ pivot
+        frame = transforms[label] @ pivot
+        if label in toe_locators:
+            frame.translation = edit[owner].head
+        edit[target].matrix = frame
         if role == "FK":
             ref = edit.new("MCH.FKOutput." + owner)
             ref.head = original.translation

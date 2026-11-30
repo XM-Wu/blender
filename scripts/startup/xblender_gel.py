@@ -238,6 +238,8 @@ class GelSettings(bpy.types.PropertyGroup):
                          default=1800, min=1, soft_max=20000)
     bulk: FloatProperty(name="Bulk Modulus", description="Resistance to a change in volume, in Pa",
                         default=22000, min=10, soft_max=100000)
+    volume_retention: FloatProperty(name="Volume Retention", subtype='PERCENTAGE', default=98., min=0., max=100.,
+                                    description="Minimum target volume under pressure, as a percentage of rest volume")
     damping: FloatProperty(name="Velocity Damping", description="Damping per second; attached soft bodies damp local deformation more than swinging motion",
                            default=2.0, min=0, soft_max=10)
     friction: FloatProperty(name="Contact Friction", default=.55, min=0, soft_max=1)
@@ -695,6 +697,7 @@ class Simulation:
                         core_motion.append(center_motion + (surface_motion - center_motion) * (layer / layers))
                     targets = gel.rest[gel.pinned] + np.concatenate(core_motion)
         gel = self.gel
+        gel.volume_retention = cfg.volume_retention * .01
         self.contacts.sample(context, seconds, gel, interactive)
         gel.mesh_contacts = self.contacts if self.contacts.meshes else None
         if cfg.incline and cfg.incline.session_uid in self.contacts.meshes:
@@ -1207,7 +1210,7 @@ class TimelineGel(LiveGel):
 
     def parameters(self):
         cfg = self.obj.volumetric_gel
-        return (tuple(getattr(cfg, field) for field in MATERIAL_FIELDS), cfg.ground_mode, cfg.floor,
+        return (tuple(getattr(cfg, field) for field in MATERIAL_FIELDS), cfg.volume_retention, cfg.ground_mode, cfg.floor,
                 cfg.radius, tuple(cfg.start), tuple(cfg.end), self.sim.scene.use_gravity, tuple(self.sim.scene.gravity))
 
     def tick(self):
@@ -1583,6 +1586,7 @@ class GEL_PT_physics(bpy.types.Panel):
             setup.prop(cfg, "timeline_samples")
         for prop in MATERIAL_FIELDS:
             layout.prop(cfg, prop)
+        layout.prop(cfg, "volume_retention")
         layout.prop(cfg, "ground_mode")
         if cfg.ground_mode != 'OFF':
             layout.prop(cfg, 'floor')

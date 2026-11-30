@@ -169601,3 +169601,217 @@ msgstr "下移骨链"
 
 msgid "Capsule: center moves, end aims and changes height, side sets radius | RMB: Confirm | Esc: Cancel"
 msgstr "胶囊体：拖动中心平移，拖动末端调整朝向与高度，拖动侧面调整半径 | 右键确认 | Esc 取消"
+
+msgid "Pose Driver"
+msgstr "姿态驱动器"
+
+msgid "Pose Drivers"
+msgstr "姿态驱动器"
+
+msgid "Pose Samples"
+msgstr "姿态样本"
+
+msgid "Source Bones"
+msgstr "源骨骼"
+
+msgid "Corrective Outputs"
+msgstr "纠正输出"
+
+msgid "Source Bone"
+msgstr "源骨骼"
+
+msgid "Reference Bone"
+msgstr "参考骨骼"
+
+msgid "Corrective Bone"
+msgstr "纠正骨骼"
+
+msgid "Drive Source"
+msgstr "驱动输入"
+
+msgid "Influence Radius"
+msgstr "影响半径"
+
+msgid "Output Type"
+msgstr "输出类型"
+
+msgid "Select an armature or choose one in the header"
+msgstr "请选择骨架，或在顶栏指定骨架"
+
+msgid "Author pose-space correctives"
+msgstr "创建和编辑姿态空间纠正"
+
+msgid "Pose-space corrective editor"
+msgstr "姿态空间纠正编辑器"
+
+msgid "Missing shape key"
+msgstr "形态键缺失"
+
+msgid "Optional evaluation space; empty uses each source's parent-local space"
+msgstr "可选的参考空间；留空时使用各源骨骼相对父级的局部空间"
+
+msgid "Samples overlap too closely; recapture a distinct pose or reduce the radius"
+msgstr "样本过于接近，请重新记录不同的姿势或缩小影响半径"
+
+msgid "Choose a source bone before recording a sample"
+msgstr "记录样本前请先添加源骨骼"
+
+msgid "Add a source, a recorded sample and an output"
+msgstr "请先添加源骨骼、记录样本并指定输出"
+
+msgid "A corrective bone cannot be a source, a reference or an ancestor of either"
+msgstr "纠正骨不能同时作为源骨、参考骨或它们的祖先"
+
+msgid "Select a new source bone"
+msgstr "请选择尚未添加的源骨骼"
+
+msgid "This output is already in the list"
+msgstr "此输出已在列表中"
+
+msgid "Choose Edit Samples before changing the setup"
+msgstr "请先点击“编辑样本”再修改配置"
+
+msgid "A recorded bone or shape key is missing"
+msgstr "记录的骨骼或形态键已缺失"
+
+msgid "Two outputs point to the same corrective"
+msgstr "多个输出指向同一纠正目标"
+
+msgid "Edit Pose Driver"
+msgstr "编辑姿态驱动器"
+
+msgid "New Pose Driver"
+msgstr "新建姿态驱动器"
+
+msgid "Delete Pose Driver"
+msgstr "删除姿态驱动器"
+
+msgid "Add Source"
+msgstr "添加源骨骼"
+
+msgid "Remove Source"
+msgstr "移除源骨骼"
+
+msgid "Add Output"
+msgstr "添加输出"
+
+msgid "Remove Output"
+msgstr "移除输出"
+
+msgid "Record Sample"
+msgstr "记录样本"
+
+msgid "Replace Sample"
+msgstr "更新所选样本"
+
+msgid "Remove Sample"
+msgstr "删除样本"
+
+msgid "Recall Sample"
+msgstr "恢复样本姿态"
+
+msgid "Apply Pose Driver"
+msgstr "应用姿态驱动"
+
+msgid "Edit Samples"
+msgstr "编辑样本"
+
+msgid "Solo Sample"
+msgstr "单独预览样本"
+
+msgid "Follow Pose"
+msgstr "跟随骨骼姿态"
+
+msgctxt "Operator"
+msgid "Edit Pose Driver"
+msgstr "编辑姿态驱动器"
+
+msgctxt "Operator"
+msgid "New Pose Driver"
+msgstr "新建姿态驱动器"
+
+msgctxt "Operator"
+msgid "Delete Pose Driver"
+msgstr "删除姿态驱动器"
+
+msgctxt "Operator"
+msgid "Add Source"
+msgstr "添加源骨骼"
+
+msgctxt "Operator"
+msgid "Remove Source"
+msgstr "移除源骨骼"
+
+msgctxt "Operator"
+msgid "Add Output"
+msgstr "添加输出"
+
+msgctxt "Operator"
+msgid "Remove Output"
+msgstr "移除输出"
+
+msgctxt "Operator"
+msgid "Record Sample"
+msgstr "记录样本"
+
+msgctxt "Operator"
+msgid "Replace Sample"
+msgstr "更新所选样本"
+
+msgctxt "Operator"
+msgid "Remove Sample"
+msgstr "删除样本"
+
+msgctxt "Operator"
+msgid "Recall Sample"
+msgstr "恢复样本姿态"
+
+msgctxt "Operator"
+msgid "Apply Pose Driver"
+msgstr "应用姿态驱动"
+
+msgctxt "Operator"
+msgid "Edit Samples"
+msgstr "编辑样本"
+
+msgctxt "Operator"
+msgid "Solo Sample"
+msgstr "单独预览样本"
+
+msgctxt "Operator"
+msgid "Follow Pose"
+msgstr "跟随骨骼姿态"
+
+msgctxt "Operator"
+msgid "Record Base Value"
+msgstr "记录基础值"
+
+msgid "Record Base Value"
+msgstr "记录基础值"
+
+msgid "Choose distinct source and reference bones"
+msgstr "源骨骼与参考骨骼须各不相同"
+
+msgid "The selected outputs would create a pose driver cycle"
+msgstr "所选输出会使姿态驱动形成循环依赖"
+
+msgid "Longitudinal Elasticity"
+msgstr "纵向弹性"
+
+msgid "Maximum Stretch"
+msgstr "最大拉伸"
+
+msgid "Maximum Compression"
+msgstr "最大压缩"
+
+msgid "Maximum extension as a percentage of the animated link length"
+msgstr "骨段可伸长的上限，以当前动画姿态中骨段长度的百分比表示"
+
+msgid "Maximum shortening as a percentage of the animated link length"
+msgstr "骨段可缩短的上限，以当前动画姿态中骨段长度的百分比表示"
+
+msgid "Volume Retention"
+msgstr "体积保持率"
+
+msgid "Minimum target volume under pressure, as a percentage of rest volume"
+msgstr "受压时希望保留的最低体积，以初始体积的百分比表示"

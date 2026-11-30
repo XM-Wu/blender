@@ -2076,12 +2076,22 @@ static void rotlike_evaluate(bConstraint *con,
                                                                 "_xbone_enabled_depth");
         const IDProperty *sample = IDP_GetPropertyFromGroup(samples, data->subtarget);
         if (!depth || depth->type != IDP_INT || !sample || sample->type != IDP_ARRAY ||
-            sample->subtype != IDP_DOUBLE || sample->len != 5)
+            sample->subtype != IDP_DOUBLE || !ELEM(sample->len, 5, 13))
         {
           return;
         }
         const double *v = IDP_array_double_get(sample);
         if (v[0] > IDP_int_get(depth)) {
+          return;
+        }
+        /* Elastic links publish an absolute pose-space affine transform. Keeping the
+         * whole basis supports off-axis XBone links without accumulating parent scale. */
+        if (sample->len == 13) {
+          for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 4; col++) {
+              cob->matrix[col][row] = float(v[1 + row * 4 + col]);
+            }
+          }
           return;
         }
         float quat[4] = {float(v[1]), float(v[2]), float(v[3]), float(v[4])};

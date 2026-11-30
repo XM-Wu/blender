@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run with --enable-event-simulate examples/soft_body/Slime-Live-Grab.blend --python this_file."""
+"""Run in a fresh Blender window with --factory-startup --enable-event-simulate --python this_file."""
 
 import os
 import sys
@@ -17,10 +17,23 @@ import xblender_gel as gel
 
 
 def viewport_test():
+    bpy.context.preferences.use_preferences_save = False
+    bpy.context.preferences.view.show_splash = False
     window = bpy.context.window_manager.windows[0]
     scene = window.scene
-    body = scene.objects["Slime"]
-    rod = body.volumetric_gel.collider
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.ops.object.delete()
+    bpy.ops.object.empty_add(location=(-1.65, -.04, .75))
+    rod = bpy.context.object
+    rod.rotation_euler.y = .15
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4, radius=.89, location=(0., 0., .935))
+    body = bpy.context.object
+    bpy.ops.object.volumetric_gel_edit(action='ADD')
+    cfg = body.volumetric_gel
+    cfg.resolution, cfg.use_grab, cfg.grab_radius = '3', True, .22
+    cfg.ground_mode, cfg.floor = 'ON', .038
+    cfg.shear, cfg.bulk, cfg.damping, cfg.friction = 4400., 48000., 2.6, .55
+    cfg.collider, cfg.start, cfg.end, cfg.radius = rod, (0., 0., -.52), (0., 0., .52), .14
     area = next(a for a in window.screen.areas if a.type == 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
     view = area.spaces.active.region_3d
@@ -60,7 +73,6 @@ def viewport_test():
         print("PASS fixed viewport:", label, len(images), "different depth samples", flush=True)
 
     def actions():
-        bpy.context.preferences.use_preferences_save = False
         bpy.context.preferences.system.viewport_aa = 'OFF'
         area.spaces.active.show_gizmo = False
         area.spaces.active.overlay.show_overlays = False

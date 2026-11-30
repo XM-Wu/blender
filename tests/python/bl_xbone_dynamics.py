@@ -115,6 +115,58 @@ def make_demo(*, reset=True):
     return rig, hair
 
 
+def verify_axial_elasticity():
+    rig, hair = make_demo()
+    layer = bpy.context.view_layer
+    cfg = rig.xbone_dynamics
+    cfg.colliders.clear()
+    cfg.gravity = 0.
+    chain = cfg.chains[0]
+    group = dynamics.new_group(cfg)
+    chain.group_id = group.name
+    assert dynamics.axial_limits(chain) is None
+    group.use_axial_elasticity = True
+    group.max_stretch, group.max_compression = 25., 10.
+    # Cover packed and reference solvers, plus independent inheritance of each setting.
+    for override, scale, upper, lower in (
+            (set(), (1., 1., 1.), 1.25, .9),
+            ({'max_stretch'}, (1.2, .8, 1.1), 1.08, .9),
+            ({'max_compression'}, (1., 1., 1.), 1.25, 1.),
+            ({'use_axial_elasticity'}, (1., 1., 1.), 1., 1.)):
+        chain.overrides = override
+        chain.use_axial_elasticity = False
+        chain.max_stretch, chain.max_compression = 8., 0.
+        rig.location.x, rig.scale = 0., scale
+        layer.update()
+        assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+        preview = dynamics._session
+        preview.tick(1)
+        state = preview.chains[0]
+        lengths = [(b - a).length for a, b in zip(state.positions, state.positions[1:])]
+        root = state.names[0]
+        for delta in (-.12, .24):
+            rig.location.x += delta
+            preview.tick(1)
+            evaluated = rig.evaluated_get(layer.depsgraph)
+            ratios = [(b-a).length / l for a, b, l in zip(state.positions, state.positions[1:], lengths)]
+            assert min(ratios) >= lower - 1e-5 and max(ratios) <= upper + 1e-5, ratios
+            assert abs((max(ratios) if delta < 0 else min(ratios)) - (upper if delta < 0 else lower)) < 1e-4
+            for name, point in zip(state.names, state.positions):
+                assert (evaluated.matrix_world @ evaluated.pose.bones[name].head - point).length < 1e-5
+            # First ring has full root weight; check the actual Armature modifier output.
+            deform = evaluated.pose.bones[root].matrix @ rig.data.bones[root].matrix_local.inverted()
+            skin = hair.evaluated_get(layer.depsgraph)
+            for i in range(12):
+                assert (skin.data.vertices[i].co - deform @ hair.data.vertices[i].co).length < 1e-5
+            assert tuple(rig.pose.bones[root].scale) == (1., 1., 1.)
+        for _ in range(180):
+            preview.tick(1)
+        assert max(abs((b-a).length / l - 1.) for a, b, l in zip(state.positions, state.positions[1:], lengths)) < .002
+        assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
+        skin = hair.evaluated_get(layer.depsgraph)
+        assert max((v.co-w.co).length for v, w in zip(skin.data.vertices, hair.data.vertices)) < 1e-5
+
+
 def verify_chain_stability(cfg):
     # Same reach, motion, material and timestep. Only the subdivision count changes.
     gravity = Vector((0, 0, -9.81))
@@ -1188,3 +1240,4 @@ if __name__ == "__main__":
             verify_scene_and_capsule_collision()
             verify_isolated_fk_publication()
             verify_lateral_constraints()
+            verify_axial_elasticity()

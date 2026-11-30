@@ -25,7 +25,7 @@ constexpr double eps = 1e-7;
 
 struct Link {
   Vec rest, axis, bend_axis, direction;
-  double length, rest_angle, relaxation, decay, diagonal, impulse;
+  double length, rest_length, rest_angle, relaxation, decay, diagonal, impulse;
 };
 
 Vec unit_or(const Vec &v, const Vec &fallback)
@@ -140,6 +140,7 @@ struct Strand {
   int n;
   const double *params;
   double gravity_z, dt, previous_dt;
+  double min_ratio, max_ratio;
   std::vector<Vec> x, old, prev;
   std::vector<Link> links;
   Vec anchor, displacement;
@@ -151,12 +152,16 @@ struct Strand {
          double gravity_z,
          int passes,
          double dt,
-         double previous_dt)
+         double previous_dt,
+         double min_ratio,
+         double max_ratio)
       : n(n),
         params(params),
         gravity_z(gravity_z),
         dt(dt),
         previous_dt(previous_dt),
+        min_ratio(min_ratio),
+        max_ratio(max_ratio),
         x(n),
         old(n),
         prev(n),
@@ -171,7 +176,7 @@ struct Strand {
       Link &l = links[j];
       const double *v = params + 5 * (j - 1);
       l.rest = ReadVec(pose + 3 * j) - ReadVec(pose + 3 * (j - 1));
-      l.length = l.rest.norm();
+      l.rest_length = l.length = l.rest.norm();
       l.axis = unit_or(l.rest, Vec::Zero());
       l.decay = std::exp(-v[2] * dt);
       l.relaxation = 1. - std::pow(1. - v[1], dt * 60. / passes);
@@ -192,6 +197,19 @@ struct Strand {
       acceleration.z() += gravity_z;
       x[j] = old[j] + (old[j] - prev[j]) * (l.decay * (first ? dt / previous_dt : 1.)) +
              acceleration * (dt * dt);
+    }
+    if (min_ratio != 1. || max_ratio != 1.) {
+      const double omega_dt = 25.132741228718345 * dt; /* 2 pi * 4 Hz. */
+      const double damping_dt = 1.4 * omega_dt;
+      for (int j = 1; j < n; j++) {
+        Link &l = links[j];
+        const double length = l.rest_length;
+        const double error = (x[j] - x[j - 1]).norm() - length +
+                             damping_dt * ((old[j] - old[j - 1]).norm() - length);
+        l.length = std::clamp(length + error / (1. + damping_dt + omega_dt * omega_dt),
+                              length * min_ratio,
+                              length * max_ratio);
+      }
     }
   }
   void sweep(int pass)
@@ -296,7 +314,7 @@ void solve(Strand *strands,
 }
 }  // namespace
 
-XBONE_EXPORT void xbone_chain_step_v2(const int n,
+XBONE_EXPORT void xbone_chain_step_v3(const int n,
                                       const double *pose,
                                       double *current,
                                       double *previous,
@@ -309,14 +327,26 @@ XBONE_EXPORT void xbone_chain_step_v2(const int n,
                                       const int passes,
                                       const double dt,
                                       const double previous_dt,
-                                      const int frames)
+                                      const int frames,
+                                      const double min_ratio,
+                                      const double max_ratio)
 {
-  Strand chain(n, pose, current, previous, params, gravity_z, passes, dt, previous_dt);
+  Strand chain(n,
+               pose,
+               current,
+               previous,
+               params,
+               gravity_z,
+               passes,
+               dt,
+               previous_dt,
+               min_ratio,
+               max_ratio);
   solve(&chain, 1, previous_capsules, capsules, count, substeps, passes, frames, {}, 0.);
   chain.write(current, previous);
 }
 
-XBONE_EXPORT int xbone_lateral_step_v1(int chains,
+XBONE_EXPORT int xbone_lateral_step_v2(int chains,
                                        int particles,
                                        const int *offsets,
                                        const double *pose,
@@ -351,10 +381,12 @@ XBONE_EXPORT int xbone_lateral_step_v1(int chains,
                          current + begin * 3,
                          previous + begin * 3,
                          params + (begin + 1) * 5,
-                         meta[c * 2],
+                         meta[c * 4],
                          passes,
                          dt,
-                         meta[c * 2 + 1]);
+                         meta[c * 4 + 1],
+                         meta[c * 4 + 2],
+                         meta[c * 4 + 3]);
   }
   std::vector<LateralEdge> edges;
   edges.reserve(edges_num);

@@ -119,11 +119,6 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 /scripts/presets/workspaces/sdf_paint.blend -filter -diff -merge -text
 /scripts/presets/workspaces/rigging.blend -filter -diff -merge -text
 
-# Ship the portable soft-body examples directly in this fork.
-/examples/soft_body/**/*.blend -filter -diff -merge -text
-/examples/soft_body/*.blend -filter -diff -merge -text
-/examples/soft_body/Slime-Corner-Lift.gif -filter -diff -merge -text
-
 # Ship the xtoon node asset and studio light directly in this public fork.
 /assets/nodes/gf_toon.blend -filter -diff -merge -text
 /release/datafiles/studiolights/world/gf_toon.exr -filter -diff -merge -text

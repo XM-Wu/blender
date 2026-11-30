@@ -21,12 +21,12 @@ def _library():
 
 @lru_cache(maxsize=1)
 def chain_kernel():
-    fn = getattr(_library(), 'xbone_chain_step_v2', None)
+    fn = getattr(_library(), 'xbone_chain_step_v3', None)
     if fn is None:
         return None
     array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
     fn.argtypes = [ct.c_int, array, array, array, array, array, array, ct.c_int, ct.c_double,
-                   ct.c_int, ct.c_int, ct.c_double, ct.c_double, ct.c_int]
+                   ct.c_int, ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_double, ct.c_double]
     fn.restype = None
     return fn
 
@@ -37,7 +37,7 @@ def pack_capsules(colliders):
 
 @lru_cache(maxsize=1)
 def lateral_kernel():
-    fn = getattr(_library(), 'xbone_lateral_step_v1', None)
+    fn = getattr(_library(), 'xbone_lateral_step_v2', None)
     if fn:
         array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
         offsets = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags='C_CONTIGUOUS')
@@ -55,7 +55,7 @@ def advance_lateral(inputs, edges, rest, factor, substeps, passes, dt, frames):
     x = np.concatenate([np.asarray(s.chain.positions, dtype=np.float64) for s in inputs])
     prev = np.concatenate([np.asarray(s.chain.previous, dtype=np.float64) for s in inputs])
     params = np.asarray([v if v is not None else (0.,) * 5 for s in inputs for v in s.values], dtype=np.float64)
-    meta = np.asarray([(s.gravity.z, s.chain.previous_dt) for s in inputs], dtype=np.float64)
+    meta = np.asarray([(s.gravity.z, s.chain.previous_dt, *(s.elastic or (1., 1.))) for s in inputs], dtype=np.float64)
     caps = inputs[0].packed
     old = inputs[0].prior_packed
     if (any(len(s.pose) != len(s.chain.positions) or len(s.pose) != len(s.chain.previous) or
@@ -74,7 +74,7 @@ def advance_lateral(inputs, edges, rest, factor, substeps, passes, dt, frames):
         s.chain.previous_dt = dt
 
 
-def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, frames, previous_capsules):
+def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, frames, previous_capsules, elastic=None):
     p, x, prev, params = (np.ascontiguousarray(item, dtype=np.float64)
                           for item in (pose, state.positions, state.previous, values[1:]))
     count = len(p)
@@ -82,7 +82,7 @@ def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, fram
             params.shape != (count - 1, 5) or capsules.shape[1:] != (7,) or previous_capsules.shape != capsules.shape):
         raise ValueError("Invalid XBone chain buffers")
     chain_kernel()(count, p, x, prev, params, previous_capsules, capsules, len(capsules), gravity_z, substeps, passes,
-                   dt, state.previous_dt, frames)
+                   dt, state.previous_dt, frames, *(elastic or (1., 1.)))
     state.positions = [Vector(row) for row in x]
     state.previous = [Vector(row) for row in prev]
     state.previous_dt = dt

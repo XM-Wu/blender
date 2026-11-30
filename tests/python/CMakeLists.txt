@@ -904,6 +904,11 @@ add_blender_test(
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_dynamics.py
 )
 add_blender_test(
+  bl_pose_driver
+  --disable-autoexec --python ${CMAKE_CURRENT_LIST_DIR}/bl_pose_driver.py
+)
+set_tests_properties(bl_pose_driver PROPERTIES LABELS "xblender")
+add_blender_test(
   bl_volumetric_gel
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_volumetric_gel.py
 )

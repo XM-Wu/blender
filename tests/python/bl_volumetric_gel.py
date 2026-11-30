@@ -41,6 +41,44 @@ def material_test():
         np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.)
 
 
+def press_and_bulge_test():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.use_gravity = False
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=.5, location=(0, 0, .5))
+    ball = bpy.context.object
+    bpy.ops.object.volumetric_gel_edit(action='ADD')
+    cfg = ball.volumetric_gel
+    cfg.ground_mode, cfg.floor, cfg.friction, cfg.resolution = 'ON', 0., .3, '2'
+    bpy.ops.mesh.primitive_plane_add(size=3, location=(0, 0, 1.02))
+    lid = bpy.context.object
+    lid.modifiers.new("Press", 'COLLISION')
+    lid.rotation_euler.x = math.pi
+    lid.collision.thickness_outer, lid.collision.use_culling = .002, False
+
+    def press(target):
+        lid.location.z = 1.02
+        bpy.context.view_layer.update()
+        cfg.volume_retention = target
+        sim = gel_ui.Simulation(bpy.context, ball, cfg)
+        for tick in range(1, 101):
+            lid.location.z = (1.02 - .72 * min(tick / 55, 1.) if tick <= 80 else
+                              .30 + .72 * (tick - 80) / 20)
+            bpy.context.view_layer.update()
+            surface = sim.source + sim.step(bpy.context, 1 / 60, interactive=True)
+            if tick == 80:
+                dimensions = np.ptp(surface, axis=0)
+                retained = np.average(sim.gel._volume_ratios(), weights=sim.gel.volume)
+                assert .28 < dimensions[2] < .31
+        assert np.isfinite(surface).all() and sim.gel._volume_ratios().min() > 0
+        return dimensions[:2], retained
+
+    off_width, off_volume = press(0.)
+    width, volume = press(98.)
+    assert (width > 1.42).all() and (width > off_width + .04).all(), (off_width, width)
+    assert volume > .95 and volume > off_volume + .06, (off_volume, volume)
+
+
 def triangle_contact_test():
     from _xblender_gel import triangle_contacts
 
@@ -930,4 +968,5 @@ if __name__ == "__main__":
     hard_rubber_lift_test()
     aggressive_grab_test()
     fast_collider_test()
+    press_and_bulge_test()
     print("PASS volumetric gel material, contact, bake, live clock, grab, presets and reload")

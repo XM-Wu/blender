@@ -1218,8 +1218,9 @@ enum eSpace_Type : char {
   SPACE_WEIGHT_LAYERS = 25,
   SPACE_SELECTOR = 26,
   SPACE_RIGGING = 27,
+  SPACE_POSE_DRIVER = 28,
 
-#define SPACE_TYPE_NUM (SPACE_RIGGING + 1)
+#define SPACE_TYPE_NUM (SPACE_POSE_DRIVER + 1)
 };
 
 /* use for function args */

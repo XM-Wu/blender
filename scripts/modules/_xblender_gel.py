@@ -125,6 +125,8 @@ class Gel:
         self.surface_mask[self.surface] = True
         self.contact_faces = np.empty((0, 3), dtype=np.int32) if surface is None else surface
         self.rest = self.x.copy()
+        self.volume_retention = 0.
+        self.volume_shell = None
 
         # The altitude opposite vertex i is 1 / |grad N_i|. Bound the explicit
         # timestep by the smallest altitude and the longitudinal wave speed.
@@ -267,11 +269,14 @@ class Gel:
             field += adjustment / count
         return True
 
-    def _project_contacts(self, floor, incline, ends, tool_v, radius):
+    def _project_contacts(self, floor, incline, ends, tool_v, radius, *, record_normals=False):
         self._project_analytic_contacts(floor, incline, ends, tool_v, radius)
         if self.mesh_phase is not None:
             start, t0, t1, seconds = self.mesh_phase
+            before = self.x.copy() if record_normals else None
             self.mesh_contacts.project(start, self.x, self.v, ~self.pinned, t0, t1, seconds, self.friction)
+            if record_normals:
+                return self.x - before
 
     def _project_analytic_contacts(self, floor, incline, ends, tool_v, radius):
         if self.kernels:
@@ -304,6 +309,70 @@ class Gel:
         if self.kernels:
             return self.kernels.volume_ratios()
         return self._signed_six_volumes(self.x[self.tets]) / (6 * self.volume)
+
+    def _prepare_volume_shell(self):
+        # Cancel the interior tet faces. Each disconnected solid retains its own volume.
+        tets = self.tets
+        faces = tets[:, ((1, 2, 3), (0, 3, 2), (0, 1, 3), (0, 2, 1))].copy()
+        faces[self.orientation < 0] = faces[self.orientation < 0, :, ::-1]
+        faces = faces.reshape(-1, 3)
+        _, first, counts = np.unique(np.sort(faces, axis=1), axis=0, return_index=True, return_counts=True)
+        boundary = faces[first[counts == 1]]
+        labels = np.arange(len(self.x))
+        while True:
+            old = labels.copy()
+            np.minimum.at(labels, tets.ravel(), np.repeat(old[tets].min(axis=1), 4))
+            labels = labels[labels]
+            if np.array_equal(labels, old):
+                break
+        origins, parts = np.unique(labels, return_inverse=True)
+        rest = np.bincount(parts[tets[:, 0]], weights=self.volume, minlength=len(origins))
+        self.volume_shell = boundary, parts, origins, rest
+
+    def _retain_volume(self, dt, floor, incline, ends, radius, mesh_normals):
+        if not self.volume_retention:
+            return False
+        if self.volume_shell is None:
+            self._prepare_volume_shell()
+        faces, parts, origins, rest = self.volume_shell
+        a, b, c = self.x[faces].transpose(1, 0, 2)
+        area = np.cross(b - a, c - a) / 6.
+        owners = parts[faces[:, 0]]
+        volume = np.bincount(owners, weights=np.einsum('ij,ij->i', a - self.x[origins[owners]], area),
+                             minlength=len(rest))
+        deficit = np.maximum(self.volume_retention * rest - volume, 0.)
+        if not np.any(deficit > rest * 1e-6):
+            return False
+        grad = np.column_stack([np.bincount(faces.ravel(), weights=np.repeat(axis, 3), minlength=len(self.x))
+                                for axis in area.T])
+        direction = grad * self.inverse_mass[:, None]
+        tolerance = self.min_altitude * 1e-6
+        touching = self.x[:, 2] < floor + tolerance
+        direction[touching, 2] = np.maximum(direction[touching, 2], 0.)
+        if incline is not None:
+            n, offset = incline
+            mask = self.x @ n <= offset + tolerance
+            direction[mask] -= np.minimum(direction[mask] @ n, 0.)[:, None] * n
+        if ends is not None:
+            _, normals, distances = contact(self.x, *ends)
+            mask = self.surface_mask & (distances <= radius + tolerance)
+            inward = np.minimum(np.einsum('ij,ij->i', direction[mask], normals[mask]), 0.)
+            direction[mask] -= inward[:, None] * normals[mask]
+        if mesh_normals is not None:
+            length2 = np.einsum('ij,ij->i', mesh_normals, mesh_normals)
+            inward = np.minimum(np.einsum('ij,ij->i', direction, mesh_normals), 0.)
+            direction -= np.divide(inward, length2, out=np.zeros_like(inward),
+                                   where=length2 > 1e-24)[:, None] * mesh_normals
+        denom = np.bincount(parts, weights=np.einsum('ij,ij->i', grad, direction))
+        gain = np.divide(deficit, denom, out=np.zeros_like(deficit), where=denom > 1e-30)
+        # Bound each projection so a deep press or a mostly pinned patch cannot invert its shell.
+        biggest = np.zeros_like(deficit)
+        np.maximum.at(biggest, parts, np.linalg.norm(direction, axis=1))
+        gain = np.minimum(gain, .1 * self.min_altitude / np.maximum(biggest, 1e-30))
+        correction = direction * gain[parts, None]
+        self.x += correction
+        self.v += correction / dt
+        return bool(gain.any())
 
     def _contact_depth(self, ends, radius):
         if self.kernels:
@@ -519,7 +588,11 @@ class Gel:
                 self.v[self.pinned] = 0.
             self._limit_compression()
             ends = previous + (current - previous) * ((i + 1) / steps) if current is not None else None
-            self._project_contacts(floor, incline, ends, tool_v, radius)
+            mesh_normals = self._project_contacts(floor, incline, ends, tool_v, radius,
+                                                  record_normals=bool(self.volume_retention))
+            if self._retain_volume(dt, floor, incline, ends, radius, mesh_normals):
+                self._limit_compression(.12, floor, incline, ends, radius)
+                self._project_contacts(floor, incline, ends, tool_v, radius)
             if interactive:
                 # Contact projection follows the elastic integration and can
                 # compress a one-node grab again. Reconcile both constraints.

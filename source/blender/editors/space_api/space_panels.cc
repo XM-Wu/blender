@@ -83,4 +83,9 @@ void ED_spacetype_rigging()
   register_panel_space<SPACE_RIGGING>("Rigging");
 }
 
+void ED_spacetype_pose_driver()
+{
+  register_panel_space<SPACE_POSE_DRIVER>("Pose Driver");
+}
+
 }  // namespace blender

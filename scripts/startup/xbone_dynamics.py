@@ -74,6 +74,11 @@ class _ChainParameters:
     tip_angle: FloatProperty(name="Tip Swing Limit", subtype='ANGLE', default=math.radians(85), min=0, max=math.pi)
     tip_stiffness: FloatProperty(name="Tip Stiffness Factor", default=0.4, min=0, max=2)
     radius: FloatProperty(name="Bone Radius", subtype='DISTANCE', default=0.025, min=0)
+    use_axial_elasticity: BoolProperty(name="Longitudinal Elasticity", default=False)
+    max_stretch: FloatProperty(name="Maximum Stretch", subtype='PERCENTAGE', default=15., min=0., max=100.,
+                               description="Maximum extension as a percentage of the animated link length")
+    max_compression: FloatProperty(name="Maximum Compression", subtype='PERCENTAGE', default=10., min=0., max=95.,
+                                   description="Maximum shortening as a percentage of the animated link length")
 
 
 CHAIN_FIELDS = (
@@ -82,6 +87,8 @@ CHAIN_FIELDS = (
     ('damping', "Damping", ""), ('root_angle', "Root Swing Limit", ""),
     ('tip_angle', "Tip Swing Limit", ""), ('radius', "Bone Radius", ""),
     ('depth_curves', "Depth Curves", ""),
+    ('use_axial_elasticity', "Longitudinal Elasticity", ""), ('max_stretch', "Maximum Stretch", ""),
+    ('max_compression', "Maximum Compression", ""),
 )
 
 
@@ -158,6 +165,15 @@ def chain_group(chain):
 
 def parameter_owner(chain, field):
     return chain if field in chain.overrides else chain_group(chain) or chain
+
+
+def axial_limits(chain):
+    if parameter_owner(chain, 'use_axial_elasticity').use_axial_elasticity:
+        stretch = parameter_owner(chain, 'max_stretch').max_stretch
+        compression = parameter_owner(chain, 'max_compression').max_compression
+        if stretch or compression:
+            return 1. - .01 * compression, 1. + .01 * stretch
+    return None
 
 
 def copy_parameter(src, dst, field):
@@ -470,6 +486,26 @@ def joint_rotation(source, target):
     return Matrix((u @ vt).T).to_quaternion()
 
 
+def elastic_basis(authored, turn, source, solved):
+    """Stretch in the span of the outgoing joint offsets, preserving perpendicular thickness."""
+    denom = sum(v.length_squared for v in source)
+    if denom <= EPS**2:
+        return turn.to_matrix() @ authored
+    ratio = math.sqrt(sum(v.length_squared for v in solved) / denom)
+    axes = []
+    for vector in source:
+        v = vector.copy()
+        for axis in axes:
+            v -= axis * v.dot(axis)
+        if v.length > max(EPS, vector.length * 1e-5):
+            axes.append(v.normalized())
+    stretched = authored.copy()
+    for i, col in enumerate(authored.col):
+        for axis in axes:
+            stretched.col[i] += axis * ((ratio - 1.) * axis.dot(col))
+    return turn.to_matrix() @ stretched
+
+
 class ChainInput(NamedTuple):
     chain: object
     matrices: list
@@ -480,6 +516,7 @@ class ChainInput(NamedTuple):
     prior: object
     packed: object
     prior_packed: object
+    elastic: object = None
 
 
 def step_count(lengths, gravity, frame_dt):
@@ -539,27 +576,30 @@ class ChainState:
                          for j, x in enumerate(self.fractions, 1)]
 
     def advance(self, pose, cfg, gravity, colliders, space=None, values=None, meshes=(), phase=(0., 1.),
-                packed_capsules=None, frame_dt=STEP, repeats=1, previous_colliders=None, previous_packed=None):
+                packed_capsules=None, frame_dt=STEP, repeats=1, previous_colliders=None, previous_packed=None,
+                elastic=None):
         rest = [Vector()] + [pose[j] - pose[p] for j, p in enumerate(self.parents[1:], 1)]
         lengths = [v.length for v in rest]
         substeps = step_count(lengths, gravity, frame_dt)
         dt = frame_dt / substeps
         if values is None:
             values = self.segment_values(cfg)
+        if elastic is None:
+            elastic = axial_limits(cfg)
         # Spread the nominal step's constraint work and bend relaxation across substeps.
         passes = max(1, math.ceil(8 * frame_dt / (STEP * substeps)))
         if packed_capsules is not None and self.is_linear and not meshes:
             if previous_packed is None and previous_colliders is not None:
                 previous_packed = native.pack_capsules(previous_colliders)
             native.advance(self, pose, values, packed_capsules, gravity.z, substeps, passes, dt, repeats,
-                           packed_capsules if previous_packed is None else previous_packed)
+                           packed_capsules if previous_packed is None else previous_packed, elastic)
             return
         for _ in self.constraint_sweeps(pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                                        space, meshes, phase, dt, substeps, passes, repeats):
+                                        space, meshes, phase, dt, substeps, passes, repeats, elastic):
             pass
 
     def constraint_sweeps(self, pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                          space, meshes, phase, dt, substeps, passes, repeats):
+                          space, meshes, phase, dt, substeps, passes, repeats, elastic=None):
         axes = [v.normalized() for v in rest]
         normals = [axes[p].cross(axes[j]) for j, p in enumerate(self.parents)]
         angles = [math.atan2(normals[j].length, axes[p].dot(axes[j])) for j, p in enumerate(self.parents)]
@@ -568,6 +608,10 @@ class ChainState:
         decay = [0.] + [math.exp(-v[2] * dt) for v in values[1:]]
         start = self.positions[0]
         total_steps = repeats * substeps
+        # Implicit damped axial spring around the authored length. Unlike a
+        # free interval constraint, unloaded links return to their input pose length.
+        omega_dt = math.tau * 4. * dt
+        damping_dt = 1.4 * omega_dt
         for k in range(1, total_steps + 1):
             fraction = k / total_steps
             anchor = pose[0].copy() if k == total_steps else start.lerp(pose[0], fraction)
@@ -581,17 +625,36 @@ class ChainState:
                 parent = anchor if p == 0 else old[p]
                 acceleration = gravity + values[j][0] * (parent + rest[j] - old[j])
                 predicted.append(old[j] + displacement + acceleration * dt**2)
+            targets = lengths
+            fit_rest = rest
+            if elastic:
+                targets = list(lengths)
+                for j, p in enumerate(self.parents[1:], 1):
+                    length = lengths[j]
+                    error = ((predicted[j] - predicted[p]).length - length +
+                             damping_dt * ((old[j] - old[p]).length - length))
+                    free_length = length + error / (1. + damping_dt + omega_dt**2)
+                    targets[j] = max(length * elastic[0], min(length * elastic[1], free_length))
+                for kids in self.children:
+                    if len(kids) > 1:
+                        # A fork keeps its angles and uses one axial ratio across its span.
+                        denom = sum(lengths[j]**2 for j in kids)
+                        ratio = sum(targets[j]*lengths[j] for j in kids) / denom if denom > EPS**2 else 1.
+                        for j in kids:
+                            targets[j] = lengths[j] * ratio
+                fit_rest = [axis * length for axis, length in zip(axes, targets)]
             for sweep in range(passes):
-                self._constraint_sweep(predicted, lengths, axes, angles, normals, limits, relaxation, sweep)
+                self._constraint_sweep(predicted, targets, axes, angles, normals, limits, relaxation, sweep)
                 # Peers can project horizontal distances before the next sweep;
                 # collision and the realizable bone rotations are fitted last.
                 yield predicted
             planes = None
             if meshes:
                 t0 = phase[0] + phase[1] * (k - 1) / total_steps
-                planes = collision.mesh_contact_planes(meshes, old, predicted, self.parents, lengths, values,
+                planes = collision.mesh_contact_planes(meshes, old, predicted, self.parents, targets, values,
                                                        t0, t0 + phase[1] / total_steps, dt * total_steps / phase[1])
-            self._fit_pose(predicted, rest, lengths, axes, limits, space, contacts, values, planes)
+            self._fit_pose(predicted, fit_rest, targets, axes, limits, None if elastic else space,
+                           contacts, values, planes)
             self.previous, self.positions = old, predicted
             self.previous_dt = dt
 
@@ -702,7 +765,7 @@ def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, ste
     vectors = [Vector(row) for row in targets]
     distances = [v.length for v in vectors]
     solvers = [s.chain.constraint_sweeps(s.pose, edges, sizes, s.gravity, s.values, s.colliders,
-                                         s.prior, space, meshes, phase, dt, substeps, passes, steps)
+                                         s.prior, space, meshes, phase, dt, substeps, passes, steps, s.elastic)
                for s, edges, sizes in zip(inputs, rest, lengths)]
     for _ in range(steps * substeps):
         for sweep in range(passes):
@@ -935,7 +998,7 @@ class Preview:
                 packed_targets = native.pack_capsules(targets)
             pending[index] = ChainInput(chain, matrices, pose, parameters[index] if parameters else None,
                                         gravity, targets, None if snap else prior, packed_targets,
-                                        None if snap else prior_packed)
+                                        None if snap else prior_packed, axial_limits(settings))
             if index in self.stage_ends:
                 self._solve_stage(pending, (linear, inverse), meshes, phase, frame_dt, steps, cfg, depth, samples)
                 pending.clear()
@@ -955,16 +1018,25 @@ class Preview:
             c = s.chain
             if steps and index not in coupled:
                 c.advance(s.pose, cfg.chains[index], s.gravity, s.colliders, space, s.values, meshes, phase,
-                          s.packed, frame_dt, steps, s.prior, s.prior_packed)
+                          s.packed, frame_dt, steps, s.prior, s.prior_packed, s.elastic)
             c.anchor = s.pose[0].copy()
             if cfg.show_bone_colliders:
                 self.overlay_links.extend((c.positions[p], c.positions[j], s.values[j][4])
                                           for j, p in enumerate(c.parents[1:], 1) if s.values[j][4] > 0)
             for i, (name, _) in zip(c.drivers, c.outputs):
                 kids = c.children[i]
-                src = [space[1] @ (s.pose[j] - s.pose[i]) for j in kids]
-                dst = [space[1] @ (c.positions[j] - c.positions[i]) for j in kids]
-                samples[name] = [float(depth), *(joint_rotation(src, dst) @ s.matrices[i].to_quaternion())]
+                if s.elastic:
+                    src = [s.pose[j] - s.pose[i] for j in kids]
+                    dst = [c.positions[j] - c.positions[i] for j in kids]
+                    authored = space[0] @ s.matrices[i].to_3x3()
+                    basis = space[1] @ elastic_basis(authored, joint_rotation(src, dst), src, dst)
+                    head = s.matrices[0].translation + space[1] @ (c.positions[i] - c.positions[0])
+                    samples[name] = [float(depth), *(v for row in range(3) for v in (*basis[row], head[row]))]
+                else:
+                    src = [space[1] @ (s.pose[j] - s.pose[i]) for j in kids]
+                    dst = [space[1] @ (c.positions[j] - c.positions[i]) for j in kids]
+                    turn = joint_rotation(src, dst)
+                    samples[name] = [float(depth), *(turn @ s.matrices[i].to_quaternion())]
 
     def close(self):
         if self.wake_timer is not None:
@@ -1415,8 +1487,7 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
             cfg.chains.remove(len(cfg.chains) - 1)
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        for field in ('use_custom_gravity', 'gravity', 'stiffness', 'bend_stiffness', 'damping',
-                      'root_angle', 'tip_angle', 'tip_stiffness', 'radius', 'curve_parameter'):
+        for field in ('use_custom_gravity', 'curve_parameter', *(key for key, _, _ in CHAIN_FIELDS if key != 'depth_curves')):
             setattr(dst, field, getattr(src, field))
         dst.tuning_joint = pairs.get(src.tuning_joint, "")
         if src.depth_curves:
@@ -1537,6 +1608,10 @@ def draw_parameters(layout, owner, group=None):
     for field, _, _ in CHAIN_FIELDS:
         if field == 'depth_curves':
             continue
+        if field in {'max_stretch', 'max_compression'}:
+            switch = parameter_owner(owner, 'use_axial_elasticity') if group else owner
+            if not switch.use_axial_elasticity:
+                continue
         row = layout.row(align=True)
         target = owner
         if group:

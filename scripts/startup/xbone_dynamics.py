@@ -110,13 +110,17 @@ def chain_state(rig, cfg):
         if bone.parent:
             children.setdefault(bone.parent.name, []).append(bone.name)
     names, parents = [], []
+    # A nested chain owns the outgoing links at its root. Its attachment
+    # remains a terminal particle in the parent chain.
+    roots = {chain.root for chain in rig.xbone_dynamics.chains}
     stack = [(root.name, -1)]
     while stack:
         name, parent = stack.pop()
         index = len(names)
         names.append(name)
         parents.append(parent)
-        stack.extend((child, index) for child in reversed(children.get(name, ())))
+        if parent == -1 or name not in roots:
+            stack.extend((child, index) for child in reversed(children.get(name, ())))
     if len(names) < 2:
         raise ValueError("The root needs at least one child joint")
     return ChainState(names, parents)
@@ -455,15 +459,21 @@ class Preview:
         if not cfg.chains:
             raise ValueError("Add a bone chain before starting the simulation")
         self.chains = [chain_state(rig, chain) for chain in cfg.chains]
-        occupied = set()
-        for chain in self.chains:
-            if occupied.intersection(chain.names):
-                raise ValueError("Bone chains cannot share bones")
-            occupied.update(chain.names)
-        moving = {chain.names[i] for chain in self.chains for i in chain.drivers}
-        for chain in self.chains:
-            if any(b.name in moving for b in rig.pose.bones[chain.names[0]].parent_recursive):
-                raise ValueError("A chain anchor cannot be driven by another dynamic chain")
+        moving = {}
+        for index, chain in enumerate(self.chains):
+            for i in chain.drivers:
+                name = chain.names[i]
+                if name in moving:
+                    raise ValueError(f"Two chains would drive the same bone: {name}")
+                moving[name] = index
+        # Group independent chains in one evaluation pass, regardless of list order.
+        depths = [0] * len(self.chains)
+        ancestors = [rig.pose.bones[c.names[0]].parent_recursive for c in self.chains]
+        for i in sorted(range(len(depths)), key=lambda i: len(ancestors[i])):
+            depths[i] = max((depths[moving[b.name]] + 1 for b in ancestors[i] if b.name in moving),
+                            default=0)
+        self.depths = depths
+        self.order = sorted(range(len(depths)), key=depths.__getitem__)
         for col in cfg.colliders:
             for name in ([col.bone, col.end] if col.shape == 'CAPSULE' else [col.bone]):
                 bone = rig.pose.bones.get(name)
@@ -476,8 +486,9 @@ class Preview:
         # one private input ID, tagging only its evaluation when publishing a sample.
         self.state = bpy.data.objects.new("XBone Preview State", None)
         self.state[TARGET_TAG] = True
-        self.state["enabled"] = 0.0
-        for chain in self.chains:
+        for chain, depth in zip(self.chains, self.depths):
+            enabled = f"enabled_{depth}"
+            self.state[enabled] = 0.0
             for i in chain.drivers:
                 name = chain.names[i]
                 # Unlinked targets are evaluated through the constraint relation.
@@ -491,7 +502,7 @@ class Preview:
                 con.target = target
                 con.owner_space = 'POSE'
                 self.state[slot] = [1.0, 0.0, 0.0, 0.0]
-                self.influence_drivers.append(preview_driver(con, "influence", -1, self.state, '["enabled"]'))
+                self.influence_drivers.append(preview_driver(con, "influence", -1, self.state, f'["{enabled}"]'))
                 for axis in range(4):
                     preview_driver(target, "rotation_quaternion", axis, self.state, f'["{slot}"][{axis}]')
 
@@ -499,7 +510,12 @@ class Preview:
         rig = self.rig
         if rig.mode == 'EDIT' or self.layer.objects.get(rig.name) != rig:
             raise ValueError("The armature is no longer available for preview")
-        self.state["enabled"] = 0.0
+        if steps > 1 and self.depths[self.order[-1]]:
+            for _ in range(steps):
+                self.tick(1)
+            return
+        for depth in set(self.depths):
+            self.state[f"enabled_{depth}"] = 0.0
         publish_sample(self.state, self.layer, redraw=False)
         evaluated = rig.evaluated_get(self.layer.depsgraph)
         world = evaluated.matrix_world.copy()
@@ -511,7 +527,14 @@ class Preview:
                       c.radius) for c in cfg.colliders]
         jumped = abs(self.scene.frame_current - self.frame) > 1
         self.frame = self.scene.frame_current
-        for chain, settings in zip(self.chains, cfg.chains):
+        depth = 0
+        for index in self.order:
+            if self.depths[index] != depth:
+                self.state[f"enabled_{depth}"] = 1.0
+                publish_sample(self.state, self.layer, redraw=False)
+                bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
+                depth = self.depths[index]
+            chain, settings = self.chains[index], cfg.chains[index]
             pose = [world @ bones[n].head for n in chain.names]
             reach = sum((pose[j] - pose[p]).length for j, p in enumerate(chain.parents[1:], 1))
             if not chain.positions or jumped or (pose[0] - chain.anchor).length > max(2 * reach, EPS):
@@ -526,7 +549,7 @@ class Preview:
                 src = [inverse @ (pose[j] - pose[i]) for j in kids]
                 dst = [inverse @ (chain.positions[j] - chain.positions[i]) for j in kids]
                 self.state[slot] = list(joint_rotation(src, dst) @ bones[name].matrix.to_quaternion())
-        self.state["enabled"] = 1.0
+        self.state[f"enabled_{depth}"] = 1.0
         publish_sample(self.state, self.layer)
 
     def close(self):
@@ -759,6 +782,79 @@ class XBD_OT_chain_preset(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def mirrored_joints(rig, state):
+    from xbone_rigging.guide_symmetry import counterpart
+
+    bones = rig.data.bones
+    pairs = {}
+    for i, name in enumerate(state.names):
+        src = bones[name]
+        parent = bones[pairs[state.names[state.parents[i]]]] if i else None
+        flipped = counterpart(name, 'L') or counterpart(name, 'R') or bpy.utils.flip_name(name)
+        dst = bones.get(flipped) if flipped != name else None
+        if dst is None:
+            # Guide extrusion can give the two sides unrelated numbered joint names.
+            reflected = src.head_local.copy()
+            reflected.x *= -1
+            candidates = parent.children if parent else bones
+            matches = [b for b in candidates if b != src and b.use_deform == src.use_deform
+                       and (b.head_local - reflected).length < 1e-5]
+            dst = matches[0] if len(matches) == 1 else None
+        if dst is None or (parent and dst.parent != parent) or dst.name in pairs.values():
+            raise ValueError(f"No unique matching joint on the opposite side for {name}")
+        pairs[name] = dst.name
+    return pairs
+
+
+class XBD_OT_mirror_chain(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_mirror_chain"
+    bl_label = "Mirror Chain"
+    bl_description = "Add the opposite bone chain with a copy of its settings and joint overrides"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _session is None and XBD_OT_chain_preset.poll(context)
+
+    def execute(self, context):
+        rig = context.object
+        cfg = rig.xbone_dynamics
+        src = cfg.chains[cfg.chain_index]
+        try:
+            pairs = mirrored_joints(rig, chain_state(rig, src))
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        dst = cfg.chains.add()
+        dst.root = pairs[src.root]
+        dst.tip = pairs.get(src.tip, "")
+        dst.all_descendants = src.all_descendants
+        try:
+            if set(chain_state(rig, dst).names) != set(pairs.values()):
+                raise ValueError("The opposite subtree has different branches")
+            Preview(rig, context.scene, context.view_layer)
+        except ValueError as exc:
+            cfg.chains.remove(len(cfg.chains) - 1)
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        for field in ('use_custom_gravity', 'gravity', 'stiffness', 'bend_stiffness', 'damping',
+                      'root_angle', 'tip_angle', 'tip_stiffness', 'radius', 'curve_parameter'):
+            setattr(dst, field, getattr(src, field))
+        dst.tuning_joint = pairs.get(src.tuning_joint, "")
+        if src.depth_curves:
+            dst.depth_curves = src.depth_curves.copy()
+        for name, opposite in pairs.items():
+            source, target = rig.pose.bones[name], rig.pose.bones[opposite]
+            target.property_unset("xbone_dynamics_override")
+            if source.is_property_set("xbone_dynamics_override"):
+                for key, _, _ in PARAMETERS:
+                    for field in (key, "use_" + key):
+                        setattr(target.xbone_dynamics_override, field,
+                                getattr(source.xbone_dynamics_override, field))
+        cfg.chain_index = len(cfg.chains) - 1
+        return {'FINISHED'}
+
+
 class XBD_OT_start(bpy.types.Operator):
     bl_idname = "xbone.dynamics_start"
     bl_label = "Start Live Simulation"
@@ -857,6 +953,7 @@ class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
         if chain is None:
             return
         layout.operator_menu_enum(XBD_OT_chain_preset.bl_idname, "preset", text="Presets", icon='PRESET')
+        layout.operator(XBD_OT_mirror_chain.bl_idname, icon='MOD_MIRROR')
         layout.use_property_split = True
         anchors = layout.column()
         anchors.enabled = _session is None
@@ -1070,7 +1167,7 @@ def header_stop(self, context):
 
 
 classes = (XBD_JointOverride, XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
-           XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
+           XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
            XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),

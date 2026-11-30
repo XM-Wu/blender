@@ -597,6 +597,49 @@ def move_gizmo_test():
     bpy.app.timers.register(step, first_interval=.6)
 
 
+def verify_nested_chains():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    edit = rig.data.edit_bones
+    parent = edit.active
+    parent.name = "Chest"
+    for i, name in enumerate(("ChestEnd", "Cloth", "ClothMid", "ClothEnd"), 1):
+        joint = edit.new(name)
+        joint.head = (.1 * i, 0, 0)
+        joint.tail = (.1 * i, .05, 0)
+        joint.parent = parent
+        parent = joint
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    for name, gravity in (("Cloth", 0), ("Chest", 8)):
+        c = cfg.chains.add()
+        c.root, c.all_descendants = name, True
+        c.use_custom_gravity, c.gravity = True, gravity
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        cloth, chest = preview.chains
+        assert chest.names == ["Chest", "ChestEnd", "Cloth"]
+        for _ in range(12):
+            preview.tick(2)
+        assert chest.positions[-1].z < -.005
+        assert (cloth.anchor - chest.positions[-1]).length < 1e-4
+        first = cloth.positions[-1].copy()
+        cfg.chains[0].gravity = 40
+        for _ in range(10):
+            preview.tick(1)
+        assert (cloth.positions[-1] - first).length > .001
+        evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        for name, position in zip(cloth.names, cloth.positions):
+            assert (evaluated.pose.bones[name].head - position).length < 1e-4
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    assert not any(b.constraints for b in rig.pose.bones)
+    print("PASS nested independent cloth and chest chains")
+
+
 if __name__ == "__main__":
     if "--gizmo-test" in sys.argv:
         move_gizmo_test()
@@ -615,3 +658,4 @@ if __name__ == "__main__":
         if "--demo" not in sys.argv:
             verify(rig, hair)
             verify_subtree()
+            verify_nested_chains()

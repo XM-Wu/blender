@@ -12,7 +12,7 @@ from bl_operators import skin_layers as skin
 from bl_operators.skin_layers_tools import mirror_geometry
 
 
-def setup_mesh(geometry=None):
+def setup_mesh(geometry=None, *, layered=True):
     bpy.ops.object.armature_add()
     rig = bpy.context.object
     bpy.ops.object.mode_set(mode='EDIT')
@@ -30,8 +30,50 @@ def setup_mesh(geometry=None):
     rig.select_set(False)
     obj.modifiers.new("Rig", 'ARMATURE').object = rig
     obj.vertex_groups.new(name="Arm.L").add(range(len(mesh.vertices)), 1, 'REPLACE')
-    assert bpy.ops.paint.skin_source() == {'FINISHED'}
+    if layered:
+        assert bpy.ops.paint.skin_source() == {'FINISHED'}
     return obj, rig
+
+
+def check_native_bone_layers():
+    obj, rig = setup_mesh(layered=False)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode='EDIT')
+    for name in ("Spine", "leg_L0_jnt", "leg_R0_jnt", "Solo.R", "Control"):
+        bone = rig.data.edit_bones.new(name)
+        bone.tail = (0, 1, 0)
+        bone.use_deform = name != "Control"
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.objects.active = obj
+    obj.vertex_groups["Arm.L"].remove([0, 1, 2])
+    convert = bpy.ops.paint.skin_convert_native
+    assert convert() == {'CANCELLED'} and not obj.skin_layers.prefix
+
+    native = {"Arm.L": [.8, .2, 0], "Arm.R": [.6, 0, .1], "Spine": [.6, .1, 0],
+              "leg_L0_jnt": [0, .2, 0], "leg_R0_jnt": [0, 0, .3], "Solo.R": [0, 0, .4]}
+    for name, values in {**native, "Control": [1, 1, 1], "Cloth": [1, 1, 1]}.items():
+        group = obj.vertex_groups.get(name) or obj.vertex_groups.new(name=name)
+        for i, value in enumerate(values):
+            group.add([i], value, 'REPLACE')
+    assert convert() == {'FINISHED'}
+    state = obj.skin_layers
+    assert "_skin_source" in obj and not convert.poll()
+    assert len(state.layers) == 4
+    for names in (("Arm.L", "Arm.R"), ("Spine",), ("leg_L0_jnt", "leg_R0_jnt"), ("Solo.R",)):
+        layer = state.layers[" / ".join(names)]
+        assert skin.used_channels(obj, layer) == {obj.vertex_groups[name].skin_channel for name in names}
+        for name in names:
+            channel = str(obj.vertex_groups[name].skin_channel)
+            np.testing.assert_allclose(skin.read_values(obj.data, skin.layer_key(state, layer) + "_" + channel),
+                                       native[name])
+            np.testing.assert_allclose(skin.read_values(obj.data, state.prefix + "_r" + channel),
+                                       native[name] / np.maximum(1, np.sum(list(native.values()), axis=0)), atol=1e-6)
+    assert bpy.ops.paint.skin_toggle_influence(bone='Spine') == {'FINISHED'}
+    bpy.ops.paint.skin_source(layered=False)
+    obj.vertex_groups['Spine'].add([1], .4, 'REPLACE')
+    assert convert() == {'FINISHED'} and len(state.layers) == 4 and "_skin_muted" not in obj
+    np.testing.assert_allclose(skin.read_values(obj.data, state.prefix + "_r" + str(obj.vertex_groups['Spine'].skin_channel)),
+                               [.3, .4, 0], atol=1e-6)
 
 
 def run():
@@ -526,3 +568,4 @@ if __name__ == "__main__":
     check_ng_group_file()
     check_cross_seam_mirroring()
     check_layer_drag()
+    check_native_bone_layers()

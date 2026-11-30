@@ -16,7 +16,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
 from . import skin_layers as skin
-from .skin_layers_tools import group_for_bone
+from .skin_layers_tools import group_for_bone, mirrored_bone
 
 
 def maya_points(points, matrix, unit):
@@ -279,7 +279,7 @@ def layer_path(state, layer):
     return tuple(reversed(path))
 
 
-def append_layers(context, obj, plan, *, replace=False):
+def append_layers(context, obj, plan, *, replace=False, reset_mutes=False):
     mod = check_binding(obj)
     state, mesh = obj.skin_layers, obj.data
     if not obj.is_editable or not mesh.is_editable or obj.mode == 'EDIT':
@@ -297,6 +297,9 @@ def append_layers(context, obj, plan, *, replace=False):
     replace = bool(old_prefix and (replace or skin.topology_error(obj)))
     previous_path = layer_path(state, skin.current_layer(state)) if replace else None
     try:
+        if reset_mutes and "_skin_muted" in previous:
+            previous["_skin_muted"] = dict(obj["_skin_muted"])
+            del obj["_skin_muted"]
         if replace:
             # Stage a new namespace. The old layers have no attributes in it, so
             # they contribute nothing during compositing and remain intact on failure.
@@ -367,6 +370,70 @@ def append_layers(context, obj, plan, *, replace=False):
                 if key == old_prefix or key.startswith(old_prefix + "_"):
                     mesh.attributes.remove(mesh.attributes[key])
     skin.activate_paint_tool(context, obj, True)
+
+
+def native_bone_layer_plan(obj, mod):
+    bones = mod.object.data.bones
+    groups = {g.index: g.name for g in obj.vertex_groups if (bone := bones.get(g.name)) and bone.use_deform}
+    weights = skin.native_weights(obj, groups)
+    if not weights:
+        raise ValueError("No native weights on deform bones")
+
+    # A single Base layer caps a vertex's total at one. Preserve its result even
+    # for unnormalized input, while keeping the native values editable per bone.
+    total = np.maximum(1.0, sum(weights.values()))
+    over_capacity = np.any(total > 1)
+    plan = []
+    for name in groups.values():
+        if name not in weights:
+            continue
+        members = {name: weights.pop(name)}
+        opposite = mirrored_bone(obj, obj.vertex_groups[name])
+        if opposite and opposite.name in weights:
+            members[opposite.name] = weights.pop(opposite.name)
+        mask = None
+        if over_capacity:
+            subtotal = sum(members.values())
+            mask = np.where(subtotal > 0, np.maximum(1.0, subtotal) / total, 1.0)
+        plan.append((len(plan), None, " / ".join(members), True, 1.0, False, False, mask, members))
+    return plan
+
+
+class PAINT_OT_skin_convert_native(Operator):
+    bl_idname = "paint.skin_convert_native"
+    bl_label = "Convert to Skin Tools by Bone"
+    bl_description = "Split native deform weights into layers, keeping mirrored bones together"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(skin.rig_modifier(obj) and obj.is_editable and obj.data.is_editable
+                    and obj.mode != 'EDIT' and "_skin_source" not in obj)
+
+    def invoke(self, context, event):
+        if context.active_object.skin_layers.layers:
+            return context.window_manager.invoke_confirm(
+                self, event, message="Replace existing Skin Tools layers with the current native weights?")
+        return self.execute(context)
+
+    def execute(self, context):
+        obj = context.active_object
+        try:
+            mod = check_binding(obj)
+            plan = native_bone_layer_plan(obj, mod)
+            active = obj.vertex_groups.active
+            index = next((i for i, node in enumerate(plan) if active and active.name in node[-1]), 0)
+            members = plan[index][-1]
+            bone_name = active.name if active and active.name in members else next(iter(members))
+            append_layers(context, obj, plan, replace=True, reset_mutes=True)
+        except (ValueError, RuntimeError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        obj.skin_layers.index = index
+        skin.select_influence(obj, mod.object.data.bones[bone_name])
+        self.report({'INFO'}, f"Converted native weights to {len(plan)} layers")
+        return {'FINISHED'}
 
 
 class PAINT_OT_skin_export_layers(Operator, ExportHelper):
@@ -598,4 +665,5 @@ class PAINT_OT_skin_map_from_object(Operator):
         return {'FINISHED'}
 
 
-classes = (PAINT_OT_skin_import_layers, PAINT_OT_skin_export_layers, PAINT_OT_skin_map_from_object)
+classes = (PAINT_OT_skin_import_layers, PAINT_OT_skin_export_layers, PAINT_OT_skin_map_from_object,
+           PAINT_OT_skin_convert_native)

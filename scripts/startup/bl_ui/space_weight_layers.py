@@ -125,10 +125,11 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         files = layout.row(align=True)
         files.operator("paint.skin_import_layers", text="Import Layers", icon='IMPORT')
         files.operator("paint.skin_export_layers", text="Export Layers", icon='EXPORT')
-        if not state.prefix:
-            layout.operator("paint.skin_source", text="Create Layers from Weights", icon='ADD')
-            return
         draw_source(layout, obj)
+        if "_skin_source" not in obj:
+            layout.operator("paint.skin_convert_native", icon='MOD_VERTEX_WEIGHT')
+        if not state.prefix:
+            return
         tools = layout.column()
         tools.enabled = "_skin_source" in obj
         if context.mode == 'OBJECT':

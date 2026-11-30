@@ -359,6 +359,56 @@ def match_pole(rig, target, matrices):
     return upper_end - radial + direction * radius
 
 
+def align_neutral_elbows(rig, layer):
+    """Fit the IK bend plane and twist frames to the evaluated neutral FK arm."""
+    pose = rig.pose.bones
+    targets = [p for p in pose if p.get("elbow_glide_pivot") and p.get("ik_match_frames")]
+    if not targets:
+        return
+    blends = {t["blend_property"]: rig[t["blend_property"]] for t in targets}
+    try:
+        for key in blends:
+            rig[key] = 0.0
+        rig.update_tag()
+        layer.update()
+        references = [[pose[n].matrix.copy() for n in t["joints"]] for t in targets]
+        for target, matrices in zip(targets, references):
+            pole = pose[target["pole_control"]]
+            frame = pole.matrix.copy()
+            frame.translation = match_pole(rig, target, matrices)
+            angle = rig.data.bones[target["joints"][1]].get("xbone_elbow_pole_angle", 0.0)
+            shoulder, _, wrist = (m.translation for m in matrices)
+            axis = wrist - shoulder
+            if angle and axis.length_squared > 1e-12:
+                turn = Quaternion(axis.normalized(), angle)
+                frame.translation = shoulder + turn @ (frame.translation - shoulder)
+                for i in (0, 1):
+                    matrices[i] = turn.to_matrix().to_4x4() @ matrices[i]
+            pole.matrix = frame
+        for key in blends:
+            rig[key] = 1.0
+        rig.update_tag()
+        layer.update()
+        for target, matrices in zip(targets, references):
+            # A pole determines the elbow pivot, but leaves axial twist undetermined.
+            for name, reference in zip(target["ik_match_frames"], matrices):
+                frame = pose[name]
+                aligned = reference.copy()
+                aligned.translation = frame.head
+                frame.matrix = aligned
+                layer.update()
+            if "wrist_rotation" in target:
+                wrist = pose[target["wrist_rotation"]]
+                offset = wrist.matrix.inverted_safe() @ pose[target["wrist_result"]].matrix
+                wrist.matrix = matrices[-1] @ offset.inverted_safe()
+                layer.update()
+    finally:
+        for key, value in blends.items():
+            rig[key] = value
+        rig.update_tag()
+        layer.update()
+
+
 def distance(owner, name, first, second):
     owner[name] = 0.0
     driver = owner.driver_add('["' + name + '"]').driver

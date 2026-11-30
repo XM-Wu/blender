@@ -259,10 +259,21 @@ def build(context, guide):
         from . import biped_roundness
         bend_bind_points = biped_roundness.build(rig, guide, bind_plan)
         if guide.get("xbiped"):
+            from . import xbiped_limb
+            xbiped_limb.align_neutral_elbows(rig, context.view_layer)
             biped_skeleton.bind_neutral_outputs(context, rig, [*bind_plan, *bend_bind_points])
         for name, frame in widget_frames.items():
             p = rig.pose.bones[name]
             p.custom_shape.data.transform(p.bone.matrix_local.inverted_safe() @ frame)
     guide.hide_set(True)
+    from . import bone_groups
+    for collection in guide.data.collections_all:
+        if collection.get(bone_groups.GROUP):
+            members = {b.name for b in collection.bones}
+            names = members | {n for n, spec in (bind_plan or {}).items() if spec[2] in members}
+            for name in names:
+                bone = arm.bones.get(name)
+                if bone and bone_groups.skeleton_bone(bone):
+                    bone_groups.assign(bone, arm.collections_all[collection.name])
     guide.hide_render = True
     return rig

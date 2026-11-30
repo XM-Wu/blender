@@ -169182,6 +169182,15 @@ msgid "Apply Chain Preset"
 msgstr "应用动骨链预设"
 
 
+msgctxt "Operator"
+msgid "Mirror Chain"
+msgstr "镜像动骨链"
+
+
+msgid "Add the opposite bone chain with a copy of its settings and joint overrides"
+msgstr "为另一侧添加动骨链，并复制链参数和逐关节覆盖设置"
+
+
 msgid "Segmented Chest Rebound"
 msgstr "胸部分段回弹"
 
@@ -169412,3 +169421,20 @@ msgstr "切换单关节覆盖"
 
 msgid "Switch this parameter between its chain value and a value stored on this pose bone"
 msgstr "在骨链继承值与当前姿态骨骼的专用值之间切换"
+
+msgid "Bone Groups"
+msgstr "骨骼分组"
+
+msgctxt "Operator"
+msgid "New Bone Group"
+msgstr "新建骨骼组"
+
+msgid "Base Skeleton"
+msgstr "基础骨架"
+
+msgid "Select an XBone Guide or Rig"
+msgstr "请选择 XBone 的 Guide 或 Rig 骨架"
+
+msgctxt "Operator"
+msgid "Branch"
+msgstr "整段"

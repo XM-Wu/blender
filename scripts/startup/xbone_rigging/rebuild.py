@@ -4,7 +4,7 @@ import json
 
 import bpy
 
-from . import builder, skin_names
+from . import bone_groups, builder, skin_names
 from .biped_skeleton import even_samples, limb_samples
 
 
@@ -101,8 +101,16 @@ def adopt(context, rig, fresh, meshes, changed):
     owned = json.loads(rig.get("rigging_generated", "{}"))
     old_paths = generated_paths(rig)
     old_arm = rig.data
+    bone_groups.copy_rig_groups(old_arm, fresh.data)
     arm_name = old_arm.name
     controls = {p.name: (p.rotation_mode, p.matrix_basis.copy()) for p in rig.pose.bones if p.custom_shape}
+    for target in fresh.pose.bones:
+        if target.get("elbow_glide_pivot"):
+            elbow = target["joints"][1]
+            previous = old_arm.bones.get(elbow)
+            if previous and (previous.get("xbone_elbow_pole_angle", 0.0) !=
+                             fresh.data.bones[elbow].get("xbone_elbow_pole_angle", 0.0)):
+                controls.pop(target["pole_control"], None)
     widgets = {p.custom_shape for p in rig.pose.bones if p.custom_shape and not p.custom_shape.users_collection}
     old_visibility = {c.name: c.is_visible for c in old_arm.collections_all}
     bpy.ops.object.mode_set(mode='OBJECT')
@@ -244,6 +252,7 @@ def build(context, guide):
         result = fresh
         result["rigging_generated"] = json.dumps(manifest(result))
     guide["rigging_target"] = result
+    bone_groups.sync_group_controls(result)
     for ids in datablocks:
         unused = [item for item in ids if item.session_uid not in before and not item.users]
         if unused:

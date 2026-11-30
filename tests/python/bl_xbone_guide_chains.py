@@ -48,10 +48,22 @@ other_tip, = other_mid.children
 count = len(edit)
 for a, b in ((base, mirrored), (mid, other_mid), (tip, other_tip)):
     check_pair(a, b)
+# Previously mirrored named bones in older files have no persistent association.
+for bone in (base, mirrored):
+    del bone["_guide_mirror_pair"]
+base.name = "Cord.L"
+select(edit, base)
+assert bpy.ops.xbone.symmetrize_guide(side='L') == {'FINISHED'}
+assert mirrored.name == "Cord.R" and len(edit) == count
+base.name = "Cable.L"
+base.translate(Vector((.07, 0, .03)))
+assert bpy.ops.xbone.symmetrize_guide(side='L') == {'FINISHED'}
+assert mirrored.name == "Cable.R" and len(edit) == count
 other_mid.name = "RenamedSegment.R"
 other_tip.translate(Vector((.17, .05, .19)))
 select(edit, other_mid)
 assert bpy.ops.xbone.symmetrize_guide(side='R') == {'FINISHED'}
+assert mid.name == "RenamedSegment.L"
 check_pair(tip, other_tip)
 assert len(edit) == count
 select(edit)

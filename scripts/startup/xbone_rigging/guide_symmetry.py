@@ -72,6 +72,7 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
             other = 'R' if self.side == 'L' else 'L'
             pair_key = "_guide_mirror_pair"
             partners = {(sides[b.name], b[pair_key]): b for b in original if pair_key in b}
+            claimed = set()
             selected = {b.name for b in original if b.select}
             restricted = (self.selected_only if self.properties.is_property_set("selected_only")
                           else bool(selected) and not was_object)
@@ -84,7 +85,22 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
                 key = counterpart(src.get("biped_locator", src.name), self.side)
                 named = labels.get(key) if key else None
                 # An automatically named destination may already belong to a different branch.
-                return named if named and pair_key not in named else None
+                if named and pair_key not in named and named not in claimed:
+                    return named
+                # Older custom guides have no pair ID after a successful name match.
+                # Recover a renamed joint at its reflected pivot under the matching parent.
+                if "biped_locator" in src:
+                    return None
+                parent = src.parent
+                if parent and sides.get(parent.name) == self.side:
+                    parent = target(parent)
+                    if parent is None:
+                        return None
+                matches = [b for b in original if b.parent == parent and b not in claimed
+                           and sides.get(b.name) == other and pair_key not in b and "biped_locator" not in b
+                           and (b.head - reflect(src.head)).length < 1e-5
+                           and not labels.get(counterpart(b.name, other))]
+                return matches[0] if len(matches) == 1 else None
 
             candidates = {b.name for b in original if sides[b.name] == self.side and
                           (not restricted or b.name in selected or
@@ -109,11 +125,6 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
                     dst = edit.new(counterpart(src.name, self.side) or opposite or (src.name + "." + other))
                     if opposite:
                         labels[opposite] = dst
-                        if dst.name != (counterpart(src.name, self.side) or opposite):
-                            src[pair_key] = dst[pair_key] = uuid4().hex
-                    else:
-                        # Persist the association for reverse mirrors and renames.
-                        src[pair_key] = dst[pair_key] = uuid4().hex
                     dst.use_deform = src.use_deform
                     for coll in list(dst.collections):
                         coll.unassign(dst)
@@ -139,10 +150,18 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
                         dst["shifter_guide_id"] = guide_ids[opposite]
                     if "negate_roll" in dst:
                         dst["negate_roll"] = self.side == 'L'
+                pair_id = src.get(pair_key) or uuid4().hex
+                src[pair_key] = dst[pair_key] = pair_id
+                partners[other, pair_id] = dst
+                claimed.add(dst)
                 pairs[src.name] = dst
                 sources.append(src)
             for src in sources:
                 dst = pairs[src.name]
+                # A generated counterpart of an unsuffixed joint should keep the
+                # original name when the user mirrors back in the other direction.
+                if src.name != dst.name + "." + self.side:
+                    dst.name = counterpart(src.name, self.side) or (src.name + "." + other)
                 dst.use_connect = False
                 if src.parent:
                     if sides[src.parent.name] == self.side:
@@ -152,6 +171,10 @@ class XBONE_OT_symmetrize_guide(bpy.types.Operator):
                 else:
                     dst.parent = None
                 dst.head, dst.tail, dst.roll = reflect(src.head), reflect(src.tail), -src.roll
+                if "xbone_elbow_pole_angle" in src:
+                    dst["xbone_elbow_pole_angle"] = -src["xbone_elbow_pole_angle"]
+                elif "xbone_elbow_pole_angle" in dst:
+                    del dst["xbone_elbow_pole_angle"]
                 if src.use_connect and dst.parent and (dst.head - dst.parent.tail).length < 1e-6:
                     dst.use_connect = True
                 for key in ("div0", "div1", "supportJoints", "division", "maxstretch", "ik_default", "rollAngle"):

@@ -4,7 +4,63 @@ from array import array
 import json
 from pathlib import Path
 
-from mathutils import Matrix, Vector
+import bpy
+from mathutils import Matrix, Quaternion, Vector
+
+
+def elbow_preview_geometry(shoulder, elbow, wrist, angle):
+    axis = wrist - shoulder
+    length = axis.length
+    if length < 1e-7:
+        return None
+    axis.normalize()
+    center = shoulder + axis * (elbow - shoulder).dot(axis)
+    radial = elbow - center
+    if radial.length < max(1e-7, length * 1e-6):
+        # A straight guide has no unique bend plane.
+        return None
+    direction = Quaternion(axis, angle) @ radial.normalized()
+    reach = radial.length + .6 * ((elbow - shoulder).length + (wrist - elbow).length)
+    return center, center + reach * direction
+
+
+def draw_elbow_preview():
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    context = bpy.context
+    obj = context.edit_object
+    if (not obj or obj.type != 'ARMATURE' or obj.get("rigging_role") != "GUIDE" or
+            not obj.get("xbiped") or not context.space_data.overlay.show_overlays):
+        return
+    bones = {b.get("biped_locator"): b for b in obj.data.edit_bones if not b.hide}
+    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+    def draw(kind, points, color):
+        coords = [obj.matrix_world @ p for p in points]
+        shader.bind()
+        shader.uniform_float("color", color)
+        batch_for_shader(shader, kind, {"pos": coords}).draw(shader)
+
+    blend = gpu.state.blend_get()
+    try:
+        gpu.state.blend_set('ALPHA')
+        for side in ("L", "R"):
+            component = "arm_" + side + "0"
+            joints = [bones.get(component + suffix) for suffix in ("", "_elbow", "_wrist")]
+            if not all(joints):
+                continue
+            shoulder, elbow, wrist = (b.head for b in joints)
+            line = elbow_preview_geometry(shoulder, elbow, wrist, joints[1].get("xbone_elbow_pole_angle", 0.))
+            if line is None:
+                continue
+            center, pole = line
+            # Extend the same plane beyond the elbow so shallow bends stay legible.
+            extent = elbow + (elbow - center).normalized() * ((wrist - shoulder).length * .12)
+            draw('TRIS', (shoulder, extent, wrist), (.10, .65, 1., .22))
+            draw('LINE_STRIP', (shoulder, elbow, wrist, shoulder), (.25, .8, 1., .85))
+            draw('LINES', (center, pole), (1., .58, .08, 1.))
+    finally:
+        gpu.state.blend_set(blend)
 
 
 def custom_fk_locator(bone):

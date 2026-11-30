@@ -9,7 +9,7 @@ from bpy.types import Header, Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Vector
 
-from . import builder, guides, rebuild
+from . import bone_groups, builder, guides, rebuild
 from . import guide_display, mesh_bindings, selector, smart_guide
 from .resample_chain import ARMATURE_OT_resample_chain
 from .guide_symmetry import XBONE_OT_symmetrize_guide
@@ -505,6 +505,11 @@ class RIGGING_PT_guide(RiggingPanel, Panel):
             layout.operator("xbone.tag_limb")
             bone = obj.data.edit_bones.active
             if bone:
+                if (obj.get("xbiped") and bone.select and
+                        bone.get("biped_locator") in {"arm_L0_elbow", "arm_R0_elbow"}):
+                    box = layout.box()
+                    box.label(text="Elbow Pole")
+                    box.prop(bone, "xbone_elbow_pole_angle")
                 for key, label in (("div0", "Upper Divisions"), ("div1", "Lower Divisions"),
                                    ("supportJoints", "Support Joints"), ("division", "Divisions")):
                     if key in bone:
@@ -609,6 +614,18 @@ class RIGGING_PT_rig(RiggingPanel, Panel):
             row = layout.row()
             row.enabled = _CONTROL_VISIBILITY not in obj and not obj.data.collections.is_solo_active
             row.prop(extra, "is_visible", text="Show Additional FK Controls")
+
+
+class RIGGING_PT_bone_groups(RiggingPanel, Panel):
+    bl_label = "Bone Groups"
+    bl_order = -10
+
+    def draw(self, context):
+        obj = context.active_object
+        if obj and obj.type == 'ARMATURE' and obj.get("rigging_role") in {'GUIDE', 'RIG'}:
+            bone_groups.draw(self.layout, obj)
+            return
+        self.layout.label(text="Select an XBone Guide or Rig", icon='ARMATURE_DATA')
 
 
 class RIGGING_PT_hands(RiggingPanel, Panel):
@@ -740,14 +757,23 @@ classes = (ARMATURE_OT_resample_chain, XBONE_OT_workspace, XBONE_OT_biped_guide,
            XBONE_OT_copy_guide, XBONE_OT_tag_limb, XBONE_OT_add_component, XBONE_OT_build_rig,
            XBONE_OT_match_limb, XBONE_OT_edit_source_guide, XBONE_OT_return_to_rig, XBONE_OT_symmetrize_guide,
            XBONE_OT_toggle_guide_display, XBONE_OT_toggle_controls, RIGGING_HT_header, RIGGING_PT_templates,
-           *smart_guide.classes, RIGGING_PT_guide, RIGGING_PT_rig, *mesh_bindings.classes, RIGGING_PT_hands, RIGGING_PT_pose)
+           *smart_guide.classes, *bone_groups.classes, RIGGING_PT_bone_groups, RIGGING_PT_guide, RIGGING_PT_rig, *mesh_bindings.classes, RIGGING_PT_hands, RIGGING_PT_pose)
 _register, _unregister = bpy.utils.register_classes_factory(classes)
 
 
 def register():
+    global _elbow_preview_handler
+    _elbow_preview_handler = bpy.types.SpaceView3D.draw_handler_add(
+        guide_display.draw_elbow_preview, (), 'WINDOW', 'POST_VIEW')
     smart_guide.register()
     mesh_bindings.register()
     _register()
+    bpy.types.EditBone.xbone_elbow_pole_angle = FloatProperty(
+        name="Initial Direction", subtype='ANGLE', soft_min=-3.141593, soft_max=3.141593,
+        description="Rotate the neutral pole around the shoulder-to-wrist axis; zero follows the FK bend",
+        get=lambda bone: bone.get("xbone_elbow_pole_angle", 0.0),
+        set=lambda bone, value: bone.__setitem__("xbone_elbow_pole_angle", value),
+        update=guide_display.redraw_fk_locators)
     bpy.types.Armature.xbone_guide_fk_scale = FloatProperty(
         name="FK Control Size", description="Scale the locator and FK ring of each selected custom guide joint",
         default=1.0, min=0.001, soft_max=5.0, options=set(),
@@ -759,9 +785,11 @@ def register():
 
 
 def unregister():
+    bpy.types.SpaceView3D.draw_handler_remove(_elbow_preview_handler, 'WINDOW')
     bpy.app.handlers.load_post.remove(add_startup_workspace)
     selector.unregister()
     del bpy.types.Armature.xbone_guide_fk_scale
+    del bpy.types.EditBone.xbone_elbow_pole_angle
     del bpy.types.Screen.xbone_open_pose_sections
     _unregister()
     mesh_bindings.unregister()

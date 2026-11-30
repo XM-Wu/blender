@@ -169438,3 +169438,18 @@ msgstr "请选择 XBone 的 Guide 或 Rig 骨架"
 msgctxt "Operator"
 msgid "Branch"
 msgstr "整段"
+
+msgid "Terminal Joints"
+msgstr "终止关节列表"
+
+msgid "Terminal Joint"
+msgstr "终止关节"
+
+msgid "Add Terminal Joint"
+msgstr "添加终止关节"
+
+msgid "Remove Terminal Joint"
+msgstr "移除终止关节"
+
+msgid "Include this joint and leave its outgoing links unsimulated by this chain"
+msgstr "当前动骨链计算到此关节为止，其子骨段不参与本链模拟"

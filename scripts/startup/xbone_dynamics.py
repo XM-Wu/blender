@@ -45,7 +45,13 @@ class XBD_JointOverride(bpy.types.PropertyGroup):
     radius: FloatProperty(name="Bone Radius", subtype='DISTANCE', min=0)
 
 
+class XBD_TerminalJoint(bpy.types.PropertyGroup):
+    bone: StringProperty(name="Terminal Joint",
+                         description="Include this joint and leave its outgoing links unsimulated by this chain")
+
+
 class XBD_Chain(bpy.types.PropertyGroup):
+    terminal_joints: CollectionProperty(type=XBD_TerminalJoint, name="Terminal Joints")
     depth_curves: PointerProperty(type=bpy.types.NodeTree, options={'HIDDEN'})
     curve_parameter: EnumProperty(name="Parameter", items=PARAMETERS, options=set())
     tuning_joint: StringProperty(name="Joint", options=set(),
@@ -113,6 +119,12 @@ def chain_state(rig, cfg):
     # A nested chain owns the outgoing links at its root. Its attachment
     # remains a terminal particle in the parent chain.
     roots = {chain.root for chain in rig.xbone_dynamics.chains}
+    for entry in cfg.terminal_joints:
+        if entry.bone:
+            bone = rig.pose.bones.get(entry.bone)
+            if bone is None or root not in bone.parent_recursive:
+                raise ValueError(f"Terminal joint must be a descendant of {root.name}: {entry.bone}")
+            roots.add(entry.bone)
     stack = [(root.name, -1)]
     while stack:
         name, parent = stack.pop()
@@ -697,6 +709,7 @@ class XBD_OT_edit(bpy.types.Operator):
     action: EnumProperty(items=[
         ('ENABLE', "Add XBone Dynamics", ""), ('DISABLE', "Remove XBone Dynamics", ""),
         ('CHAIN', "Add Bone Chain", ""), ('REMOVE_CHAIN', "Remove Bone Chain", ""),
+        ('TERMINAL', "Add Terminal Joint", ""), ('REMOVE_TERMINAL', "Remove Terminal Joint", ""),
         ('COLLIDER', "Add Collider", ""), ('REMOVE_COLLIDER', "Remove Collider", ""),
     ])
     index: IntProperty()
@@ -725,6 +738,22 @@ class XBD_OT_edit(bpy.types.Operator):
                 while len(bone.children) == 1:
                     bone = bone.children[0]
                 c.tip = bone.name
+        elif self.action in {'TERMINAL', 'REMOVE_TERMINAL'}:
+            chain = current_chain(context)
+            if not chain or not chain.all_descendants:
+                return {'CANCELLED'}
+            entries = chain.terminal_joints
+            if self.action == 'REMOVE_TERMINAL':
+                if not 0 <= self.index < len(entries):
+                    return {'CANCELLED'}
+                entries.remove(self.index)
+            else:
+                bone = rig.data.bones.active
+                root = rig.data.bones.get(chain.root)
+                used = {entry.bone for entry in entries}
+                entry = entries.add()
+                if root and bone and root in bone.parent_recursive and bone.name not in used:
+                    entry.bone = bone.name
         elif self.action == 'COLLIDER':
             cfg.colliders.add()
             cfg.collider_index = len(cfg.colliders) - 1
@@ -782,14 +811,24 @@ class XBD_OT_chain_preset(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def mirrored_joints(rig, state):
+def mirrored_joints(rig, state, terminal_joints=()):
     from xbone_rigging.guide_symmetry import counterpart
 
     bones = rig.data.bones
     pairs = {}
-    for i, name in enumerate(state.names):
+    names = dict.fromkeys(state.names)
+    # Keep explicit stops below another boundary when mirroring the settings.
+    for entry in terminal_joints:
+        if entry.bone and entry.bone not in names:
+            bone = bones[entry.bone]
+            path = []
+            while bone.name not in names:
+                path.append(bone.name)
+                bone = bone.parent
+            names.update(dict.fromkeys(reversed(path)))
+    for name in names:
         src = bones[name]
-        parent = bones[pairs[state.names[state.parents[i]]]] if i else None
+        parent = bones[pairs[src.parent.name]] if src.parent and src.parent.name in pairs else None
         flipped = counterpart(name, 'L') or counterpart(name, 'R') or bpy.utils.flip_name(name)
         dst = bones.get(flipped) if flipped != name else None
         if dst is None:
@@ -821,7 +860,9 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         cfg = rig.xbone_dynamics
         src = cfg.chains[cfg.chain_index]
         try:
-            pairs = mirrored_joints(rig, chain_state(rig, src))
+            state = chain_state(rig, src)
+            stops = src.terminal_joints if src.all_descendants else ()
+            pairs = mirrored_joints(rig, state, stops)
         except ValueError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
@@ -829,8 +870,10 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         dst.root = pairs[src.root]
         dst.tip = pairs.get(src.tip, "")
         dst.all_descendants = src.all_descendants
+        for entry in stops:
+            dst.terminal_joints.add().bone = pairs.get(entry.bone, "")
         try:
-            if set(chain_state(rig, dst).names) != set(pairs.values()):
+            if set(chain_state(rig, dst).names) != {pairs[name] for name in state.names}:
                 raise ValueError("The opposite subtree has different branches")
             Preview(rig, context.scene, context.view_layer)
         except ValueError as exc:
@@ -843,8 +886,8 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         dst.tuning_joint = pairs.get(src.tuning_joint, "")
         if src.depth_curves:
             dst.depth_curves = src.depth_curves.copy()
-        for name, opposite in pairs.items():
-            source, target = rig.pose.bones[name], rig.pose.bones[opposite]
+        for name in state.names:
+            source, target = rig.pose.bones[name], rig.pose.bones[pairs[name]]
             target.property_unset("xbone_dynamics_override")
             if source.is_property_set("xbone_dynamics_override"):
                 for key, _, _ in PARAMETERS:
@@ -961,6 +1004,15 @@ class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
         anchors.prop(chain, "all_descendants")
         if not chain.all_descendants:
             anchors.prop_search(chain, "tip", rig.data, "bones")
+        else:
+            header = anchors.row(align=True)
+            header.label(text="Terminal Joints")
+            header.operator("xbone.dynamics_edit", text="", icon='ADD').action = 'TERMINAL'
+            for index, entry in enumerate(chain.terminal_joints):
+                row = anchors.row(align=True)
+                row.prop_search(entry, "bone", rig.data, "bones", text="")
+                remove = row.operator("xbone.dynamics_edit", text="", icon='REMOVE')
+                remove.action, remove.index = 'REMOVE_TERMINAL', index
         layout.prop(chain, "use_custom_gravity")
         if chain.use_custom_gravity:
             layout.prop(chain, "gravity")
@@ -1166,7 +1218,7 @@ def header_stop(self, context):
         self.layout.operator("xbone.dynamics_stop", icon='PAUSE')
 
 
-classes = (XBD_JointOverride, XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
+classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_Chain, XBD_Collider, XBD_Settings, XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_start, XBD_OT_stop, XBD_UL_chains, XBD_UL_colliders,
            XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
            XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),

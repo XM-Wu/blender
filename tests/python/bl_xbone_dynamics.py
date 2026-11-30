@@ -639,6 +639,30 @@ def verify_nested_chains():
     assert not any(b.constraints for b in rig.pose.bones)
     print("PASS nested independent cloth and chest chains")
 
+    # Stop at ChestEnd so its outgoing link to Cloth is a rigid attachment.
+    cfg.chain_index = 1
+    rig.data.bones.active = rig.data.bones["ChestEnd"]
+    edit = bpy.ops.xbone.dynamics_edit
+    assert edit(action='TERMINAL') == {'FINISHED'}
+    assert cfg.chains[1].terminal_joints[0].bone == "ChestEnd"
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        cloth, chest = preview.chains
+        assert preview.depths == [1, 0] and preview.order == [1, 0]
+        assert chest.names == ["Chest", "ChestEnd"] and not rig.pose.bones["ChestEnd"].constraints
+        for _ in range(16):
+            preview.tick(1)
+            bones = rig.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones
+            mount = bones["ChestEnd"].matrix @ rig.data.bones["ChestEnd"].matrix_local.inverted()
+            assert (cloth.anchor - mount @ rig.data.bones["Cloth"].head_local).length < 1e-5
+        assert chest.positions[-1].z < -.005
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    assert edit(action='REMOVE_TERMINAL', index=0) == {'FINISHED'}
+    assert dynamics.chain_state(rig, cfg.chains[1]).names == ["Chest", "ChestEnd", "Cloth"]
+
+
 
 if __name__ == "__main__":
     if "--gizmo-test" in sys.argv:

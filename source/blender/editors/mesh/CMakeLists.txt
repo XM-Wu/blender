@@ -29,6 +29,7 @@ set(SRC
   editmesh_extrude_spin_gizmo.cc
   editmesh_flatten.cc
   editmesh_inset.cc
+  editmesh_smart_extrude.cc
   editmesh_intersect.cc
   editmesh_knife.cc
   editmesh_knife_project.cc

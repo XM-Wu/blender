@@ -171,6 +171,12 @@ def extrude(obj, kind, distance, offset, divisions=1, together=True,
     normal_matrix = inverse.transposed()
     translation = inverse @ Vector(translation)
     groups = _component_groups(selected, kind, together)
+    axis = None
+    if direction in {'X', 'Y', 'Z', 'LOCAL_X', 'LOCAL_Y', 'LOCAL_Z'}:
+        axis = Vector()
+        axis['XYZ'.index(direction[-1])] = 1.0
+        if direction.startswith('LOCAL_'):
+            axis = (linear @ axis).normalized()
     # A temporary integer layer is copied by BMesh extrusion. Coincident source
     # vertices remain distinct (coordinate matching cannot provide this guarantee).
     for index, vert in enumerate(bm.verts):
@@ -187,6 +193,11 @@ def extrude(obj, kind, distance, offset, divisions=1, together=True,
             boundary = {e for e in boundary if not any(
                 all(on_plane(v.co, p) for v in e.verts) for p in planes)}
             center = sum((linear @ v.co for v in verts), Vector()) / len(verts)
+            if direction == 'REGION':
+                # Transformed area vectors share the same determinant factor.
+                # Compute this per island so opposing selections never cancel.
+                region_normal = (normal_matrix @ sum(
+                    (f.normal * f.calc_area() for f in group), Vector())).normalized()
             motion = {}
             for v in verts:
                 normals, outward = [], []
@@ -222,13 +233,15 @@ def extrude(obj, kind, distance, offset, divisions=1, together=True,
                 if kind == 'EDGE' and normal.length < 1e-8:
                     normal = out.copy()
                 primary = normal if direction == 'NORMAL' else out
-                if direction in {'X', 'Y', 'Z'}:
-                    primary = Vector(tuple(float(i == 'XYZ'.index(direction)) for i in range(3)))
+                if axis is not None:
+                    primary = axis
+                elif direction == 'REGION':
+                    primary = region_normal if region_normal.length_squared else normal
                 secondary = -out if kind == 'FACE' else normal
                 delta = inverse @ (primary * distance + secondary * offset) + translation
                 # Directional transforms are reflected from the selected side.
                 # Normal/outward vectors already come from the mirrored geometry.
-                if direction in {'X', 'Y', 'Z'}:
+                if axis is not None:
                     axis_delta = inverse @ (primary * distance) + translation
                 else:
                     axis_delta = translation
@@ -257,9 +270,9 @@ def extrude(obj, kind, distance, offset, divisions=1, together=True,
                     start, delta, radial = motion[v[layer]]
                     end = start + fraction * (delta + radial * (taper - 1.0))
                     # Keep existing symmetry-plane vertices on that plane.
-                    for axis, enabled in enumerate(symmetry_axes):
-                        if enabled and abs(start[axis]) < 0.0001:
-                            end[axis] = 0.0
+                    for index, enabled in enumerate(symmetry_axes):
+                        if enabled and abs(start[index]) < 0.0001:
+                            end[index] = 0.0
                     v.co = clip_position(start, end, planes)
                 elem_type = bmesh.types.BMFace if kind == 'FACE' else bmesh.types.BMEdge
                 current = [elem for elem in ret['geom'] if isinstance(elem, elem_type)

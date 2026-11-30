@@ -203,6 +203,7 @@ void MESH_OT_inset(wmOperatorType *ot);
 
 void MESH_OT_intersect(wmOperatorType *ot);
 void MESH_OT_intersect_boolean(wmOperatorType *ot);
+void MESH_OT_smart_extrude(wmOperatorType *ot);
 void MESH_OT_face_split_by_edges(wmOperatorType *ot);
 
 /* *** `editmesh_knife.cc` *** */

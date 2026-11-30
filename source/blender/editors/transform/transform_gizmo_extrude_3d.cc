@@ -192,6 +192,13 @@ static void gizmo_mesh_extrude_setup(const bContext *C, wmGizmoGroup *gzgroup)
 
   /* XYZ & normal axis extrude. */
   for (int i = 0; i < 4; i++) {
+    if (i == 3 && STREQ(gzgroup->type->idname, "VIEW3D_GGT_xform_extrude_outset")) {
+      /* A single translate constraint loses the directions of individual faces. */
+      PointerRNA *ptr = WM_gizmo_operator_set(
+          ggd->invoke_xyz_no[i], 0, WM_operatortype_find("MESH_OT_omni_outset", false), nullptr);
+      RNA_boolean_set(ptr, "release_confirm", true);
+      continue;
+    }
     PointerRNA *ptr = WM_gizmo_operator_set(ggd->invoke_xyz_no[i], 0, ggd->ot_extrude, nullptr);
     {
       bool constraint[3] = {false, false, false};
@@ -440,6 +447,9 @@ static void gizmo_mesh_extrude_invoke_prepare(const bContext * /*C*/,
     BLI_assert(i != -1);
     bool use_normal_matrix = false;
     if (i == 3) {
+      if (STREQ(gzgroup->type->idname, "VIEW3D_GGT_xform_extrude_outset")) {
+        return;
+      }
       use_normal_matrix = true;
     }
     else if (ggd->data.orientation_index == V3D_ORIENT_NORMAL) {

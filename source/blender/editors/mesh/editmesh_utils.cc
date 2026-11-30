@@ -65,6 +65,9 @@ void EDBM_redo_state_restore(BMBackup *backup, BMEditMesh *em, BMesh *bm, bool r
 {
   BM_mesh_data_free(bm);
   BMesh *tmpbm = BM_mesh_copy(backup->bmcopy);
+  /* The edit BMesh stays at the same address. Keep its Python owner registered
+   * so freeing it on undo invalidates outstanding from_edit_mesh() wrappers. */
+  tmpbm->py_handle = bm->py_handle;
   *bm = *tmpbm;
   MEM_delete(tmpbm);
   tmpbm = nullptr;
@@ -80,6 +83,7 @@ void EDBM_redo_state_restore_and_free(BMBackup *backup,
                                       bool recalc_looptris)
 {
   BM_mesh_data_free(bm);
+  backup->bmcopy->py_handle = bm->py_handle;
   *bm = *backup->bmcopy;
   MEM_delete(backup->bmcopy);
   backup->bmcopy = nullptr;

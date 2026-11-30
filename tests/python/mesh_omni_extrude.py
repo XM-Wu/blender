@@ -122,7 +122,7 @@ def test_cube():
     for v in bm.verts:
         v.select_set(False)
     select(bm, 'FACE', lambda f: f.normal.z > .9)
-    backup = bm.copy()
+    backup = op._mesh_snapshot(bm, obj.data)
     extrude(obj, 'FACE', 1, .2, divisions=3)
     assert all(e.is_manifold for e in bm.edges)
     assert sum(f.select for f in bm.faces) == 1
@@ -131,8 +131,8 @@ def test_cube():
     assert all(e.is_manifold for e in bm.edges)
     assert max(v.co.z for v in bm.verts) == 3
     valid(bm)
-    op._restore_bmesh_from_backup(bm, backup, obj.data)
-    backup.free()
+    op._restore_mesh_snapshot(bm, backup, obj)
+    bpy.data.meshes.remove(backup)
     assert len(bm.faces) == 6
     assert sum(f.select for f in bm.faces) == 1
     assert len(bm.verts.layers.int) == 0
@@ -199,6 +199,7 @@ def test_modal_cancel_and_numeric():
     from types import SimpleNamespace
     class Interaction(op._ExtrudeInteraction):
         _kind = 'EDGE'
+        release_confirm = False
         extrude = 0.0
         offset = 0.0
         divisions = 1
@@ -419,6 +420,113 @@ def test_native_gizmo_face_symmetry():
     valid(bm)
 
 
+def test_directional_faces():
+    from math import radians
+    from mathutils import Matrix
+
+    for together, direction in ((True, 'NORMAL'), (True, 'REGION'), (False, 'NORMAL')):
+        # Perpendicular quads sharing the edge x=z=1, with normals +Z and +X.
+        obj, bm = mesh([(0,0,1),(1,0,1),(1,1,1),(0,1,1),(1,0,0),(1,1,0)], [],
+                       [(0,1,2,3),(4,5,2,1)], 'FACE')
+        select(bm, 'FACE')
+        extrude(obj, 'FACE', 1, 0, together=together, direction=direction)
+        caps = [f for f in bm.faces if f.select]
+        assert len(caps) == 2
+        shared = set(caps[0].verts) & set(caps[1].verts)
+        assert len(shared) == (2 if together else 0)
+        if together:
+            expected = 2 if direction == 'NORMAL' else 1 + 2 ** -.5
+            assert all(abs(v.co.x - expected) < 1e-5 and abs(v.co.z - expected) < 1e-5 for v in shared)
+        else:
+            assert any(all(abs(v.co.x - 2) < 1e-5 for v in f.verts) for f in caps)
+            assert any(all(abs(v.co.z - 2) < 1e-5 for v in f.verts) for f in caps)
+        valid(bm)
+
+    obj, bm = mesh([(x,y,z) for z in (-1,1) for x,y in ((0,0),(1,0),(1,1),(0,1))],
+                   [], [(3,2,1,0),(4,5,6,7)], 'FACE')
+    select(bm, 'FACE')
+    extrude(obj, 'FACE', 1, 0, direction='REGION')
+    assert {round(f.calc_center_median().z) for f in bm.faces if f.select} == {-2, 2}
+
+    obj, bm = mesh([(0,0,0),(1,0,0),(1,1,0),(0,1,0)], [], [(0,1,2,3)], 'FACE')
+    obj.matrix_world = Matrix.Rotation(radians(90), 4, 'Y') @ Matrix.Diagonal((2, 3, 4, 1))
+    bpy.context.view_layer.update()
+    select(bm, 'FACE')
+    extrude(obj, 'FACE', 2, 0, direction='LOCAL_Z')
+    assert all(abs((obj.matrix_world @ v.co).x - 2) < 1e-5 for f in bm.faces if f.select for v in f.verts)
+
+
+def smart_solid():
+    # A square face surrounded by a ring on the top of a 2x2x2 box.
+    corners = ((-1,-1), (1,-1), (1,1), (-1,1))
+    coords = [(x,y,z) for z in (-1,1) for x,y in corners] + [(x/2,y/2,1) for x,y in corners]
+    faces = [(3,2,1,0), (8,9,10,11)]
+    for i in range(4):
+        j = (i + 1) % 4
+        faces.extend(((i,j,j+4,i+4), (i+4,j+4,j+8,i+8)))
+    obj, bm = mesh(coords, [], faces, 'FACE')
+    select(bm, 'FACE', lambda f: f.normal.z > .9 and abs(f.calc_center_median().x) < 1e-5
+           and abs(f.calc_center_median().y) < 1e-5)
+    return obj, bm
+
+
+def test_directional_shape_key_cancel():
+    obj, _ = mesh([(0,0,0),(1,0,0),(1,1,0),(0,1,0)], [], [(0,1,2,3)], 'FACE')
+    bpy.ops.object.mode_set(mode='OBJECT')
+    obj.shape_key_add(name="Basis")
+    key = obj.shape_key_add(name="Raised")
+    key.data[0].co.z = .25
+    obj.active_shape_key_index = 1
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    select(bm, 'FACE')
+    snapshot = op._mesh_snapshot(bm, obj.data)
+    for direction in ('NORMAL', 'REGION'):
+        extrude(obj, 'FACE', 1, 0, direction=direction)
+        op._restore_mesh_snapshot(bm, snapshot, obj)
+    bpy.data.meshes.remove(snapshot)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    keys = obj.data.shape_keys.key_blocks
+    assert keys['Basis'].data[0].co.z == 0
+    assert keys['Raised'].data[0].co.z == .25
+
+
+def assert_solid(bm, volume):
+    valid(bm)
+    assert all(e.is_manifold and e.is_contiguous for e in bm.edges), "open or flipped surface"
+    assert abs(bm.calc_volume(signed=True) - volume) < 1e-5, (bm.calc_volume(signed=True), volume)
+
+
+def test_smart_extrude():
+    from mathutils import Matrix
+    for distance, volume, cap_count in ((1, 9, 1), (-.5, 7.5, 1), (-2, 6, 0), (-3, 6, 0)):
+        obj, bm = smart_solid()
+        assert bpy.ops.mesh.smart_extrude(distance=distance) == {'FINISHED'}
+        assert_solid(bm, volume)
+        caps = [f for f in bm.faces if f.select]
+        assert len(caps) == cap_count, (distance, len(caps))
+        assert all(abs(f.calc_center_median().z - 1 - distance) < 1e-5 for f in caps)
+
+    obj, bm = smart_solid()
+    # A second solid in the same mesh partially overlaps the end of the sweep.
+    bmesh.ops.create_cube(bm, size=1, matrix=Matrix.Translation((.5, 0, 2.25)))
+    bm.normal_update()
+    bmesh.update_edit_mesh(obj.data)
+    assert bpy.ops.mesh.smart_extrude(distance=1) == {'FINISHED'}
+    assert_solid(bm, 10 - .5 * .25)
+    assert bpy.ops.mesh.smart_extrude(distance=0) == {'CANCELLED'}
+    assert_solid(bm, 9.875)
+
+    # Extending a plain box should extend its four side faces without a seam ring.
+    corners = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+    obj, bm = mesh([(x, y, z) for z in (-1, 1) for x, y in corners], [],
+                   [(3,2,1,0), (4,5,6,7), (0,1,5,4), (1,2,6,5), (2,3,7,6), (3,0,4,7)], 'FACE')
+    select(bm, 'FACE', lambda f: f.normal.z > .9)
+    assert bpy.ops.mesh.smart_extrude(distance=1) == {'FINISHED'}
+    assert_solid(bm, 12)
+    assert len(bm.faces) == 6 and len(bm.verts) == 8, (len(bm.faces), len(bm.verts))
+
+
 for test in (test_wire, test_vertical_wire, test_face, test_connected_edges,
              test_cube, test_symmetry, test_multi_axis, test_mirror, test_mirror_object,
              test_scaled_face_and_uv, test_interior_edge, test_individual_faces,
@@ -426,7 +534,8 @@ for test in (test_wire, test_vertical_wire, test_face, test_connected_edges,
              test_registration, test_modal_cancel_and_numeric, test_mirror_split_vertices,
              test_mirror_split_faces, test_vertex_mode_edge_dispatch, test_vertex_mode_face_dispatch,
              test_xm_extrude_binding, test_native_gizmo_edge_symmetry,
-             test_native_gizmo_face_symmetry):
+             test_native_gizmo_face_symmetry, test_directional_faces, test_directional_shape_key_cancel,
+             test_smart_extrude):
     test()
     print('PASS', test.__name__, flush=True)
 print('OMNI_EXTRUDE_TESTS_OK', flush=True)

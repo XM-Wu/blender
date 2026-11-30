@@ -171,6 +171,7 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_offset_edge_loops);
   WM_operatortype_append(MESH_OT_intersect);
   WM_operatortype_append(MESH_OT_intersect_boolean);
+  WM_operatortype_append(MESH_OT_smart_extrude);
   WM_operatortype_append(MESH_OT_face_split_by_edges);
   WM_operatortype_append(MESH_OT_poke);
   WM_operatortype_append(MESH_OT_wireframe);

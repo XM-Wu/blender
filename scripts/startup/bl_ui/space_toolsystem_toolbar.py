@@ -1086,6 +1086,17 @@ class _defs_edit_mesh:
         )
 
     @ToolDef.from_fn
+    def smart_extrude():
+        return dict(
+            idname="builtin.smart_extrude",
+            label="Smart Extrude",
+            icon="ops.mesh.extrude_manifold",
+            widget="VIEW3D_GGT_tool_generic_handle_normal",
+            operator="mesh.smart_extrude",
+            keymap=(),
+        )
+
+    @ToolDef.from_fn
     def extrude_manifold():
         return dict(
             idname="builtin.extrude_manifold",
@@ -4080,6 +4091,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             None,
             (
                 _defs_edit_mesh.extrude_outset,
+                _defs_edit_mesh.smart_extrude,
                 _defs_edit_mesh.extrude,
                 _defs_edit_mesh.extrude_manifold,
                 _defs_edit_mesh.extrude_normals,

@@ -5053,6 +5053,7 @@ class VIEW3D_MT_edit_mesh_extrude(Menu):
         layout.separator()
 
         if mesh.total_face_sel:
+            layout.operator("mesh.smart_extrude")
             layout.operator("view3d.edit_mesh_extrude_move_normal", text="Extrude Faces")
             layout.operator("view3d.edit_mesh_extrude_move_shrink_fatten", text="Extrude Faces Along Normals")
             layout.operator("mesh.extrude_faces_move", text="Extrude Individual Faces")
@@ -5229,6 +5230,7 @@ class VIEW3D_MT_edit_mesh_faces(Menu):
         layout.operator_context = 'INVOKE_REGION_WIN'
 
         layout.operator("mesh.omni_outset_face", text="Extrude")
+        layout.operator("mesh.smart_extrude")
         layout.operator("view3d.edit_mesh_extrude_move_normal", text="Extrude Faces")
         layout.operator("view3d.edit_mesh_extrude_move_shrink_fatten", text="Extrude Faces Along Normals")
         layout.operator("mesh.extrude_faces_move", text="Extrude Individual Faces")

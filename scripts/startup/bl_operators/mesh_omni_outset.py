@@ -396,32 +396,34 @@ def _orient_connected_faces_from_seeds(bm, faces, seed_faces):
     bm.normal_update()
 
 
-def _restore_bmesh_from_backup(bm, backup_bm, mesh):
-    if backup_bm is None:
-        return
-
-    bm.clear()
-    temp_mesh = bpy.data.meshes.new("__omnioutset_restore")
+def _mesh_snapshot(bm, mesh):
+    # A keyed destination preserves independent shapes when serializing edit data.
+    snapshot = mesh.copy() if mesh.shape_keys else bpy.data.meshes.new("__omnioutset_restore")
+    backup = bm.copy()
     try:
-        backup_bm.to_mesh(temp_mesh)
-        bm.from_mesh(temp_mesh)
+        backup.to_mesh(snapshot)
+    except Exception:
+        bpy.data.meshes.remove(snapshot)
+        raise
     finally:
-        bpy.data.meshes.remove(temp_mesh)
+        backup.free()
+    return snapshot
 
-    _update_edit_mesh(mesh, topology_changed=True)
+
+def _restore_mesh_snapshot(bm, snapshot, obj):
+    select_mode = bm.select_mode
+    bm.clear()
+    bm.from_mesh(snapshot, use_shape_key=bool(snapshot.shape_keys),
+                 shape_key_index=obj.active_shape_key_index)
+    bm.select_mode = select_mode
+    _update_edit_mesh(obj.data, topology_changed=True)
 
 
 def _free_backup(operator):
-    backup = getattr(operator, "_bm_backup", None)
-    if backup is not None:
-        backup.free()
-        operator._bm_backup = None
-
-    if bpy.app.version < (5, 0, 0):
-        # Blender 4.x can crash while clearing undo history if a finished
-        # operator still owns a wrapper for the edit-mode BMesh.
-        operator.bm = None
-        operator.obj = None
+    bpy.data.meshes.remove(operator._snapshot)
+    operator._snapshot = None
+    operator.bm = None
+    operator.obj = None
 
 
 def _execute_face_geometry(context, extrude_dist, outward_offset, reporter=None,
@@ -449,6 +451,8 @@ def _execute_edge_geometry(context, extrude, offset, divisions, keep_faces_toget
 
 class _ExtrudeInteraction:
     # Shared by face and edge operators so cancel, numeric entry and redo agree.
+    release_confirm: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
     def _geometry(self, context):
         if self._kind == 'FACE':
             return _execute_face_geometry(
@@ -485,7 +489,9 @@ class _ExtrudeInteraction:
         if not selected:
             self.report({'WARNING'}, "Select at least one face or edge")
             return {'CANCELLED'}
-        self._bm_backup = self.bm.copy()
+        self._snapshot = _mesh_snapshot(self.bm, self.obj.data)
+        self._launch_button = event.type
+        self._preview_applied = False
         self.prev_mouse_x, self.prev_mouse_y = event.mouse_x, event.mouse_y
         self._numeric = ''
         self._numeric_target = None
@@ -494,19 +500,42 @@ class _ExtrudeInteraction:
         edges = {e for elem in selected for e in elem.edges} if self._kind == 'FACE' else selected
         self._drag_reference_length = _selection_reference_length(
             verts, edges, _length_unit_size_in_blender_units(context))
+        self._normal_drag = None
+        if self.release_confirm and self._kind == 'FACE' and context.region_data:
+            # Match motion along the displayed normal, even for a back-facing
+            # selection. Opposed or view-aligned normals use a vertical drag.
+            normal_matrix = self.obj.matrix_world.to_3x3().inverted_safe().transposed()
+            normal = normal_matrix @ sum((face.normal * face.calc_area() for face in selected), Vector())
+            screen = (context.region_data.view_rotation.inverted() @ normal.normalized()).xy
+            self._normal_drag = screen.normalized() if screen.length > 0.01 else Vector((0, 1))
         self._hud_ctrl, self._hud_shift = bool(event.ctrl), bool(event.shift)
-        self._geometry(context)
+        self._preview(context)
         context.window_manager.modal_handler_add(self)
         self._status(context)
         return {'RUNNING_MODAL'}
 
+    def _preview(self, context):
+        if self._preview_applied:
+            _restore_mesh_snapshot(self.bm, self._snapshot, self.obj)
+        thickness, offset = ((self.extrude_dist, self.outward_offset) if self._kind == 'FACE' else
+                             (self.extrude, self.offset))
+        self._preview_applied = bool(thickness or offset or any(self.translation) or self.taper != 1)
+        if self._preview_applied:
+            self._geometry(context)
+
     def _status(self, context):
-        pass
+        label = bpy.app.translations.pgettext_iface
+        direction = next(name for key, name, _description in _DIRECTIONS if key == self.direction)
+        distance = self.extrude_dist if self._kind == 'FACE' else self.extrude
+        context.workspace.status_text_set(
+            f"{label(direction)}  {_format_distance(distance)}   |   " +
+            (label("N: Normal / Region Normal") + "   |   " if self._kind == 'FACE' else "") +
+            label("X/Y/Z: World / Local Axis | K: Keep Together | Wheel: Divisions"))
 
     def _finish(self, context, cancel=False):
         hud.stop(self)
-        if cancel:
-            _restore_bmesh_from_backup(self.bm, self._bm_backup, self.obj.data)
+        if cancel and self._preview_applied:
+            _restore_mesh_snapshot(self.bm, self._snapshot, self.obj)
         _free_backup(self)
         context.workspace.status_text_set(None)
 
@@ -518,8 +547,11 @@ class _ExtrudeInteraction:
         if event.type in {'RIGHTMOUSE', 'ESC'}:
             self._finish(context, cancel=True)
             return {'CANCELLED'}
-        if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
+        if ((event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS') or
+                (self.release_confirm and event.type == self._launch_button and event.value == 'RELEASE')):
             self._finish(context)
+            if not self._preview_applied:
+                return {'CANCELLED'}
             _show_adjust_last_operation_region(context)
             return {'FINISHED'}
         changed = False
@@ -527,8 +559,16 @@ class _ExtrudeInteraction:
             'extrude_dist' if self._kind == 'FACE' else 'extrude')
         if event.value == 'PRESS':
             if event.type in {'X', 'Y', 'Z'}:
-                self.direction = ('NORMAL' if self._kind == 'FACE' else 'OUTWARD') if (
-                    self.direction == event.type) else event.type
+                axis = event.type
+                if self.direction == axis:
+                    self.direction = 'LOCAL_' + axis
+                elif self.direction == 'LOCAL_' + axis:
+                    self.direction = 'NORMAL' if self._kind == 'FACE' else 'OUTWARD'
+                else:
+                    self.direction = axis
+                changed = True
+            elif event.type == 'N' and self._kind == 'FACE':
+                self.direction = 'REGION' if self.direction == 'NORMAL' else 'NORMAL'
                 changed = True
             elif event.type == 'K':
                 self.keep_faces_together = not self.keep_faces_together
@@ -558,11 +598,13 @@ class _ExtrudeInteraction:
             if not self._numeric or self._numeric_target != target:
                 sensitivity = _drag_sensitivity(context, event, self._drag_reference_length,
                                                 self.drag_sensitivity)
-                setattr(self, target, getattr(self, target) + _unified_drag_delta(dx, dy) * sensitivity)
+                drag = _unified_drag_delta(dx, dy)
+                if self._normal_drag is not None and not event.ctrl and self.direction in {'NORMAL', 'REGION'}:
+                    drag = self._normal_drag.dot(Vector((dx, dy)))
+                setattr(self, target, getattr(self, target) + drag * sensitivity)
                 changed = True
         if changed:
-            _restore_bmesh_from_backup(self.bm, self._bm_backup, self.obj.data)
-            self._geometry(context)
+            self._preview(context)
             self._status(context)
         return {'RUNNING_MODAL'}
 
@@ -570,6 +612,19 @@ class _ExtrudeInteraction:
 # -------------------------------------------------------------------
 # CORE OPERATOR: FACE EXTRUDE
 # -------------------------------------------------------------------
+_DIRECTIONS = (
+    ('NORMAL', "Normal", "Offset each incident face along its normal"),
+    ('OUTWARD', "Outward", "Extend boundary edges in the surface plane"),
+    ('X', "World X", "Extrude along world X"),
+    ('Y', "World Y", "Extrude along world Y"),
+    ('Z', "World Z", "Extrude along world Z"),
+    ('LOCAL_X', "Local X", "Extrude along object X"),
+    ('LOCAL_Y', "Local Y", "Extrude along object Y"),
+    ('LOCAL_Z', "Local Z", "Extrude along object Z"),
+    ('REGION', "Region Normal", "Move each connected region along its area-weighted normal"),
+)
+
+
 class MESH_OT_omni_outset_face(_ExtrudeInteraction, bpy.types.Operator):
     """Per-face normal extrusion with uniform side-wall spacing"""
 
@@ -615,11 +670,7 @@ class MESH_OT_omni_outset_face(_ExtrudeInteraction, bpy.types.Operator):
 
     direction: bpy.props.EnumProperty(
         name="Direction",
-        items=(('NORMAL', "Normal", "Along surface normals"),
-               ('OUTWARD', "Outward", "Extend boundary edges in the surface plane"),
-               ('X', "World X", "Extrude along world X"),
-               ('Y', "World Y", "Extrude along world Y"),
-               ('Z', "World Z", "Extrude along world Z")),
+        items=_DIRECTIONS,
         default='NORMAL',
     )
     translation: bpy.props.FloatVectorProperty(
@@ -701,11 +752,7 @@ class MESH_OT_omni_outset_edge(_ExtrudeInteraction, bpy.types.Operator):
 
     direction: bpy.props.EnumProperty(
         name="Direction",
-        items=(('NORMAL', "Normal", "Along surface normals"),
-               ('OUTWARD', "Outward", "Extend boundary edges in the surface plane"),
-               ('X', "World X", "Extrude along world X"),
-               ('Y', "World Y", "Extrude along world Y"),
-               ('Z', "World Z", "Extrude along world Z")),
+        items=_DIRECTIONS[:-1],
         default='OUTWARD',
     )
     translation: bpy.props.FloatVectorProperty(
@@ -775,6 +822,8 @@ class MESH_OT_omni_outset(bpy.types.Operator):
     bl_translation_context = i18n_contexts.operator_default
     bl_options = set()
 
+    release_confirm: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
     @classmethod
     def poll(cls, context):
         obj = context.edit_object
@@ -787,9 +836,14 @@ class MESH_OT_omni_outset(bpy.types.Operator):
         kind = _extrude_selection_kind(context)
 
         if kind == 'FACE':
-            result = bpy.ops.mesh.omni_outset_face("INVOKE_DEFAULT")
+            result = bpy.ops.mesh.omni_outset_face("INVOKE_DEFAULT", release_confirm=self.release_confirm)
         elif kind == 'EDGE':
-            result = bpy.ops.mesh.omni_outset_edge("INVOKE_DEFAULT")
+            result = bpy.ops.mesh.omni_outset_edge("INVOKE_DEFAULT", release_confirm=self.release_confirm)
+        elif self.release_confirm:
+            result = bpy.ops.mesh.omni_outset_move(
+                "INVOKE_DEFAULT", TRANSFORM_OT_translate={"release_confirm": True,
+                                                          "orient_type": 'NORMAL',
+                                                          "constraint_axis": (False, False, True)})
         else:
             # Vertex selection has no outset equivalent. Keep classic extrude.
             result = bpy.ops.view3d.edit_mesh_extrude_move_normal("INVOKE_DEFAULT")

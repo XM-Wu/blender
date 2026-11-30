@@ -244,6 +244,12 @@ static bool apply_mesh_output_to_bmesh(BMesh *bm, IMesh &m_out, bool keep_hidden
     BMFace *bmf = BM_face_exists(face_bmverts.data(), flen);
     /* Never allow any duplicates (either winding), as this isn't legal mesh data, see: 160437. */
     if (bmf != nullptr) {
+      /* Difference can reuse the cutter polygon with the opposite winding.
+       * Keep its custom data, but honor the orientation of the Boolean result. */
+      if (BM_face_vert_share_loop(bmf, face_bmverts[0])->next->v != face_bmverts[1]) {
+        BM_face_normal_flip(bm, bmf);
+        any_change = true;
+      }
       BM_elem_flag_enable(bmf, KEEP_FLAG);
     }
     else {

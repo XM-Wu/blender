@@ -461,8 +461,8 @@ endif()
 # Install Targets (Generic, All Platforms)
 
 if(WITH_PYTHON)
-  add_dependencies(blender xblender_gel_kernels)
-  install(TARGETS xblender_gel_kernels
+  add_dependencies(blender xblender_gel_kernels xblender_xbone_kernels)
+  install(TARGETS xblender_gel_kernels xblender_xbone_kernels
     RUNTIME DESTINATION ${TARGETDIR_VER}/scripts/modules
     LIBRARY DESTINATION ${TARGETDIR_VER}/scripts/modules
   )

@@ -148,6 +148,8 @@ void DEG_add_bone_relation(DepsNodeHandle *handle,
                            const char *bone_name,
                            eDepsObjectComponentType component,
                            const char *description);
+/** Bone deformation on the original mesh, before any modifier can generate vertex weights. */
+void DEG_add_mesh_weight_relation(DepsNodeHandle *handle, Object *armature, const char *bone_name);
 void DEG_add_object_cache_relation(DepsNodeHandle *handle,
                                    CacheFile *cache_file,
                                    eDepsObjectComponentType component,

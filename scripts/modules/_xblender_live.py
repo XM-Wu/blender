@@ -23,11 +23,15 @@ class PreviewClock:
         return elapsed, steps, max(.001, self.step - self.remainder)
 
 
-def publish_sample(private_id, view_layer, *, redraw=True):
+def publish_sample(private_id, view_layer, *, redraw=True, evaluate=True, transform_only=False):
     # Only tag the private simulation input. Editor-wide transform/geometry
     # notifiers invalidate gizmo picking between mouse hover and press.
-    private_id.update_tag()
-    view_layer.update()
+    if transform_only:
+        private_id.update_tag(refresh={'OBJECT'})
+    else:
+        private_id.update_tag()
+    if evaluate:
+        view_layer.update()
     if redraw and not bpy.app.background:
         # Evaluation updates geometry but may leave the last viewport image on
         # screen until the next input event. Queue only the 3D drawing regions.

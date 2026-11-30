@@ -2065,6 +2065,30 @@ static void rotlike_evaluate(bConstraint *con,
   bConstraintTarget *ct = targets->first();
 
   if (VALID_CONS_TARGET(ct)) {
+    /* XBone's private, unlinked Empty publishes all absolute pose rotations together.
+     * A subtarget on this Empty is a sample name, and the depth gate lets nested
+     * chains sample their animated input before applying their own rotation. */
+    if (ct->tar->type == OB_EMPTY && cob->pchan && data->subtarget[0]) {
+      const IDProperty *samples = IDP_GetPropertyFromGroup_null(ct->tar->id.properties,
+                                                                "_xbone_pose_samples_v1");
+      if (samples && samples->type == IDP_GROUP) {
+        const IDProperty *depth = IDP_GetPropertyFromGroup_null(ct->tar->id.properties,
+                                                                "_xbone_enabled_depth");
+        const IDProperty *sample = IDP_GetPropertyFromGroup(samples, data->subtarget);
+        if (!depth || depth->type != IDP_INT || !sample || sample->type != IDP_ARRAY ||
+            sample->subtype != IDP_DOUBLE || sample->len != 5)
+        {
+          return;
+        }
+        const double *v = IDP_array_double_get(sample);
+        if (v[0] > IDP_int_get(depth)) {
+          return;
+        }
+        float quat[4] = {float(v[1]), float(v[2]), float(v[3]), float(v[4])};
+        normalize_qt(quat);
+        quat_to_mat4(ct->matrix, quat);
+      }
+    }
     float loc[3], size[3], oldrot[3][3], newrot[3][3];
     float eul[3], obeul[3], defeul[3];
 

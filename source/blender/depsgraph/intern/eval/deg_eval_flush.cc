@@ -18,11 +18,16 @@
 #include "BLI_utildefines.hh"
 
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_key.hh"
+#include "BKE_mesh_types.hh"
 #include "BKE_object.hh"
 #include "BKE_scene.hh"
 
 #include "DRW_engine.hh"
+#include "DNA_mesh_types.h"
+#include "DNA_meshdata_types.h"
+#include "DNA_object_types.h"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_debug.hh"
@@ -62,6 +67,7 @@ enum {
   COMPONENT_STATE_NONE = 0,
   COMPONENT_STATE_SCHEDULED = 1,
   COMPONENT_STATE_DONE = 2,
+  COMPONENT_STATE_PARTIAL = 3,
 };
 
 using FlushQueue = std::deque<OperationNode *>;
@@ -115,11 +121,33 @@ inline void flush_handle_id_node(IDNode *id_node)
 /* TODO(sergey): We can reduce number of arguments here. */
 inline void flush_handle_component_node(IDNode *id_node,
                                         ComponentNode *comp_node,
-                                        FlushQueue *queue)
+                                        FlushQueue *queue,
+                                        const OperationNode *op_node,
+                                        const IDProperty *fk_names)
 {
   /* We only handle component once. */
   if (comp_node->custom_flags == COMPONENT_STATE_DONE) {
     return;
+  }
+  /* A private rotation-only sample on unconstrained FK twigs already has direct
+   * relations to their constraints, children and consumers. Evaluate the pose
+   * outputs they reach without turning a completion event into a whole-rig
+   * invalidation. A real pose-init/IK input can still promote this to a full update. */
+  if (fk_names && comp_node->type == NodeType::EVAL_POSE &&
+      ELEM(op_node->opcode, OperationCode::POSE_DONE, OperationCode::POSE_CLEANUP))
+  {
+    if (comp_node->custom_flags == COMPONENT_STATE_NONE) {
+      comp_node->custom_flags = COMPONENT_STATE_PARTIAL;
+    }
+    return;
+  }
+  if (fk_names && comp_node->type == NodeType::EVAL_POSE) {
+    /* An indirect consumer (e.g. an IK target) needs the normal pose-wide setup. */
+    OperationNode *init = comp_node->get_entry_operation();
+    if (!init->scheduled) {
+      init->scheduled = true;
+      queue->push_front(init);
+    }
   }
   comp_node->custom_flags = COMPONENT_STATE_DONE;
   /* Tag all required operations in component for update, unless this is a
@@ -144,23 +172,54 @@ inline void flush_handle_component_node(IDNode *id_node,
   }
   /* when some target changes bone, we might need to re-run the
    * whole IK solver, otherwise result might be unpredictable. */
-  if (comp_node->type == NodeType::BONE) {
+  if (comp_node->type == NodeType::BONE &&
+      !IDP_GetPropertyFromGroup_null(fk_names, comp_node->name)) {
     ComponentNode *pose_comp = id_node->find_component(NodeType::EVAL_POSE);
     BLI_assert(pose_comp != nullptr);
-    if (pose_comp->custom_flags == COMPONENT_STATE_NONE) {
+    if (ELEM(pose_comp->custom_flags, COMPONENT_STATE_NONE, COMPONENT_STATE_PARTIAL)) {
       queue->push_front(pose_comp->get_entry_operation());
       pose_comp->custom_flags = COMPONENT_STATE_SCHEDULED;
     }
   }
 }
 
-/* Schedule children of the given operation node for traversal.
- *
- * One of the children will bypass the queue and will be returned as a function
- * return value, so it can start being handled right away, without building too
- * much of a queue.
- */
-inline OperationNode *flush_schedule_children(OperationNode *op_node, FlushQueue *queue)
+using MeshWeights = Map<const Mesh *, Set<StringRef>>;
+
+/* Imported characters often retain the entire skeleton's group list on every material part.
+ * Keep all scheduling relations. During a preview flush, inspect actual membership once per
+ * original mesh. The cache ends with this flush, so adding a weight needs no graph rebuild. */
+static bool mesh_uses_bone(MeshWeights &cache, const OperationNode &target, const StringRef bone)
+{
+  const Object *ob = id_cast<const Object *>(target.owner->owner->id_orig);
+  const Mesh *mesh = id_cast<const Mesh *>(ob->data);
+  if (mesh->runtime->edit_mesh || ob->mode != OB_MODE_OBJECT ||
+      IDP_GetPropertyFromGroup_null(ob->id.properties, "_skin_modifier")) {
+    return true;
+  }
+  const Set<StringRef> &names = cache.lookup_or_add_cb(mesh, [&]() {
+    Array<bool> used(mesh->vertex_group_names.count(), false);
+    for (const MDeformVert &dv : mesh->deform_verts()) {
+      for (const MDeformWeight &weight : Span(dv.dw, dv.totweight)) {
+        if (used.index_range().contains(weight.def_nr)) {
+          used[weight.def_nr] = true;
+        }
+      }
+    }
+    Set<StringRef> result;
+    for (const auto [i, group] : mesh->vertex_group_names.enumerate()) {
+      if (used[i]) {
+        result.add(group.name);
+      }
+    }
+    return result;
+  });
+  return names.contains(bone);
+}
+
+/* Schedule the children for traversal, returning one directly to keep the queue small. */
+inline OperationNode *flush_schedule_children(OperationNode *op_node,
+                                              FlushQueue *queue,
+                                              MeshWeights *weights)
 {
   if (op_node->flag & DEPSOP_FLAG_USER_MODIFIED) {
     ComponentNode *component_node = op_node->owner;
@@ -182,6 +241,11 @@ inline OperationNode *flush_schedule_children(OperationNode *op_node, FlushQueue
       continue;
     }
     OperationNode *to_node = static_cast<OperationNode *>(rel->to);
+    if (weights && (rel->flag & RELATION_FLAG_ORIGINAL_MESH_WEIGHT) &&
+        !mesh_uses_bone(*weights, *to_node, op_node->owner->name))
+    {
+      continue;
+    }
     /* Always flush flushable flags, so children always know what happened
      * to their parents. */
     to_node->flag |= (op_node->flag & DEPSOP_FLAG_FLUSH);
@@ -214,7 +278,7 @@ void flush_editors_id_update(Depsgraph *graph, const DEGEditorUpdateContext *upd
     ID *id_cow = id_node->id_cow;
     /* Gather recalc flags from all changed components. */
     for (ComponentNode *comp_node : id_node->components.values()) {
-      if (comp_node->custom_flags != COMPONENT_STATE_DONE) {
+      if (!ELEM(comp_node->custom_flags, COMPONENT_STATE_DONE, COMPONENT_STATE_PARTIAL)) {
         continue;
       }
       DepsNodeFactory *factory = type_get_factory(comp_node->type);
@@ -322,6 +386,23 @@ void deg_graph_flush_updates(Depsgraph *graph)
   /* Starting from the tagged "entry" nodes, flush outwards. */
   FlushQueue queue;
   flush_schedule_entrypoints(graph, &queue);
+  MeshWeights weights;
+  const ID *source = queue.front()->owner->owner->id_orig;
+  const bool preview_sample = GS(source->name) == ID_OB && id_cast<const Object *>(source)->type == OB_EMPTY &&
+                              IDP_GetPropertyFromGroup_null(source->properties, "_xbone_pose_samples_v1") &&
+                              std::all_of(queue.begin(), queue.end(), [source](const OperationNode *op) {
+                                return op->owner->owner->id_orig == source;
+                              });
+  uint32_t fk_uid = 0;
+  const IDProperty *fk_names = nullptr;
+  if (preview_sample) {
+    const IDProperty *uid = IDP_GetPropertyFromGroup_null(source->properties, "_xbone_fk_rig_uid");
+    const IDProperty *names = IDP_GetPropertyFromGroup_null(source->properties, "_xbone_fk_names");
+    if (uid && uid->type == IDP_INT && names && names->type == IDP_GROUP) {
+      fk_uid = uint32_t(IDP_int_get(uid));
+      fk_names = names;
+    }
+  }
   /* Prepare update context for editors. */
   DEGEditorUpdateContext update_ctx;
   update_ctx.bmain = bmain;
@@ -339,9 +420,13 @@ void deg_graph_flush_updates(Depsgraph *graph)
       ComponentNode *comp_node = op_node->owner;
       IDNode *id_node = comp_node->owner;
       flush_handle_id_node(id_node);
-      flush_handle_component_node(id_node, comp_node, &queue);
+      flush_handle_component_node(id_node,
+                                  comp_node,
+                                  &queue,
+                                  op_node,
+                                  id_node->id_orig->session_uid == fk_uid ? fk_names : nullptr);
       /* Flush to nodes along links. */
-      op_node = flush_schedule_children(op_node, &queue);
+      op_node = flush_schedule_children(op_node, &queue, preview_sample ? &weights : nullptr);
     }
   }
   /* Inform editors about all changes. */

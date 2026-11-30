@@ -169453,3 +169453,151 @@ msgstr "移除终止关节"
 
 msgid "Include this joint and leave its outgoing links unsimulated by this chain"
 msgstr "当前动骨链计算到此关节为止，其子骨段不参与本链模拟"
+
+msgid "Dynamics Groups"
+msgstr "动骨分组"
+
+msgid "Group Name"
+msgstr "组名"
+
+msgid "Group {index}"
+msgstr "动骨组 {index}"
+
+msgid "New Dynamics Group"
+msgstr "新建动骨组"
+
+msgid "Remove Dynamics Group"
+msgstr "移除动骨组"
+
+msgid "Group Presets"
+msgstr "分组预设"
+
+msgctxt "Operator"
+msgid "Group Presets"
+msgstr "分组预设"
+
+msgid "Add Selected Roots to Group"
+msgstr "将选中根骨加入组"
+
+msgctxt "Operator"
+msgid "Add Selected Roots to Group"
+msgstr "将选中根骨加入组"
+
+msgid "Unlink Chain from Group"
+msgstr "将骨链移出组"
+
+msgctxt "Operator"
+msgid "Unlink Chain from Group"
+msgstr "将骨链移出组"
+
+msgid "Apply to Selected Roots"
+msgstr "应用到选中根骨"
+
+msgctxt "Operator"
+msgid "Apply to Selected Roots"
+msgstr "应用到选中根骨"
+
+msgid "All Chain Parameters"
+msgstr "全部骨链参数"
+
+msgid "Override Group Curves"
+msgstr "覆盖分组深度曲线"
+
+msgctxt "Operator"
+msgid "Override Group Curves"
+msgstr "覆盖分组深度曲线"
+
+msgctxt "Operator"
+msgid "Toggle Chain Override"
+msgstr "切换骨链参数覆盖"
+
+msgid "Use a value specific to this chain or inherit it from the dynamics group"
+msgstr "在骨链独立值与动骨组的继承值之间切换"
+
+msgid "Copy settings from the active chain to other selected roots; shared group values keep following the group"
+msgstr "将当前骨链的设置应用到其他选中根骨；同组的继承参数继续跟随分组"
+
+msgid "Select at least one other dynamics root"
+msgstr "请至少选中另一条动骨链的根骨"
+
+msgid "Select roots with child joints outside explicit chain interiors"
+msgstr "请选择有子关节的根骨，并避开已指定起止点的骨链内部"
+
+msgid "Assigned {count} roots, skipped {skipped}"
+msgstr "已加入 {count} 个根骨，跳过 {skipped} 个"
+
+msgid "Scene Collision Meshes"
+msgstr "场景碰撞网格"
+
+msgid "Show Bone Colliders"
+msgstr "显示骨段碰撞体"
+
+msgid "Show Attached Colliders"
+msgstr "显示附着碰撞体"
+
+msgid "Cylinder Height"
+msgstr "圆柱高度"
+
+msgid "Distance between the two cap centers"
+msgstr "胶囊两端球心之间的距离"
+
+msgid "Add Capsule from Active Joint"
+msgstr "从活动关节添加胶囊体"
+
+msgid "Follow Joint Distance"
+msgstr "恢复跟随关节距离"
+
+msgid "Adjust Capsule"
+msgstr "调整胶囊体"
+
+msgctxt "Operator"
+msgid "Adjust Capsule"
+msgstr "调整胶囊体"
+
+msgid "Right-click to confirm, Esc to cancel"
+msgstr "右键确认，Esc 取消"
+
+msgid "Open a 3D Viewport to adjust the capsule"
+msgstr "请打开 3D 视口以调整胶囊体"
+
+msgid "Horizontal Connections"
+msgstr "横向连接"
+
+msgid "Horizontal Stiffness"
+msgstr "横向刚度"
+
+msgid "Resistance to stretching and compression between adjacent chains"
+msgstr "相邻骨链抵抗横向拉伸和压缩的强度"
+
+msgid "Show Horizontal Links"
+msgstr "显示横向连线"
+
+msgid "Automatic Neighbors"
+msgstr "自动邻接"
+
+msgid "Ordered Strip"
+msgstr "按列表开口"
+
+msgid "Ordered Loop"
+msgstr "按列表闭环"
+
+msgid "Simulate the chains independently"
+msgstr "各条骨链独立模拟"
+
+msgid "Connect nearby strands using their rest positions"
+msgstr "根据静止位置连接相邻骨链"
+
+msgid "Connect adjacent chains in list order, leaving an open seam"
+msgstr "按骨链列表顺序连接，相邻两端留出开口"
+
+msgid "Also connect the last chain to the first"
+msgstr "按骨链列表顺序连接，并将首尾相连"
+
+msgid "Move Chain Up"
+msgstr "上移骨链"
+
+msgid "Move Chain Down"
+msgstr "下移骨链"
+
+msgid "Capsule: center moves, end aims and changes height, side sets radius | RMB: Confirm | Esc: Cancel"
+msgstr "胶囊体：拖动中心平移，拖动末端调整朝向与高度，拖动侧面调整半径 | 右键确认 | Esc 取消"

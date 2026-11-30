@@ -198,6 +198,16 @@ void DEG_add_bone_relation(DepsNodeHandle *node_handle,
   deg_node_handle->builder->add_node_handle_relation(comp_key, deg_node_handle, description);
 }
 
+void DEG_add_mesh_weight_relation(DepsNodeHandle *node_handle,
+                                  Object *armature,
+                                  const char *bone_name)
+{
+  deg::ComponentKey key(&armature->id, deg::NodeType::BONE, bone_name);
+  deg::DepsNodeHandle *handle = get_node_handle(node_handle);
+  handle->builder->add_node_handle_relation(
+      key, handle, "Armature Modifier", deg::RELATION_FLAG_ORIGINAL_MESH_WEIGHT);
+}
+
 void DEG_add_vfont_relation(DepsNodeHandle *handle, VFont *vfont, const char *description)
 {
   deg::OperationKey operation_key(

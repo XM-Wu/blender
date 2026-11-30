@@ -149,6 +149,89 @@ def verify_chain_stability(cfg):
     assert max((a-b).length for a, b in zip(pose, chain.positions)) < 2e-5
 
 
+def verify_short_chain_substeps(cfg):
+    # A curved skirt strand with a short first link can oscillate indefinitely
+    # under gravity even with a completely stationary animated pose.
+    pose = [Vector((0, .1, 1))]
+    for i in range(10):
+        angle = math.radians(42 / (1 + .45 * i))
+        length = .018 + .001 * i
+        pose.append(pose[-1] + Vector((0, math.sin(angle), -math.cos(angle))) * length)
+    gravity = Vector((0, 0, -9.81))
+    state = dynamics.ChainState([])
+    state.reset(pose)
+    peak = 0.
+    for frame in range(300):
+        before = state.positions[1] - state.positions[0]
+        state.advance(pose, cfg, gravity, [])
+        after = state.positions[1] - state.positions[0]
+        if frame >= 240:
+            peak = max(peak, math.degrees(math.atan2(before.cross(after).length, before.dot(after))))
+    assert peak < .1, peak
+    assert state.positions[0] == pose[0] and state.previous_dt == dynamics.STEP / 4
+
+    # A long link needs just one step. Equivalent incoming velocities must
+    # agree even if the previous frame used a different subdivision count.
+    pose = [Vector((0, 0, 0)), Vector((0, 0, -.3))]
+    results = []
+    for last_dt in (dynamics.STEP, dynamics.STEP / 4):
+        state = dynamics.ChainState([])
+        state.reset(pose)
+        state.previous_dt = last_dt
+        state.previous[1].x -= .1 * last_dt
+        state.advance(pose, cfg, gravity, [])
+        assert state.previous_dt == dynamics.STEP
+        results.append(state.positions[1])
+    assert (results[0] - results[1]).length < 1e-6
+    print("PASS: short-chain settling and velocity continuity across substep changes")
+
+
+def verify_native_capsule_steps(cfg):
+    from _xbone_collision import interpolate_capsules
+    native = dynamics.native.chain_kernel() is not None
+    rest = [Vector((i * .04, .01 * math.sin(i), .5 - i * .015)) for i in range(8)]
+    gravity = Vector((0, 0, -9.81))
+    caps = [(Vector((.17, -.055, .35)), Vector((.17, .055, .35)), .04)]
+    py, batched_py, batched_native, free = [dynamics.ChainState([]) for _ in range(4)]
+    for st in (py, batched_py, batched_native, free):
+        st.reset(rest)
+    prior = caps
+    dt = dynamics.STEP / 2
+    contact_response = 0.
+    for frame, steps in enumerate((1, 4, 2, 5, 3, 1, 4, 2) * 3):
+        offset = Vector((.04 * math.sin(frame * .35), .015 * math.sin(frame * .1), 0))
+        pose = [v + offset for v in rest]
+        current = [(a + offset, b + offset + Vector((.01 * math.sin(frame * .2), 0, 0)), r)
+                   for a, b, r in caps]
+        start = py.positions[0].copy()
+        # Compare integrations of the same input interval from the same
+        # particle state, rather than accumulating round-off over many impacts.
+        for st in (batched_py, batched_native):
+            st.positions = [v.copy() for v in py.positions]
+            st.previous = [v.copy() for v in py.previous]
+            st.previous_dt = py.previous_dt
+        previous = prior
+        for step in range(1, steps + 1):
+            fraction = step / steps
+            sample = [v + (start - pose[0]) * (1. - fraction) for v in pose]
+            contacts = interpolate_capsules(prior, current, fraction)
+            py.advance(sample, cfg, gravity, contacts, frame_dt=dt, previous_colliders=previous)
+            previous = contacts
+        batched_py.advance(pose, cfg, gravity, current, frame_dt=dt, repeats=steps, previous_colliders=prior)
+        assert max((a - b).length for a, b in zip(py.positions, batched_py.positions)) < .0001
+        if native:
+            batched_native.advance(pose, cfg, gravity, current, frame_dt=dt, repeats=steps,
+                                   packed_capsules=dynamics.native.pack_capsules(current),
+                                   previous_colliders=prior,
+                                   previous_packed=dynamics.native.pack_capsules(prior))
+            assert max((a - b).length for a, b in zip(py.positions, batched_native.positions)) < .001
+        free.advance(pose, cfg, gravity, [], frame_dt=dt, repeats=steps)
+        contact_response = max(contact_response, max((a - b).length for a, b in zip(py.positions, free.positions)))
+        prior = current
+    assert contact_response > .01, "collider never touched the strand"
+    print("PASS: moving shaft contact matches individual physics ticks across irregular catch-up batches")
+
+
 def verify(rig, hair):
     scene = bpy.context.scene
     frame = scene.frame_current
@@ -162,6 +245,8 @@ def verify(rig, hair):
         return out.pose.bones[tip].head.copy(), skinned.data.vertices[-1].co.copy()
 
     verify_chain_stability(rig.xbone_dynamics.chains[0])
+    verify_short_chain_substeps(rig.xbone_dynamics.chains[0])
+    verify_native_capsule_steps(rig.xbone_dynamics.chains[0])
     initial = sample()
     assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
     preview = dynamics._session
@@ -255,16 +340,19 @@ def verify_parameter_undo(rig):
         for _ in range(4):
             dynamics._session.tick(1)
         tip = dynamics._session.chains[0].positions[-1].copy()
+        last_dt = dynamics._session.chains[0].previous_dt
         assert op() == {'FINISHED'}
         preview = dynamics._session
         assert preview and preview.rig.session_uid == uid
         assert preview.rig.xbone_dynamics.gravity == gravity
         assert preview.rig.xbone_dynamics.chains[0].damping == damping
         assert (preview.chains[0].positions[-1] - tip).length < 1e-5
+        assert preview.chains[0].previous_dt == last_dt
         assert bpy.app.timers.is_registered(dynamics.advance_timer)
         moving = preview.chains[0].names[:-1]
-        assert len(preview.rig.animation_data.drivers) == len(moving)
-        assert sum(bool(o.get(dynamics.TARGET_TAG)) for o in bpy.data.objects) == len(moving) + 1
+        assert not preview.rig.animation_data.drivers
+        assert sum(bool(o.get(dynamics.TARGET_TAG)) for o in bpy.data.objects) == 1
+        assert all(preview.rig.pose.bones[n].constraints[-1].target == preview.state for n in moving)
         assert all(len(preview.rig.pose.bones[n].constraints) == 1 for n in moving)
     assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
     bpy.ops.ed.undo()
@@ -662,6 +750,419 @@ def verify_nested_chains():
     assert edit(action='REMOVE_TERMINAL', index=0) == {'FINISHED'}
     assert dynamics.chain_state(rig, cfg.chains[1]).names == ["Chest", "ChestEnd", "Cloth"]
 
+    # A child attached to a simulated joint must see the same intermediate
+    # parent poses whether the input arrives individually or in one display frame.
+    base = rig.location.copy()
+    results = []
+    for batched in (False, True):
+        rig.location = base
+        bpy.context.view_layer.update()
+        assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+        try:
+            p = dynamics._session
+            for i in range(1, 5):
+                if not batched or i == 4:
+                    rig.location.x = base.x + .008 * i
+                    p.tick(4 if batched else 1)
+            results.append([point.copy() for chain in p.chains for point in chain.positions])
+        finally:
+            bpy.ops.xbone.dynamics_stop()
+    assert max((a - b).length for a, b in zip(*results)) < .0001
+
+
+def verify_dynamics_groups():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    mount = bones.active
+    mount.name = "Mount"
+    for i, name in enumerate(("Left", "Right", "Front")):
+        parent = mount
+        for j, suffix in enumerate(("", "Mid", "Tip")):
+            bone = bones.new(name + suffix)
+            bone.head = (i, j * .25, 0)
+            bone.tail = (i, (j + 1) * .25, 0)
+            bone.parent = parent
+            parent = bone
+    bpy.ops.armature.select_all(action='DESELECT')
+    for name in ("Left", "Right", "RightMid", "RightTip"):
+        bones[name].select = True
+    bones.active = bones["Right"]
+    edit = bpy.ops.xbone.dynamics_edit
+    assert edit(action='ENABLE') == {'FINISHED'}
+    cfg = rig.xbone_dynamics
+    groups, chains = cfg.groups, cfg.chains
+    assert len(groups) == 1 and {c.root for c in chains} == {"Left", "Right", "RightMid"}
+    assert chains[cfg.chain_index].root == "Right"
+    group = groups[0]
+    group.label = "Hair"
+    assert group.lateral_mode == 'NONE'
+    group.lateral_mode = 'LOOP'
+    group.lateral_stiffness = .7
+    group_id = group.name
+    assert all(c.group_id == group_id and not c.overrides for c in chains)
+    assert edit(action='ADD_ROOTS') == {'FINISHED'} and len(chains) == 3
+    bpy.ops.object.mode_set(mode='POSE')
+    cfg.chain_index = 0
+    initial_order = [c.root for c in cfg.chains]
+    assert edit(action='CHAIN_DOWN') == {'FINISHED'}
+    assert [c.root for c in cfg.chains][:2] == initial_order[:2][::-1]
+    assert edit(action='CHAIN_UP') == {'FINISHED'} and [c.root for c in cfg.chains] == initial_order
+
+    def chain(name):
+        return next(c for c in cfg.chains if c.root == name)
+
+    def activate(name):
+        cfg.chain_index = next(i for i, c in enumerate(cfg.chains) if c.root == name)
+
+    def select(*names):
+        bpy.ops.pose.select_all(action='DESELECT')
+        for name in names:
+            rig.pose.bones[name].select = True
+        if names:
+            rig.data.bones.active = rig.data.bones[names[0]]
+
+    assert dynamics.chain_state(rig, chain("Right")).names == ["Right", "RightMid"]
+    preset = bpy.ops.xbone.dynamics_chain_preset
+    assert preset(preset='TAIL', for_group=True) == {'FINISHED'}
+    assert group.stiffness == dynamics.CHAIN_PRESETS['TAIL']['stiffness']
+    toggle = bpy.ops.xbone.dynamics_chain_override
+    batch = bpy.ops.xbone.dynamics_copy_to_roots
+    activate("Left")
+    assert toggle(parameter='damping') == {'FINISHED'}
+    assert chain("Left").damping == group.damping
+    chain("Left").damping = 17
+    group.damping = 3
+    select("Left", "Right")
+    assert batch(parameter='damping') == {'FINISHED'}
+    assert chain("Right").overrides == {'damping'} and chain("Right").damping == 17
+    assert not chain("RightMid").overrides
+    assert toggle(parameter='damping') == {'FINISHED'}
+    assert batch(parameter='damping') == {'FINISHED'}
+    assert not chain("Right").overrides
+    assert toggle(parameter='damping') == {'FINISHED'} and chain("Left").damping == 17
+
+    group.curve_parameter = 'stiffness'
+    assert bpy.ops.xbone.dynamics_depth_curve(action='ENABLE', for_group=True) == {'FINISHED'}
+    curve = group.depth_curves.nodes['stiffness'].mapping
+    for point in curve.curves[0].points:
+        point.location.y = .5
+    curve.update()
+    assert toggle(parameter='depth_curves') == {'FINISHED'}
+    assert chain("Left").depth_curves != group.depth_curves
+    assert edit(action='GROUP') == {'FINISHED'}
+    groups[1].label = "Cloth"
+    assert groups[1].damping == 17 and groups[1].depth_curves != chain("Left").depth_curves
+    select("Front")
+    assert edit(action='ADD_ROOTS') == {'FINISHED'}
+    assert chain("Front").group_id != group_id
+    activate("Left")
+    select("Front", "Right")
+    assert batch(parameter='damping') == {'FINISHED'}
+    assert chain("Front").overrides == {'damping'} and chain("Front").damping == 17
+    assert chain("Right").overrides == {'damping'}
+    # All-parameter batch edits are one undo step. Topology is never copied.
+    bpy.ops.ed.undo_push(message="Before group batch")
+    assert batch(parameter='ALL') == {'FINISHED'}
+    bpy.ops.ed.undo_push(message="After group batch")
+    rig_name = rig.name
+    for operation, copied in ((bpy.ops.ed.undo, False), (bpy.ops.ed.redo, True)):
+        assert operation() == {'FINISHED'}
+        rig = bpy.data.objects[rig_name]
+        cfg = rig.xbone_dynamics
+        groups, chains = cfg.groups, cfg.chains
+        assert ('gravity' in chain("Front").overrides) == copied
+        assert chain("Front").root == "Front" and chain("Front").tip == "FrontTip"
+        assert chain("RightMid").overrides == set()
+    assert chain("Front").depth_curves != chain("Left").depth_curves
+    assert chain("Right").overrides == {'damping', 'depth_curves'}
+    # The other fields still inherit the common group on the same-group target.
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        assert len(preview.lateral_networks) == 1
+        key, network = preview.lateral_networks[0]
+        assert key == group_id and {cfg.chains[i].root for i in network.members} == {'Left', 'Right'}
+        group = groups[0]
+        group.stiffness = 48
+        for state, c in zip(preview.chains, chains):
+            values = state.segment_values(c, rig)[1]
+            if c.group_id == group_id:
+                assert abs(values[0] - 24) < 1e-5
+                assert values[2] == (3 if c.root == "RightMid" else 17)
+        preview.tick(3)
+        assert dynamics._session is preview
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+
+    name = rig.name
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "groups.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.data.objects[name]
+        cfg = rig.xbone_dynamics
+        group = cfg.groups[group_id]
+        assert group.label == "Hair" and chain("Left").group_id == group_id
+        assert group.lateral_mode == 'LOOP' and abs(group.lateral_stiffness - .7) < 1e-6
+        assert chain("Left").overrides == {'depth_curves', 'damping'}
+        assert chain("Left").depth_curves != group.depth_curves and group.depth_curves
+        # Removing a group makes the current effective configuration independent.
+        assert edit(action='REMOVE_GROUP', index=0) == {'FINISHED'}
+        assert len(cfg.groups) == 1 and cfg.groups[0].label == "Cloth"
+        for root in ("Left", "Right", "RightMid"):
+            c = chain(root)
+            assert not c.group_id and not c.overrides and c.stiffness == 48
+            assert abs(dynamics.inherited_values(c, [0])[0][0] - 24) < 1e-5
+        assert chain("RightMid").damping == 3 and chain("Right").damping == 17
+        assert chain("Front").group_id == cfg.groups[0].name
+    print("PASS: selected roots, nested groups, live inheritance, batch overrides and group round trip")
+
+
+def verify_scene_and_capsule_collision():
+    import numpy as np
+    from _xblender_mesh_collision import MeshContact
+    from _xbone_collision import capsule, mesh_contact_planes, store_capsule
+    from _xbone_collision_view import bone_shapes
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    root = bones.active
+    root.name = "Root"
+    root.head, root.tail = (0, 0, 0), (.1, 0, 0)
+    tip = bones.new("Tip")
+    tip.head, tip.tail, tip.parent = (.3, 0, 0), (.4, 0, 0), root
+    mount = bones.new("Mount")
+    mount.head, mount.tail = (1, 0, 0), (1, .2, 0)
+    end = bones.new("End")
+    end.head, end.tail, end.parent = (1.2, .1, 0), (1.2, .2, 0), mount
+    bpy.ops.armature.select_all(action='DESELECT')
+    mount.select, bones.active = True, mount
+    edit = bpy.ops.xbone.dynamics_edit
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    cfg = rig.xbone_dynamics
+    col = cfg.colliders[0]
+    assert (col.shape, col.bone, col.end) == ('CAPSULE', 'Mount', 'End')
+    a, b, radius = capsule(rig, col)
+    assert (a - mount.head).length < 1e-6 and (b - end.head).length < 1e-6
+    assert abs(col.height - (a - b).length) < 1e-6
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg.enabled = True
+    chain = cfg.chains.add()
+    chain.root, chain.tip, chain.radius = "Root", "Tip", .02
+    shapes = bone_shapes(rig, rig.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    assert len(shapes) == 1 and abs(shapes[0][2] - .02) < 1e-6
+    # A small face crosses the shaft between probe locations, clear of both tips.
+    vertices = np.array([(.152, -.002, 0.), (.156, -.002, 0.), (.154, .003, 0.)])
+    contact = MeshContact(vertices, np.array([(0, 1, 2)], dtype=np.int32))
+    contact.culling, contact.friction, contact.surface_margin = False, 0., .0001
+    contact.update(vertices, vertices, .0001)
+    start = Vector((0, 0, .0154))
+    tip = Vector((.3, 0, -.0146))
+    planes = mesh_contact_planes([contact], [start, tip], [start, tip], [-1, 0], [0, (tip-start).length],
+                                 [None, (0, 0, 0, math.pi, 0)], 0, 1, dynamics.STEP)
+    assert planes[1] and any(n.z > .99 for _, _, n in planes[1])
+    # An authored axis and offset follow the attachment in pose space.
+    rig.scale = (2, .75, 1)
+    bpy.context.view_layer.update()
+    a, b, radius = capsule(rig, col)
+    delta = Vector((0, .04, .06))
+    target = b + Vector((.2, .1, .1))
+    store_capsule(rig, col, a + delta, target, radius * 1.5, col.height)
+    aa, bb, rr = capsule(rig, col)
+    assert max((aa - a - delta).length, (bb - target).length, abs(rr - 1.5 * radius)) < 1e-5
+    assert edit(action='AUTO_HEIGHT') == {'FINISHED'}
+    assert abs(col.height - (b - a).length) < 1e-5
+    rig.scale = (1, 1, 1)
+    # Create a finite, transformed collision mesh and raise it during playback.
+    floor = mesh_object("Floor", [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)], [(0,1,2,3)], (.5,.5,.5))
+    floor.scale = (2, .7, 1)
+    floor.location.z = -.10
+    mod = floor.modifiers.new("Collision", 'COLLISION')
+    floor.collision.thickness_outer = .005
+    # Empty group names are common on meshes separated by material. A group
+    # that gains a member during preview must start deforming immediately.
+    part = mesh_object("Weight edit", [(.25, 0, 0), (.25,.01,0), (.24,.01,0)], [(0,1,2)], (.5,.5,.5))
+    root_group = part.vertex_groups.new(name="Root")
+    part.modifiers.new("Armature", 'ARMATURE').object = rig
+    bpy.context.view_layer.objects.active = rig
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        preview = dynamics._session
+        def settle(n):
+            for _ in range(n):
+                preview.tick(1)
+            return preview.chains[0].positions[-1].z
+        assert abs(settle(90) - (-.10 + .025)) < .001
+        assert (part.evaluated_get(preview.layer.depsgraph).data.vertices[0].co - part.data.vertices[0].co).length < 1e-6
+        root_group.add([0], 1., 'REPLACE')
+        floor.location.z += .025
+        bpy.context.view_layer.update()
+        assert abs(settle(60) - (-.075 + .025)) < .001
+        bone = rig.pose.bones["Root"]
+        expected_vertex = bone.matrix @ bone.bone.matrix_local.inverted() @ part.data.vertices[0].co
+        actual_vertex = part.evaluated_get(preview.layer.depsgraph).data.vertices[0].co
+        assert (actual_vertex - expected_vertex).length < 1e-5
+        mod.show_viewport = False
+        assert settle(90) < -.10 and not preview.scene_contacts.meshes
+        mod.show_viewport = True
+        cfg.use_scene_collision = False
+        settle(1)
+        assert not preview.scene_contacts.meshes
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    col.height = .17
+    expected = capsule(rig, col)
+    name = rig.name
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "capsule.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        loaded = bpy.data.objects[name]
+        col = loaded.xbone_dynamics.colliders[0]
+        aa, bb, rr = capsule(loaded, col)
+        assert (aa - expected[0]).length < 1e-6 and (bb - expected[1]).length < 1e-6
+        assert abs(col.height - .17) < 1e-6 and rr == expected[2]
+    print("PASS: idle bone envelopes, joint-to-child capsule, authored height round trip and moving native Collision")
+
+
+def verify_isolated_fk_publication():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    mount = bones.active
+    mount.name = "Mount"
+    parent = mount
+    for i, name in enumerate(("Skirt", "Mid", "End")):
+        bone = bones.new(name)
+        bone.head, bone.tail = (.03 * i, 0, -.04 * i), (.03 * i + .01, 0, -.04 * i)
+        bone.parent, parent = parent, bone
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg = rig.xbone_dynamics
+    cfg.enabled, cfg.use_scene_collision = True, False
+    chain = cfg.chains.add()
+    chain.root, chain.tip = "Skirt", "End"
+    part = mesh_object("Initially unweighted", [(.14,0,0),(.14,.01,0),(.15,.01,0)], [(0,1,2)], (.5,.5,.5))
+    group = part.vertex_groups.new(name="Skirt")
+    part.modifiers.new("Armature", 'ARMATURE').object = rig
+    layer = bpy.context.view_layer
+    reference = []
+    for fast in (False, True):
+        rig.pose.bones["Mid"].rotation_mode = 'XYZ'
+        rig.pose.bones["Mid"].rotation_euler.y = 0
+        rig.location.x = 0
+        layer.update()
+        p = dynamics.Preview(rig, bpy.context.scene, layer)
+        assert p.fk_input
+        p.fk_input = fast
+        p.install()
+        try:
+            p.tick(0)
+            for i in range(30):
+                if i < 10:
+                    rig.location.x = .03 * math.sin(i * .1)
+                    rig.pose.bones["Mid"].rotation_euler.y = .2 * math.sin(i * .2)
+                p.tick(1, dynamics.STEP / 2)
+                ev = rig.evaluated_get(layer.depsgraph)
+                tip = ev.matrix_world @ ev.pose.bones["End"].head
+                assert (tip - p.chains[0].positions[-1]).length < 1e-5
+                if not fast:
+                    reference.append(tip)
+                else:
+                    assert (tip - reference[i]).length < 2e-5
+                    if i == 15:
+                        group.add([0], 1., 'REPLACE')
+                    if i > 15:
+                        vertex = part.evaluated_get(layer.depsgraph).data.vertices[0].co
+                        b = ev.pose.bones["Skirt"]
+                        expected = ev.matrix_world @ b.matrix @ b.bone.matrix_local.inverted() @ ev.matrix_world.inverted() @ part.data.vertices[0].co
+                        assert (vertex - expected).length < 1e-5
+        finally:
+            p.close()
+    print("PASS: isolated FK publication matches two-pass pose, including newly weighted geometry")
+
+
+def verify_lateral_constraints():
+    from types import SimpleNamespace
+    from mathutils import Matrix
+    import _xbone_lateral as lateral
+
+    # Shuffled root registration still finds an open row in automatic mode.
+    positions = [(0, 0, 0), (2, 0, 0), (1, 0, 0), (3, 0, 0)]
+    assert set(lateral.root_pairs(positions, 'AUTO')) == {(0, 2), (1, 2), (1, 3)}
+    assert lateral.root_pairs(positions[:2], 'LOOP') == [(0, 1)]
+    cfg = next(o.xbone_dynamics for o in bpy.context.scene.objects
+               if dynamics.is_xbone(o) and o.xbone_dynamics.chains)
+    # Use an ungrouped chain for the baseline and native/reference parameter values.
+    prototype = cfg.chains[0]
+    lengths = (4, 4, 3)
+    names = [[f"strand_{i}_{j}" for j in range(n)] for i, n in enumerate(lengths)]
+    poses = [[Vector((.08*i, 0, -.08*j)) for j in range(n)] for i, n in enumerate(lengths)]
+    bones = {name: SimpleNamespace(head=point, head_local=point)
+             for strand, points in zip(names, poses) for name, point in zip(strand, points)}
+    states = [dynamics.ChainState(strand) for strand in names]
+    links = lateral.LateralLinks(range(3), states, bones, 'OPEN')
+    assert len(links.edges) == 5 and all(i > 0 and j > 0 for _, i, _, j in links.edges)
+    loop = lateral.LateralLinks(range(3), states, bones, 'LOOP')
+    assert len(loop.edges) == 7 and (2, 2, 0, 2) in loop.edge_list
+    # Matching fork rows is one-to-one; different simulation stages/groups cannot couple.
+    fork = dynamics.ChainState(names[1], [-1, 0, 0, 1])
+    fork_links = lateral.LateralLinks([0, 1], [states[0], fork], bones, 'OPEN')
+    assert len(fork_links.edges) == 2
+
+    space = (Matrix.Identity(3), Matrix.Identity(3))
+    def simulate(strength, packed):
+        for st, pose in zip(states, poses):
+            st.reset(pose)
+        # Only the first strand has incoming transverse velocity.
+        states[0].previous[-1].x -= .008
+        inputs = [dynamics.ChainInput(st, [], pose, st.segment_values(prototype), Vector(),
+                                     [], None, packed, None) for st, pose in zip(states, poses)]
+        for _ in range(8):
+            if strength:
+                dynamics.advance_lateral(inputs, links, strength, space, (), (0., 1.), dynamics.STEP, 1)
+            else:
+                for s in inputs:
+                    s.chain.advance(s.pose, prototype, s.gravity, [], space, s.values)
+        for st, pose in zip(states, poses):
+            assert (st.positions[0] - pose[0]).length < 1e-6
+            for j, p in enumerate(st.parents[1:], 1):
+                assert abs((st.positions[j] - st.positions[p]).length - .08) < 2e-6
+        distance_error = sum(abs((a - b).length - .08) for a, b in links.lines([s.positions for s in states]))
+        return distance_error, [v.copy() for st in states for v in st.positions]
+    free, _ = simulate(0, None)
+    error, reference = simulate(.85, None)
+    assert error < free * .5, (error, free)
+    assert abs(states[1].positions[-1].x - poses[1][-1].x) > .001
+    if dynamics.native.lateral_kernel():
+        _, actual = simulate(.85, dynamics.native.pack_capsules([]))
+        assert max((a-b).length for a, b in zip(reference, actual)) < .0005
+    # The reference path fits the branch rotation and scene-mesh contact after
+    # lateral projection. Test an actual surface, with both strands initially clear.
+    import numpy as np
+    from _xblender_mesh_collision import MeshContact
+    surface = np.array([(.12,-1,-1),(.12,-1,1),(.12,1,0)])
+    mesh = MeshContact(surface, np.array([(0,1,2)], dtype=np.int32))
+    mesh.culling, mesh.friction, mesh.surface_margin = False, 0., .002
+    mesh.update(surface, surface, .012)
+    peers = [states[0], fork]
+    ps = [poses[0], [Vector(v) for v in ((.08,0,0), (.08,.02,-.08),(.08,-.02,-.08),(.08,.02,-.16))]]
+    for st, pose in zip(peers, ps):
+        st.reset(pose)
+    fork_bones = {name: SimpleNamespace(head=v, head_local=v)
+                  for st, pose in zip(peers, ps) for name, v in zip(st.names, pose)}
+    fork_links = lateral.LateralLinks([0, 1], peers, fork_bones, 'OPEN')
+    inputs = [dynamics.ChainInput(st, [], pose, [None] + [(1., .25, 5., math.pi, .01)]*(len(pose)-1),
+                                  Vector((12, 0, -9.81)), [], None, None, None) for st, pose in zip(peers, ps)]
+    for _ in range(30):
+        dynamics.advance_lateral(inputs, fork_links, .65, space, [mesh], (0., 1.), dynamics.STEP, 1)
+    assert .107 < max(v.x for st in peers for v in st.positions) <= .1081
+    a, b = (fork.positions[j] - fork.positions[0] for j in (1, 2))
+    assert abs(a.angle(b) - (ps[1][1]-ps[1][0]).angle(ps[1][2]-ps[1][0])) < 1e-5
+    print("PASS: horizontal connectivity, pinned roots, free hems, transmitted motion and solver agreement")
 
 
 if __name__ == "__main__":
@@ -683,3 +1184,7 @@ if __name__ == "__main__":
             verify(rig, hair)
             verify_subtree()
             verify_nested_chains()
+            verify_dynamics_groups()
+            verify_scene_and_capsule_collision()
+            verify_isolated_fk_publication()
+            verify_lateral_constraints()

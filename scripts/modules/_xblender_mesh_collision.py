@@ -106,20 +106,24 @@ class MeshContact:
         if dirty:
             self.tree.refit(self.old, self.new, margin)
 
-    def project(self, previous, points, velocities, mobile, t0, t1, seconds, friction):
+    def project(self, previous, points, velocities, mobile, t0, t1, seconds, friction, margin=None):
+        # The tree includes the widest query shell. Individual bone links can
+        # request a narrower contact shell without rebuilding its broad phase.
+        margin = self.margin if margin is None else margin
         tree = self.tree
         if not box_hits(np.minimum(points.min(0), previous.min(0)), np.maximum(points.max(0), previous.max(0)),
                         tree.low[1], tree.high[1]):
             return
-        if project_scene_mesh(self, previous, points, velocities, mobile, t0, t1, seconds, friction):
+        if project_scene_mesh(self, previous, points, velocities, mobile, t0, t1, seconds, friction, margin):
             return
         # Bound temporary point/triangle arrays on detailed display meshes.
         for start in range(0, len(points), 512):
             chunk = slice(start, start + 512)
             self.project_numpy(previous[chunk], points[chunk], None if velocities is None else velocities[chunk],
-                               mobile[chunk], t0, t1, seconds, friction)
+                               mobile[chunk], t0, t1, seconds, friction, margin)
 
-    def project_numpy(self, previous, points, velocities, mobile, t0, t1, seconds, friction):
+    def project_numpy(self, previous, points, velocities, mobile, t0, t1, seconds, friction, margin=None):
+        margin = self.margin if margin is None else margin
         tree = self.tree
         ids, fi = tree.candidates(np.minimum(previous, points), np.maximum(previous, points), mobile)
         if not len(ids):
@@ -135,7 +139,7 @@ class MeshContact:
         if self.moving:
             lo, hi = np.minimum(lo, before.min(axis=1)), np.maximum(hi, before.max(axis=1))
         overlaps = box_hits(np.minimum(previous[ids], points[ids]), np.maximum(previous[ids], points[ids]),
-                            lo - self.margin, hi + self.margin)
+                            lo - margin, hi + margin)
         normal, area, ab, ac = face_normal(tri)
         if self.moving:
             d0 = dot(previous[ids] - before[:, 0], old_normal)
@@ -144,11 +148,11 @@ class MeshContact:
         d1 = dot(points[ids] - tri[:, 0], normal)
         side = np.ones_like(d0) if self.culling else np.where(d0 < 0., -1., 1.)
         d0, d1 = d0 * side, d1 * side
-        depth = self.margin - d1
+        depth = margin - d1
         valid = overlaps & (area > 1e-16) & (depth > 0.)
         if self.moving:
             valid &= old_area > 1e-16
-        epsilon = 1e-9 * np.maximum(self.margin, np.sqrt(area))
+        epsilon = 1e-9 * np.maximum(margin, np.sqrt(area))
         if self.culling:
             valid &= d0 >= -epsilon
         if not valid.any():
@@ -166,7 +170,7 @@ class MeshContact:
             return face_coordinates(hit, tri[:, 0], ab, ac, normal, np.maximum(area, 1e-20))
 
         closing = d0 - d1
-        toi = np.clip(np.divide(d0 - self.margin, closing, out=np.zeros_like(d0),
+        toi = np.clip(np.divide(d0 - margin, closing, out=np.zeros_like(d0),
                                 where=closing > 1e-12), 0., 1.)
         bary = footprint(toi)
         face_hit = np.all(bary >= -1e-8, axis=1)
@@ -184,7 +188,7 @@ class MeshContact:
             face_hit |= end_hit
         n = normal * side[:, None]
         if not face_hit.all():
-            best = np.full(len(ids), self.margin ** 2)
+            best = np.full(len(ids), margin ** 2)
             for j, k in ((0, 1), (1, 2), (2, 0)):
                 edge = tri[:, k] - tri[:, j]
                 along = np.clip(dot(points[ids] - tri[:, j], edge) / np.maximum(dot(edge, edge), 1e-20), 0., 1.)
@@ -194,10 +198,10 @@ class MeshContact:
                 best[use] = dist2[use]
                 length = np.sqrt(dist2[use])
                 n[use] = delta[use] / length[:, None]
-                depth[use] = self.margin - length
+                depth[use] = margin - length
                 bary[use] = 0.
                 bary[use, j], bary[use, k] = 1. - along[use], along[use]
-            valid &= face_hit | (best < self.margin ** 2)
+            valid &= face_hit | (best < margin ** 2)
         # A real crossing takes precedence over a nearby edge's contact shell.
         toi = np.where(crossing, crossing_time, toi + np.where(face_hit, 2., 4.))
         indices = np.flatnonzero(valid)
@@ -228,10 +232,12 @@ class SceneContacts:
         self.travel = 0.
 
     def sample(self, context, seconds, gel=None, interactive=False):
-        graph = context.evaluated_depsgraph_get()
+        self.sample_layer(context.view_layer, context.evaluated_depsgraph_get(), seconds, gel, interactive)
+
+    def sample_layer(self, layer, graph, seconds, gel=None, interactive=False, extra_margin=0.):
         active = {}
         self.travel = 0.
-        for obj in context.view_layer.objects:
+        for obj in layer.objects:
             if obj.type != 'MESH' or obj == self.owner or not any(
                     m.type == 'COLLISION' and m.show_viewport for m in obj.modifiers):
                 continue
@@ -278,7 +284,8 @@ class SceneContacts:
                 self.travel = max(self.travel, travel)
             entry.culling = ev.collision.use_culling
             entry.friction = max(0., ev.collision.cloth_friction / 5.)
-            entry.update(old, verts, max(ev.collision.thickness_outer * self.meters, 1e-6 * self.meters))
+            entry.surface_margin = max(ev.collision.thickness_outer * self.meters, 1e-6 * self.meters)
+            entry.update(old, verts, entry.surface_margin + extra_margin)
             active[obj.session_uid] = entry
         self.meshes = active
 

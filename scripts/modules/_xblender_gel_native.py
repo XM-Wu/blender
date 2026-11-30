@@ -72,7 +72,7 @@ def mesh_contact_kernel():
     return fn
 
 
-def project_scene_mesh(entry, previous, points, velocities, mobile, t0, t1, seconds, friction):
+def project_scene_mesh(entry, previous, points, velocities, mobile, t0, t1, seconds, friction, margin=None):
     """Entry owns the packed, refitted hierarchy and both geometry samples."""
     fn = mesh_contact_kernel()
     if fn is None:
@@ -88,7 +88,7 @@ def project_scene_mesh(entry, previous, points, velocities, mobile, t0, t1, seco
         raise ValueError("Invalid collision geometry buffers")
     mesh = _ColliderMesh(len(t.ranges), entry.moving, entry.culling, t.ranges.ctypes.data, t.faces.ctypes.data,
                          t.low.ctypes.data, t.high.ctypes.data, entry.old.ctypes.data, entry.new.ctypes.data,
-                         entry.margin, entry.friction)
+                         entry.margin if margin is None else margin, entry.friction)
     fn(ct.byref(mesh), n, np.ascontiguousarray(previous), points,
        velocities.ctypes.data if velocities is not None else None, mobile, t0, t1, seconds, friction)
     return True

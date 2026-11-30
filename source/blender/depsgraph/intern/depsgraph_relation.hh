@@ -29,6 +29,7 @@ enum RelationFlag {
   RELATION_CHECK_BEFORE_ADD = (1 << 5),
   /* The relation does not participate in visibility checks. */
   RELATION_NO_VISIBILITY_CHANGE = (1 << 6),
+  RELATION_FLAG_ORIGINAL_MESH_WEIGHT = (1 << 7),
 };
 
 /* B depends on A (A -> B) */

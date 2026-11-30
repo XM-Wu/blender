@@ -98,8 +98,15 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
         for (bDeformGroup &dg : *defbase) {
           if (BKE_pose_channel_find_name(amd->object->pose, dg.name) != nullptr) {
             /* Can't check BONE_NO_DEFORM because it can be animated. */
-            DEG_add_bone_relation(
-                ctx->node, amd->object, dg.name, DEG_OB_COMP_BONE, "Armature Modifier");
+            if (ctx->object->type == OB_MESH && ctx->object->modifiers.first() == md &&
+                amd->object->type == OB_ARMATURE &&
+                (id_cast<bArmature *>(amd->object->data)->flag & ARM_XBONE)) {
+              DEG_add_mesh_weight_relation(ctx->node, amd->object, dg.name);
+            }
+            else {
+              DEG_add_bone_relation(
+                  ctx->node, amd->object, dg.name, DEG_OB_COMP_BONE, "Armature Modifier");
+            }
           }
         }
       }

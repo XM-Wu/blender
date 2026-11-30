@@ -417,6 +417,22 @@ def check_cross_seam_mirroring():
             for key, values in zip(keys, result):
                 np.testing.assert_allclose(skin.read_values(obj.data, key), values, atol=1e-7)
 
+    # A group contributes its mask, a selected paint layer its weights.
+    paint_key = skin.current_layer(state).key
+    bpy.ops.paint.skin_layer_edit(action='GROUP')
+    group = skin.current_layer(state)
+    mask_key = skin.layer_key(state, group) + "_mask"
+    for item in state.layers:
+        item.selected = item.key in {paint_key, group.key}
+    state.target = 'WEIGHT'
+    skin.write_values(obj.data, mask_key, [.1, .2, .3, .4, .5])
+    for key, values in zip(keys, original):
+        skin.write_values(obj.data, key, values)
+    assert bpy.ops.paint.skin_mirror(scope='ALL', direction='FLIP') == {'FINISHED'}
+    np.testing.assert_allclose(skin.read_values(obj.data, mask_key), [.5, .4, .3, .2, .1])
+    for key, values in zip(keys, reversed(original)):
+        np.testing.assert_allclose(skin.read_values(obj.data, key), values[::-1])
+
 
 def check_ng_group_file():
     """Round-trip an actual Maya 2027 export with per-vertex masks and dormant parent weights."""

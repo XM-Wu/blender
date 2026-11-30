@@ -245,9 +245,9 @@ def update_display_mapping(self, context):
     self.id_data.update_tag()
 
 
-# The radius is saved per mesh object, but it is a tool setting: undoing a
-# paint stroke should restore the weights without also resizing the next stroke.
-_brush_radii = {}
+# Radius and target weight are saved per mesh object. Undoing a
+# stroke should preserve these settings for the next stroke.
+_brush_settings = {}
 
 
 def redraw_brush_settings(self, context):
@@ -261,23 +261,27 @@ def redraw_brush_settings(self, context):
                         region.tag_redraw()
 
 
-def remember_brush_radius(self, context):
-    _brush_radii[self.id_data.session_uid] = self.radius
+def remember_brush_settings(self, context):
+    _brush_settings[self.id_data.session_uid] = (self.radius, self.value)
     redraw_brush_settings(self, context)
 
 
 @bpy.app.handlers.persistent
-def restore_brush_radii(_):
-    if _brush_radii:
+def restore_brush_settings(_):
+    if _brush_settings:
         for obj in bpy.data.objects:
-            radius = _brush_radii.get(obj.session_uid)
-            if radius is not None and obj.is_editable and obj.skin_layers.radius != radius:
-                obj.skin_layers.radius = radius
+            saved = _brush_settings.get(obj.session_uid)
+            if saved is not None and obj.is_editable:
+                radius, value = saved
+                if obj.skin_layers.radius != radius:
+                    obj.skin_layers.radius = radius
+                if obj.skin_layers.value != value:
+                    obj.skin_layers.value = value
 
 
 @bpy.app.handlers.persistent
-def clear_brush_radii(_):
-    _brush_radii.clear()
+def clear_brush_settings(_):
+    _brush_settings.clear()
 
 
 class SkinWeightSettings(PropertyGroup):
@@ -315,9 +319,9 @@ class SkinWeightSettings(PropertyGroup):
     brush_area: EnumProperty(name="Brush Area", default='SURFACE', items=[
         ('SURFACE', "Surface", "Paint connected vertices around the hit face"),
         ('VOLUME', "Volume", "Paint vertices on any shell of this mesh inside the 3D brush sphere")])
-    value: FloatProperty(name="Weight", default=1, min=0, max=1, update=redraw_brush_settings)
+    value: FloatProperty(name="Weight", default=1, min=0, max=1, update=remember_brush_settings)
     strength: FloatProperty(name="Strength", default=1.0, min=0, max=1)
-    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50, update=remember_brush_radius)
+    radius: IntProperty(name="Radius", subtype='PIXEL', min=1, max=2000, default=50, update=remember_brush_settings)
     box_depth: EnumProperty(name="Box Fill Depth", items=(
         ('VIEW', "Follow Viewport", "Use the viewport X-Ray setting"),
         ('VISIBLE', "Visible Only", "Fill visible vertices"),
@@ -1050,14 +1054,14 @@ class SkinBrush:
         return False
 
 
-def brush_error(obj):
+def brush_error(obj, layer=None):
     mod = rig_modifier(obj)
     if not mod or "_skin_source" not in obj:
         return "Select Skin Tools on a mesh with one Armature modifier"
     if obj.get("_skin_modifier") != mod.persistent_uid or obj.get("_skin_armature") != mod.object:
         return "Restore the original Armature modifier and rig before painting"
     state = obj.skin_layers
-    node = current_layer(state)
+    node = layer if layer is not None else current_layer(state)
     while node:
         if not node.enabled:
             return "Enable the active layer and its parent groups before painting"
@@ -1449,9 +1453,9 @@ def refresh_saved_composites(_):
 
 def register():
     bpy.types.Object.skin_layers = PointerProperty(type=SkinWeightSettings)
-    bpy.app.handlers.load_pre.append(clear_brush_radii)
+    bpy.app.handlers.load_pre.append(clear_brush_settings)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
-        handlers.append(restore_brush_radii)
+        handlers.append(restore_brush_settings)
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(clear_influence_cache)
     bpy.app.handlers.load_post.append(refresh_saved_composites)
@@ -1460,10 +1464,10 @@ def register():
 
 
 def unregister():
-    bpy.app.handlers.load_pre.remove(clear_brush_radii)
+    bpy.app.handlers.load_pre.remove(clear_brush_settings)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
-        handlers.remove(restore_brush_radii)
-    _brush_radii.clear()
+        handlers.remove(restore_brush_settings)
+    _brush_settings.clear()
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(clear_influence_cache)
     clear_influence_cache()

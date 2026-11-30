@@ -43,7 +43,9 @@ def slider_bounds(context):
         nav_height = 22
     if prefs.show_navigate_ui and context.space_data.show_gizmo_navigate:
         nav_height += 4 * 30
-    return right - 28 * scale, bottom + 17 * scale, top - (nav_height + 4) * scale, scale
+    bottom += 17 * scale
+    top -= (nav_height + 4) * scale
+    return right - 28 * scale, bottom, (bottom + top) / 2, scale
 
 
 class VIEW3D_GT_paint_weight_slider(Gizmo):

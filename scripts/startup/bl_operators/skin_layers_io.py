@@ -495,6 +495,25 @@ def object_transfer_data(source, unit):
                                           if "xbiped_legacy_name" in bones[name]}))
 
 
+def prune_mapped_layers(plan):
+    """Keep sampled paint with coverage on the target and its ancestor groups."""
+    masks = {}
+    keep = set()
+    for lid, parent, _, _, _, group, _, mask, weights in plan:
+        coverage = masks.get(parent)
+        if mask is not None:
+            coverage = mask > 0 if coverage is None else coverage & (mask > 0)
+        if group:
+            masks[lid] = coverage
+        elif any(np.any(values > 0, where=coverage) if coverage is not None else np.any(values > 0)
+                 for values in weights.values()):
+            keep.add(lid)
+    for lid, parent, *_ in reversed(plan):
+        if lid in keep and parent is not None:
+            keep.add(parent)
+    return [entry for entry in plan if entry[0] in keep]
+
+
 class PAINT_OT_skin_map_from_object(Operator):
     bl_idname = "paint.skin_map_from_object"
     bl_label = "Map Weights from Object"
@@ -543,7 +562,10 @@ class PAINT_OT_skin_map_from_object(Operator):
                 new_mod.object = source_mod.object
                 new_mod.use_deform_preserve_volume = source_mod.use_deform_preserve_volume
             armature = check_binding(target)
-            plan = plan_import(data, target, 'closestPoint', unit, None)
+            mapped = plan_import(data, target, 'closestPoint', unit, None)
+            plan = prune_mapped_layers(mapped)
+            if not plan:
+                raise ValueError("No mapped layers have weight coverage on the target")
             if target.data.users > 1:
                 shared_mesh = target.data
                 target.data = shared_mesh.copy()
@@ -571,7 +593,8 @@ class PAINT_OT_skin_map_from_object(Operator):
                 arm_index = modifiers.find(armature.name)
                 if index < arm_index:
                     modifiers.move(index, arm_index)
-        self.report({'INFO'}, f"Mapped {len(plan)} layers from {source.name} to {target.name}")
+        self.report({'INFO'}, f"Mapped {len(plan)} layers from {source.name} to {target.name}; "
+                              f"skipped {len(mapped) - len(plan)} empty layers")
         return {'FINISHED'}
 
 

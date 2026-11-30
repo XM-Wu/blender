@@ -55,8 +55,14 @@ sock.modifiers.remove(sock.modifiers[0])
 sock.skin_layers.transfer_source = source
 map_object = bpy.ops.paint.skin_map_from_object
 assert map_object() == {'FINISHED'} and skin.rig_modifier(sock).object == rig
-assert len(sock.skin_layers.layers) == len(source.skin_layers.layers)
-check(sock, [.25, .3, .7], [.35, .5, .7])
+assert len(sock.skin_layers.layers) < len(source.skin_layers.layers)
+assert "Second" not in sock.skin_layers.layers
+mapped_leaf = sock.skin_layers.layers["Arm weights"]
+assert mapped_leaf.parent_key == sock.skin_layers.layers["Group"].key
+prefix = skin.layer_key(sock.skin_layers, mapped_leaf) + "_"
+np.testing.assert_allclose(skin.read_values(sock.data, prefix + str(sock.vertex_groups["Arm"].skin_channel)),
+                           [.25, .3, .7], atol=1e-5)
+np.testing.assert_allclose(skin.read_values(sock.data, prefix + "mask"), [.35, .5, .7], atol=1e-5)
 # Native weights can be sampled without initializing layers on the source.
 native = make_mesh("Native", [(-.5, -.5, 0), (.5, -.5, 0), (-.5, .5, 0)], [(0, 1, 2)], [(0, 0)] * 3)
 native.vertex_groups.new(name="Arm").add([1], 1, 'REPLACE')

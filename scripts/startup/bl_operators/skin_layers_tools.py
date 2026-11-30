@@ -227,6 +227,9 @@ class PAINT_OT_skin_rest_pose(Operator):
             from xbone_rigging.hand_grip import clear_pose
             clear_pose(rig)
             rig.update_tag()
+        if rig.get("rigging_role") == "RIG":
+            from xbone_rigging.xbiped_limb import align_neutral_elbows
+            align_neutral_elbows(rig, context.view_layer)
         return {'FINISHED'}
 
 
@@ -459,10 +462,15 @@ def mirror_layer_fields(mesh, fields, vertices, reflected, blend, default=0.):
         skin.write_values(mesh, target, values)
 
 
+def mirror_layers(state):
+    active = skin.current_layer(state)
+    return [layer for layer in state.layers if layer.selected] if active.selected else [active]
+
+
 class PAINT_OT_skin_mirror(LayerTool, Operator):
     bl_idname = "paint.skin_mirror"
     bl_label = "Mirror"
-    bl_description = "Copy weights or mask to the other side of the active layer"
+    bl_description = "Mirror weights or masks on the selected layers"
     bl_options = {'REGISTER', 'UNDO'}
     scope: EnumProperty(name="Bones", items=[
         ('ALL', "All Bones", "Copy the full weight distribution of this layer"),
@@ -483,10 +491,14 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
     def draw(self, context):
         obj = context.active_object
         state = obj.skin_layers
-        layer = skin.current_layer(state)
+        layers = mirror_layers(state)
         layout = self.layout
-        layout.label(text=layer.name, icon='FILE_FOLDER' if layer.is_group else 'MOD_VERTEX_WEIGHT')
-        if layer.is_group or state.target == 'MASK':
+        if len(layers) == 1:
+            layer = layers[0]
+            layout.label(text=layer.name, icon='FILE_FOLDER' if layer.is_group else 'MOD_VERTEX_WEIGHT')
+        else:
+            layout.label(text=f"{len(layers)} selected layers")
+        if all(layer.is_group for layer in layers) or state.target == 'MASK':
             layout.label(text="Layer Mask", icon='MOD_MASK')
         else:
             layout.row(align=True).prop(self, "scope", expand=True)
@@ -497,7 +509,7 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
                     layout.label(text=str(exc), icon='INFO')
                     return
                 layout.label(text=f"{source.name} → {counterpart}", icon='BONE_DATA')
-                if counterpart != source.name:
+                if counterpart != source.name and not any(layer.is_group for layer in layers):
                     return
         layout.prop(self, "direction", text="Direction")
         if self.direction != 'FLIP':
@@ -505,19 +517,23 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
 
     def execute(self, context):
         obj = context.active_object
-        if error := skin.brush_error(obj):
-            self.report({'WARNING'}, error)
-            return {'CANCELLED'}
         state, mesh = obj.skin_layers, obj.data
-        layer = skin.current_layer(state)
-        mask = layer.is_group or state.target == 'MASK'
-        single = self.scope == 'CURRENT' and not mask
+        layers = mirror_layers(state)
+        plans = []
+        source = counterpart = None
         try:
-            if single:
-                source, counterpart = current_mirror_target(obj)
-            elif not mask:
-                used = skin.used_channels(obj, layer)
-                names = {g.skin_channel: mirror_name(obj, g) for g in skin.channels(obj) if g.skin_channel in used}
+            for layer in layers:
+                if error := skin.brush_error(obj, layer):
+                    raise ValueError(f"{layer.name}: {error}")
+                mask = layer.is_group or state.target == 'MASK'
+                single = self.scope == 'CURRENT' and not mask
+                names = {}
+                if single:
+                    source, counterpart = current_mirror_target(obj)
+                elif not mask:
+                    used = skin.used_channels(obj, layer)
+                    names = {g.skin_channel: mirror_name(obj, g) for g in skin.channels(obj) if g.skin_channel in used}
+                plans.append((layer, mask, single, names))
         except ValueError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
@@ -528,20 +544,19 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
             return {'CANCELLED'}
         reflected = pair[vertices]
         skin.unique_storage(obj)
-        prefix = skin.layer_key(state, layer) + "_"
-        if single and counterpart != source.name:
-            mirror_one_channel(obj, prefix, source, counterpart, vertices, reflected)
+        if self.direction == 'FLIP':
+            blend = 1.
         else:
-            if self.direction == 'FLIP':
-                blend = 1.
-            else:
-                # Signed pair separation is zero at fixed points and opposite
-                # at reciprocal matches, including slightly asymmetric ones.
-                dx = x[vertices] - x[reflected]
-                if self.direction == 'NEGATIVE':
-                    dx = -dx
-                blend = (np.clip(.5 - dx / self.seam_width, 0., 1.) if self.seam_width
-                         else .5 - .5 * np.sign(dx))
+            dx = x[vertices] - x[reflected]
+            if self.direction == 'NEGATIVE':
+                dx = -dx
+            blend = (np.clip(.5 - dx / self.seam_width, 0., 1.) if self.seam_width
+                     else .5 - .5 * np.sign(dx))
+        for layer, mask, single, names in plans:
+            prefix = skin.layer_key(state, layer) + "_"
+            if single and counterpart != source.name:
+                mirror_one_channel(obj, prefix, source, counterpart, vertices, reflected)
+                continue
             if mask:
                 fields = {prefix + "mask": prefix + "mask"}
             elif single:

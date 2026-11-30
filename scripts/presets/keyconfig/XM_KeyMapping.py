@@ -166,6 +166,15 @@ def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
         for operator, event, options in curve_items
     ]
 
+    # Pick the connected geometry under the pointer, as in the default keymap.
+    for name, operator in (("Mesh", "mesh.select_linked_pick"), ("UV Editor", "uv.select_linked_pick")):
+        items = _keymap_items(keyconfig_data, name)
+        items[:] = [item for item in items if not (
+            item[1].get("type") == 'L'
+            and not any(item[1].get(mod) for mod in ("shift", "ctrl", "alt", "oskey", "hyper", "key_modifier"))
+        )]
+        items.append((operator, {"type": 'L', "value": 'PRESS'}, {"properties": [("deselect", False)]}))
+
     # Shift+V is the only keyboard shortcut for vertex/edge slide.
     mesh_items = _keymap_items(keyconfig_data, "Mesh")
     # Mesh-only overrides; global framing and transform modal keys stay intact.

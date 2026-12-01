@@ -2,6 +2,8 @@
 """Tetrahedral soft tissue attached to a weighted patch of a deforming mesh."""
 
 import numpy as np
+from mathutils import Vector
+from mathutils.geometry import closest_point_on_tri
 
 
 # Only a leading stack of index-preserving deformation modifiers can feed the patch.
@@ -33,18 +35,183 @@ def group_weights(obj, name, missing):
                      for v in obj.data.vertices])
 
 
+def weld_patch_seams(points, rest, faces, pin_class):
+    """Join matching, oppositely wound open edges on the simulation copy only."""
+    directed = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    _, first, counts = np.unique(np.sort(directed, axis=1), axis=0, return_index=True, return_counts=True)
+    # Require coincident endpoints both before and after skinning.
+    keys = np.column_stack((rest, points, pin_class))
+    _, location = np.unique(keys, axis=0, return_inverse=True)
+    location = location.ravel()
+    edges = {}
+    for edge in first[counts == 1]:
+        a, b = directed[edge]
+        i, j = location[a], location[b]
+        edges.setdefault((min(i, j), max(i, j)), []).append((a, b, edge // 3))
+    parent = np.arange(len(points))
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for pairs in edges.values():
+        if len(pairs) == 2:
+            (a, b, f), (c, d, g) = pairs
+            tri = points[faces[[f, g]]]
+            normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            if normals[0] @ normals[1] <= 0:
+                continue
+            if location[a] == location[d] and location[b] == location[c] and location[a] != location[b]:
+                parent[root(d)] = root(a)
+                parent[root(c)] = root(b)
+    return np.array([root(i) for i in range(len(points))])
+
+
+def simplify_patch(points, faces, pin_class, ratio):
+    """Collapse short edges of thin triangles without crossing seams or pin boundaries."""
+    remap = np.arange(len(points))
+    lengths = np.linalg.norm(points[faces] - points[np.roll(faces, 1, axis=1)], axis=2)
+    threshold = np.median(lengths) * ratio
+    while True:
+        tri = points[faces]
+        area = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        edges = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2)
+        height = np.linalg.norm(area, axis=1) / np.maximum(edges.max(axis=1), 1e-30)
+        thin = np.flatnonzero(height < threshold)
+        if not len(thin):
+            break
+        incident = [[] for _ in points]
+        for j, face in enumerate(faces):
+            for vertex in face:
+                incident[vertex].append(j)
+        changed = set()
+        remove = np.zeros(len(faces), dtype=bool)
+        # Disjoint one-rings can be simplified in the same pass.
+        for i in thin[np.argsort(height[thin])]:
+            side = edges[i].argmin()
+            a, b = faces[i, side], faces[i, (side + 1) % 3]
+            if a in changed or b in changed or edges[i, side] > 2 * threshold or pin_class[a] != pin_class[b]:
+                continue
+            fa, fb = set(incident[a]), set(incident[b])
+            shared = sorted(fa & fb)
+            if len(shared) not in (1, 2):
+                continue
+            around_a = faces[sorted(fa)]
+            around_b = faces[sorted(fb)]
+            common = np.intersect1d(around_a, around_b)
+            if not np.array_equal(common, np.unique(faces[shared])):
+                continue
+            neighbors, counts = np.unique(around_b, return_counts=True)
+            boundary = neighbors[(neighbors != b) & (counts == 1)]
+            if len(shared) == 1:
+                if len(boundary) != 2 or a not in boundary:
+                    continue
+            elif len(boundary):
+                continue
+            if np.any(counts[neighbors != b] > 2):
+                continue
+            # Preserve boundary topology and reject flips, duplicate faces
+            # and collapses that introduce a thinner triangle elsewhere.
+            remaining = sorted(fb - fa)
+            if not remaining or not fa - fb:
+                continue
+            local = faces[remaining].copy()
+            local[local == b] = a
+            if set(map(tuple, np.sort(local, axis=1))) & set(map(tuple, np.sort(around_a, axis=1))):
+                continue
+            p = points[local]
+            new_area = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+            if np.any(np.einsum("ij,ij->i", new_area, area[remaining]) <= 0):
+                continue
+            new_edges = np.linalg.norm(p - np.roll(p, -1, axis=1), axis=2)
+            if np.any(np.linalg.norm(new_area, axis=1) < new_edges.max(axis=1) * height[sorted(fb)].min()):
+                continue
+            changed.update(around_a.ravel())
+            changed.update(neighbors)
+            faces[remaining] = local
+            remove[shared] = True
+            remap[remap == b] = a
+        if not changed:
+            break
+        faces = faces[~remove]
+    return faces, remap
+
+
 class SurfaceRegion:
-    def __init__(self, obj, weights, pinning):
+    def __init__(self, obj, weights, pinning, world, proxy='BALANCED'):
         mesh = obj.data
         mesh.calc_loop_triangles()
         triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get('vertices', triangles)
         triangles = triangles.reshape(-1, 3)
+        self.shells = []
+        # The volume of a closed display mesh includes the tissue outside the
+        # painted patch. Keep disconnected shells and their pressure independent.
+        labels = np.arange(len(weights))
+        while True:
+            old = labels.copy()
+            np.minimum.at(labels, triangles.ravel(), np.repeat(old[triangles].min(axis=1), 3))
+            labels = labels[labels]
+            if np.array_equal(labels, old):
+                break
+        for island in np.unique(labels[weights > 0]):
+            faces = triangles[labels[triangles[:, 0]] == island]
+            if not len(faces):
+                continue
+            ids, local = np.unique(faces, return_inverse=True)
+            local = local.reshape(-1, 3)
+            directed = local[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+            pairs, edges, counts = np.unique(np.sort(directed, axis=1), axis=0, return_inverse=True, return_counts=True)
+            if np.all(counts == 2) and not np.any(np.bincount(edges.ravel(), weights=np.sign(directed[:, 1]-directed[:, 0]))):
+                mobility = weights[ids].copy()
+                if pinning is not None:
+                    mobility[pinning[ids] > .5] = 0
+                neighbors = np.concatenate((pairs, pairs[:, ::-1]))
+                self.shells.append((ids, local, mobility, neighbors.T))
         triangles = triangles[np.any(weights[triangles] > 0., axis=1)]
         if not len(triangles):
             raise ValueError("The simulation region needs weighted vertices on a face")
-        self.ids, faces = np.unique(triangles, return_inverse=True)
-        self.faces = faces.reshape(-1, 3)
+        self.output_ids, faces = np.unique(triangles, return_inverse=True)
+        points = world[self.output_ids]
+        pin_class = (weights[self.output_ids] == 0.).astype(int)
+        if pinning is not None:
+            pin_class += 2 * (pinning[self.output_ids] > .5)
+        faces = faces.reshape(-1, 3)
+        if proxy == 'ORIGINAL':
+            seam = remap = np.arange(len(points))
+        else:
+            rest = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+            mesh.vertices.foreach_get("co", rest.ravel())
+            seam = weld_patch_seams(points, rest[self.output_ids], faces, pin_class)
+            faces, remap = simplify_patch(points, seam[faces], pin_class, .8 if proxy == 'FAST' else .35)
+        retained, indices = np.unique(faces, return_inverse=True)
+        self.faces = indices.reshape(-1, 3)
+        self.ids = self.output_ids[retained]
+        closed_ids = np.concatenate([s[0] for s in self.shells]) if self.shells else []
+        self.open_faces = ~np.isin(self.ids[self.faces[:, 0]], closed_ids)
+        self.output_nodes = np.searchsorted(retained, remap[seam])
+        # Interpolate removed vertices on the surviving one-ring of their
+        # representative. A nearby garment or another island cannot steal the bind.
+        self.bound_rows = np.flatnonzero(remap[seam] != seam)
+        self.bind_faces = np.empty((len(self.bound_rows), 3), dtype=np.int32)
+        self.bind_weights = np.empty((len(self.bound_rows), 3))
+        rings = [[] for _ in retained]
+        for face in self.faces:
+            for node in face:
+                rings[node].append(face)
+        for row, vertex in enumerate(self.bound_rows):
+            p = Vector(points[vertex])
+            best = np.inf
+            for face in rings[self.output_nodes[vertex]]:
+                tri = points[retained[face]]
+                q = closest_point_on_tri(p, *(Vector(v) for v in tri))
+                distance = (p - q).length_squared
+                if distance < best:
+                    best = distance
+                    uv = np.linalg.lstsq((tri[1:] - tri[0]).T, np.asarray(q) - tri[0], rcond=None)[0]
+                    bary = np.clip([1 - uv.sum(), *uv], 0, 1)
+                    self.bind_faces[row], self.bind_weights[row] = face, bary / bary.sum()
+        self.output_weights = weights[self.output_ids, None]
         n = len(self.ids)
         self.tets = np.column_stack((n + np.arange(len(self.faces)), self.faces))
         self.weights = weights[self.ids, None]
@@ -56,13 +223,21 @@ class SurfaceRegion:
         self.edges = np.unique(np.sort(self.faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
         self.degree = np.bincount(self.edges.ravel(), minlength=n)[:, None]
 
+    def display_offsets(self, offsets):
+        result = offsets[self.output_nodes]
+        result[self.bound_rows] = np.einsum('ij,ijk->ik', self.bind_weights, offsets[self.bind_faces])
+        return self.output_weights * result
+
     def nodes(self, surface, depth):
         tri = surface[self.faces]
         normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         area = np.linalg.norm(normal, axis=1)
         if not np.isfinite(area).all() or np.any(area == 0.):
             raise ValueError("The simulation region contains a collapsed face")
-        interior = tri.mean(axis=1) - depth * normal / area[:, None]
+        # Project the apex over the incenter to give narrow faces balanced side walls.
+        sides = np.linalg.norm(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], axis=2)
+        center = np.einsum('ij,ijk->ik', sides / sides.sum(axis=1)[:, None], tri)
+        interior = center - depth * normal / area[:, None]
         return np.concatenate((surface, interior))
 
     def pose_rotations(self, old, new):
@@ -98,3 +273,89 @@ class SurfaceRegion:
         np.add.at(average, a, offsets[b])
         np.add.at(average, b, offsets[a])
         return offsets + amount * (average / self.degree - offsets)
+
+    def retain_surface(self, positions, gel, fraction):
+        """Correct compressed tissue on the smoothed, contact-projected surface."""
+        n = len(self.ids)
+        apex = gel.x[n:]
+        mobility = gel.inverse_mass[:n]
+        moved = False
+        for _ in range(32):
+            u, v, w = (positions[self.faces] - apex[:, None]).transpose(1, 0, 2)
+            vw = np.cross(v, w)
+            six = gel.orientation * np.einsum('ij,ij->i', u, vw)
+            deficit = 6 * fraction * gel.volume - six
+            bad = self.open_faces & (deficit > 6e-5 * gel.volume)
+            if not bad.any():
+                break
+            ids = self.faces[bad]
+            grad = np.stack((vw[bad], np.cross(w[bad], u[bad]), np.cross(u[bad], v[bad])), axis=1)
+            grad *= gel.orientation[bad, None, None]
+            direction = mobility[ids, None] * grad
+            denom = np.einsum("ijk,ijk->i", grad, direction)
+            gain = np.divide(deficit[bad], denom, out=np.zeros_like(denom), where=denom > 1e-24)
+            corr = (gain[:, None, None] * direction).reshape(-1, 3)
+            flat = ids.ravel()
+            delta = np.column_stack([np.bincount(flat, weights=a, minlength=n) for a in corr.T])
+            delta /= np.maximum(1, np.bincount(flat, minlength=n))[:, None]
+            # Limit each update by its own tissue depth; a small triangle elsewhere
+            # on the garment must not throttle the recovery of the whole patch.
+            bound = np.full(n, np.inf)
+            top_area = np.linalg.norm(np.cross(v[bad] - u[bad], w[bad] - u[bad]), axis=1)
+            np.minimum.at(bound, flat, np.repeat(2 * gel.volume[bad] / np.maximum(top_area, 1e-24), 3))
+            delta *= np.minimum(1., bound[:, None] /
+                                np.maximum(np.linalg.norm(delta, axis=1, keepdims=True), 1e-24))
+            if not np.any(delta):
+                break
+            positions += delta
+            moved = True
+        return moved
+
+    def retain_shells(self, rest, delta, fraction, project):
+        """Recover visible volume with a smooth outward motion on the mobile patch."""
+        for ids, faces, mobility, (src, dst) in self.shells:
+            base = rest[ids]
+            origin = base.mean(axis=0)
+            def measure(points):
+                a, b, c = (points - origin)[faces].transpose(1, 0, 2)
+                normals = np.cross(b - a, c - a)
+                return np.einsum('ij,ij->', a, normals) / 6., normals
+            volume, normals = measure(base)
+            sign = np.sign(volume)
+            normals *= sign
+            def vertex_vectors(normals):
+                return np.column_stack([np.bincount(faces.ravel(), weights=np.repeat(axis, 3),
+                                        minlength=len(ids)) for axis in normals.T])
+            direction = vertex_vectors(normals)
+            direction *= (mobility / np.maximum(np.linalg.norm(direction, axis=1), 1e-24))[:, None]
+            points = base + delta[ids]
+            if fraction * abs(volume) - sign * measure(points)[0] <= 1e-4 * abs(volume):
+                continue
+            # Diffuse displacement across the contact rim and ease pressure in
+            # from pinned seams. Equal radial offsets across a binary mask tear
+            # the silhouette at the last mobile vertex.
+            rest_edges = np.maximum(np.linalg.norm(base[src] - base[dst], axis=1), 1e-16)
+            weights = 1. / rest_edges
+            weights /= np.bincount(src, weights=weights, minlength=len(ids))[src]
+            free = mobility > 0
+            taper = mobility.copy()
+            for _ in range(8):
+                taper = np.minimum(mobility, np.bincount(src, weights=weights * taper[dst]))
+            direction *= taper[:, None]
+            for _ in range(32):
+                shift = points - base
+                smooth = np.column_stack([np.bincount(src, weights=weights * axis[dst]) for axis in shift.T])
+                candidate = points + .65 * mobility[:, None] * (smooth - shift)
+                project(points, candidate, free)
+                points = candidate
+                current, normals = measure(points)
+                deficit = fraction * abs(volume) - sign * current
+                if deficit <= 1e-4 * abs(volume):
+                    continue
+                slope = sign * np.einsum('ij,ij->', vertex_vectors(normals), direction) / 6.
+                if slope <= 1e-16:
+                    break
+                candidate = points + direction * min(deficit / slope, abs(volume)**(1/3) * .12)
+                project(points, candidate, free)
+                points = candidate
+            delta[ids] = points - base

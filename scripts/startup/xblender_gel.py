@@ -144,7 +144,7 @@ def simulation_input(context, obj):
         raise
 
 
-def simulation_mesh(obj, rest, cfg, pinning):
+def simulation_mesh(obj, rest, cfg, pinning, *, resolution=None):
     mesh = obj.data
     mesh.calc_loop_triangles()
     faces = np.array([face.vertices[:] for face in mesh.loop_triangles], dtype=np.int32)
@@ -184,7 +184,7 @@ def simulation_mesh(obj, rest, cfg, pinning):
 
     ico = bmesh.new()
     try:
-        bmesh.ops.create_icosphere(ico, subdivisions=int(cfg.resolution), radius=1.)
+        bmesh.ops.create_icosphere(ico, subdivisions=int(resolution or cfg.resolution), radius=1.)
         ico.verts.index_update()
         directions = np.array([v.co[:] for v in ico.verts])
         shell_faces = np.array([[v.index for v in f.verts] for f in ico.faces])
@@ -240,6 +240,7 @@ class GelSettings(bpy.types.PropertyGroup):
                         default=22000, min=10, soft_max=100000)
     volume_retention: FloatProperty(name="Volume Retention", subtype='PERCENTAGE', default=98., min=0., max=100.,
                                     description="Minimum target volume under pressure, as a percentage of rest volume")
+    use_volume_retention: BoolProperty(name="Preserve Volume", default=True)
     damping: FloatProperty(name="Velocity Damping", description="Damping per second; attached soft bodies damp local deformation more than swinging motion",
                            default=2.0, min=0, soft_max=10)
     friction: FloatProperty(name="Contact Friction", default=.55, min=0, soft_max=1)
@@ -255,6 +256,11 @@ class GelSettings(bpy.types.PropertyGroup):
                             description="Stationary contact plane through this object's origin with local +Z facing up")
     region_group: StringProperty(name="Simulation Region",
                                  description="Simulate a weighted surface region attached to the mesh; leave empty to simulate the whole volume")
+    region_proxy: EnumProperty(name="Region Proxy", items=(
+        ('ORIGINAL', "Original Surface", "Use the painted triangles without welding or simplification"),
+        ('BALANCED', "Balanced", "Weld matched seams and simplify thin triangles"),
+        ('FAST', "Fast", "Use a coarser proxy for faster preview with less local detail")),
+        default='BALANCED')
     region_depth: FloatProperty(name="Tissue Depth", subtype='DISTANCE', default=.03, min=.00001,
                                 description="Depth of the attached tissue beneath the selected surface")
     pin_group: StringProperty(name="Pin Group", description="Fix surface nodes with interpolated weight above 0.5")
@@ -520,11 +526,34 @@ class Simulation:
         world = transform(source, matrix) * meters
         weights = group_weights(obj, cfg.region_group, "The simulation region vertex group is missing") if cfg.region_group else None
         pinning = pin_weights(obj, cfg)
-        self.region = SurfaceRegion(obj, weights, pinning) if weights is not None else None
+        self.region = None
         self.after_skin = follows_skin(obj)
-        self.skin_pins = self.after_skin and not self.region and pinning is not None
+        self.skin_pins = self.after_skin and weights is None and pinning is not None
         if self.after_skin:
             world = self.input_surface(context, source, matrix, meters)
+        solid = None
+        if weights is not None:
+            self.region = SurfaceRegion(obj, weights, pinning, world, cfg.region_proxy)
+            # On a closed solid the fixed end is a boundary condition. Pinning
+            # an apex just beneath EVERY mobile face instead creates a stiff coating.
+            if (cfg.region_proxy != 'ORIGINAL' and len(self.region.shells) == 1 and len(self.region.shells[0][0]) == count
+                    and pin_matrix is None and source_obj is None and not obj.data.shape_keys):
+                fixed = weights == 0
+                if pinning is not None:
+                    fixed |= pinning > .5
+                try:
+                    candidate = simulation_mesh(obj, world, cfg, fixed, resolution='2' if cfg.region_proxy == 'FAST' else cfg.resolution)
+                except ValueError:
+                    candidate = None  # Concave patches still use their local tissue mesh.
+                if candidate is not None:
+                    surface_pins = candidate[2][-len(candidate[-1]):]
+                    if not surface_pins.all() and (not fixed.any() or surface_pins.any()):
+                        solid = candidate
+                        self.region = None
+                        self.skin_pins = True
+                        pinning = np.maximum(1. - weights, pinning if pinning is not None else 0.)
+            if self.region:
+                world = world[self.region.ids]
         self.contacts = SceneContacts(obj, meters)
         self.contacts.sample(context, 0.)
         floor = self.ground(cfg, meters)
@@ -558,7 +587,7 @@ class Simulation:
             self.driven_pins = explicit[pinned]
         else:
             (nodes, tets, pinned, self.attach, self.weights, surface, self.stencil,
-             self.skin_triangles, self.skin_bary) = simulation_mesh(obj, world, cfg, pinning)
+             self.skin_triangles, self.skin_bary) = solid or simulation_mesh(obj, world, cfg, pinning)
             explicit = pinned.copy()
             self.core_weights = None
             if self.after_skin and pin_matrix is None:
@@ -568,7 +597,7 @@ class Simulation:
                     pinned[:-len(shell)] = True
                     basis = np.column_stack((np.ones(len(shell)), shell - nodes[0]))
                     self.core_weights = np.linalg.lstsq(basis.T, [1., 0., 0., 0.], rcond=None)[0]
-                elif not explicit.any():
+                elif not explicit.any() and solid is None:
                     raise ValueError("The pin group does not cover a simulation node; enlarge it or increase resolution")
         if pin_matrix is not None:
             if not np.any(explicit):
@@ -600,6 +629,9 @@ class Simulation:
             points = np.empty(3 * len(source), dtype=np.float32)
             mesh.vertices.foreach_get('co', points)
             source = points.reshape(-1, 3)
+        if self.region and self.region.shells:
+            self.shell_rest = transform(source.astype(np.float64, copy=False), matrix) * meters
+            return self.shell_rest[self.region.ids]
         if self.region:
             source = source[self.region.ids]
         return transform(source.astype(np.float64, copy=False), matrix) * meters
@@ -689,6 +721,8 @@ class Simulation:
                 ns = len(surface_motion)
                 if self.core_weights is None:
                     targets = (gel.rest[-ns:] + surface_motion)[gel.pinned[-ns:]]
+                    if not len(targets):
+                        targets = None
                 else:
                     center_motion = self.core_weights @ surface_motion
                     layers = (len(gel.rest) - 1) // ns
@@ -697,7 +731,8 @@ class Simulation:
                         core_motion.append(center_motion + (surface_motion - center_motion) * (layer / layers))
                     targets = gel.rest[gel.pinned] + np.concatenate(core_motion)
         gel = self.gel
-        gel.volume_retention = cfg.volume_retention * .01
+        retention = cfg.volume_retention * .01 if cfg.use_volume_retention else 0.
+        gel.volume_retention = 0. if self.region else retention
         self.contacts.sample(context, seconds, gel, interactive)
         gel.mesh_contacts = self.contacts if self.contacts.meshes else None
         if cfg.incline and cfg.incline.session_uid in self.contacts.meshes:
@@ -871,8 +906,22 @@ class Simulation:
         self.previous = current
         if self.region:
             delta = np.zeros_like(self.source)
-            local = ((positions - self.world) / meters) @ np.asarray(matrix.to_3x3().inverted()).T
-            delta[self.region.ids] = self.region.weights * local
+            if retention and self.region.open_faces.any():
+                before = positions.copy()
+                if self.region.retain_surface(positions, gel, retention):
+                    project_skin_contacts(positions, current, radius, floor, incline)
+                    if gel.mesh_contacts:
+                        self.contacts.project(before, positions, None, ~gel.pinned[:len(positions)], 0., 1., seconds, cfg.friction)
+            delta[self.region.output_ids] = self.region.display_offsets(positions - self.world)
+            if retention and self.region.shells:
+                def project(previous, points, mobile):
+                    fixed = points[~mobile].copy()
+                    project_skin_contacts(points, current, radius, floor, incline)
+                    if gel.mesh_contacts:
+                        self.contacts.project(previous, points, None, mobile, 1., 1., seconds, cfg.friction)
+                    points[~mobile] = fixed
+                self.region.retain_shells(self.shell_rest, delta, retention, project)
+            delta = (delta / meters) @ np.asarray(matrix.to_3x3().inverted()).T
             return delta
         if self.after_skin:
             if self.skin_pins:
@@ -1112,7 +1161,8 @@ class LiveGel:
 
     def signature(self):
         cfg = self.obj.volumetric_gel
-        return (self.obj.data, cfg.resolution, cfg.region_group, cfg.region_depth, cfg.pin_group, cfg.pin_target, cfg.incline, cfg.collider)
+        return (self.obj.data, cfg.resolution, cfg.region_group, cfg.region_proxy, cfg.region_depth,
+                cfg.pin_group, cfg.pin_target, cfg.incline, cfg.collider)
 
     def grab_at(self, hit):
         """Pick a patch on the deformed surface, keeping its initial offset from the cursor."""
@@ -1210,7 +1260,7 @@ class TimelineGel(LiveGel):
 
     def parameters(self):
         cfg = self.obj.volumetric_gel
-        return (tuple(getattr(cfg, field) for field in MATERIAL_FIELDS), cfg.volume_retention, cfg.ground_mode, cfg.floor,
+        return (tuple(getattr(cfg, field) for field in MATERIAL_FIELDS), cfg.use_volume_retention, cfg.volume_retention, cfg.ground_mode, cfg.floor,
                 cfg.radius, tuple(cfg.start), tuple(cfg.end), self.sim.scene.use_gravity, tuple(self.sim.scene.gravity))
 
     def tick(self):
@@ -1263,23 +1313,138 @@ class TimelineGel(LiveGel):
         return .001 if self.sample_index < target else 1 / 60
 
 
+class GelBake(LiveGel):
+    """Accumulate timeline samples in order and commit the cache only on completion."""
+
+    def __init__(self, context, obj, manual):
+        scene = context.scene
+        self.manual = manual
+        self.committed = False
+        self.return_frame = scene.frame_current, scene.frame_subframe
+        self.rate = obj.volumetric_gel.timeline_samples
+        self.start = scene.frame_start - obj.volumetric_gel.settle_frames
+        self.total = (scene.frame_end - self.start) * self.rate
+        count = len(obj.data.vertices)
+        if count == 0 or self.total < 0 or (self.total + 1) * count >= 2 ** 31:
+            raise ValueError("Unsupported soft body mesh or bake range")
+        self.samples = np.empty((1 + self.total, count, 3), dtype=np.float32)
+        self.samples[0].fill(0)
+        self.index = 0
+        self.displayed_sample = None
+        cached = cache_modifier(obj)
+        cached_end = cached.node_group.get("partial_end", self.start) if cached else self.start
+        self.persisted_index = 0 if manual else max(0, round((cached_end - self.start) * self.rate))
+        self.seconds = scene.render.fps_base / scene.render.fps
+        try:
+            scene.frame_set(self.start)
+            super().__init__(context, obj)
+        finally:
+            scene.frame_set(self.return_frame[0], subframe=self.return_frame[1])
+
+    def tick(self):
+        context = bpy.context
+        self.check_setup(context)
+        scene = self.sim.scene
+        request = scene.frame_current, scene.frame_subframe
+        target = self.total
+        if not self.manual:
+            playing = any(w.scene == scene and w.screen.is_animation_playing for w in context.window_manager.windows)
+            if not playing:
+                self.persist_partial()
+                if self.persisted_index:
+                    cache_modifier(self.obj).show_viewport = True
+                    self.mod.show_viewport = False
+                return .05
+            target = min(self.total, max(0, math.ceil((request[0] + request[1] - self.start) * self.rate)))
+            if target <= self.persisted_index and self.persisted_index:
+                # Geometry Nodes reads completed frames directly, including subframes.
+                self.mod.show_viewport = False
+                cache_modifier(self.obj).show_viewport = True
+                return self.STEP
+            if self.persisted_index:
+                cache_modifier(self.obj).show_viewport = False
+                self.mod.show_viewport = True
+        deadline = time.monotonic() + .025
+        while self.index < target:
+            i = self.index + 1
+            self.samples[i] = timeline_sample(context, self.sim, self.start, i, self.rate, self.seconds)
+            self.index = i
+            if time.monotonic() >= deadline:
+                break
+        index = min(self.index, target)
+        if not self.manual and index == target and (scene.frame_current, scene.frame_subframe) != request:
+            scene.frame_set(request[0], subframe=request[1])
+        self.publish(self.sim.preview_base + self.samples[index])
+        self.displayed_sample = index
+        redraw_preview_controls()
+        if self.index == self.total:
+            install_cache(self.obj, self.start, self.samples)
+            cache_modifier(self.obj).show_viewport = True
+            self.committed = True
+            stop_live(from_timer=True)
+            return None
+        return .001
+
+    def persist_partial(self):
+        if self.manual or self.index <= self.persisted_index:
+            return
+        install_cache(self.obj, self.start, self.samples[:self.index + 1])
+        mod = cache_modifier(self.obj)
+        mod.node_group["partial_end"] = self.start + self.index / self.rate
+        mod.show_viewport = True
+        self.mod.show_viewport = False
+        self.persisted_index = self.index
+
+
+def needs_timeline_cache(obj):
+    mod = cache_modifier(obj)
+    return not mod or "partial_end" in mod.node_group
+
+
+def begin_bake(context, obj, manual):
+    global _live, _live_error
+    stop_live()
+    if manual:
+        pause_playback(context.scene, restore=False)
+    try:
+        _live = GelBake(context, obj, manual)
+    except Exception:
+        clean_live_data()
+        raise
+    _live_error = ""
+    bpy.app.timers.register(live_tick, first_interval=.001)
+    redraw_preview_controls()
+
+
 @persistent
 def on_playback(scene, *_):
     # Playback-pre precedes installation of Blender's animation timer.
+    if isinstance(_live, GelBake):
+        return
     if _live and _live.sim.scene == scene and not isinstance(_live, TimelineGel):
         def keep_paused():
             if _live and _live.sim.scene == scene and not isinstance(_live, TimelineGel):
                 pause_playback(scene, restore=True)
             return None
         bpy.app.timers.register(keep_paused)
-    elif not _live:
-        obj = bpy.context.object
+    elif not _live or isinstance(_live, TimelineGel):
+        obj = _live.obj if _live else bpy.context.object
+        if not (obj and obj.type == 'MESH' and obj.volumetric_gel.enabled and
+                obj.volumetric_gel.simulation_mode == 'TIMELINE'):
+            obj = next((o for o in bpy.context.view_layer.objects if o.type == 'MESH' and
+                        o.volumetric_gel.enabled and o.volumetric_gel.simulation_mode == 'TIMELINE'
+                        and o.mode == 'OBJECT' and needs_timeline_cache(o)), None)
         if (obj and obj.type == 'MESH' and obj.is_editable and obj.mode == 'OBJECT' and
                 obj.volumetric_gel.enabled and obj.volumetric_gel.simulation_mode == 'TIMELINE' and
-                not cache_modifier(obj)):
+                needs_timeline_cache(obj)):
             def begin():
-                if not _live and bpy.context.scene == scene and obj.volumetric_gel.simulation_mode == 'TIMELINE':
-                    mode_changed(obj.volumetric_gel, bpy.context)
+                global _live_error
+                if ((_live is None or isinstance(_live, TimelineGel)) and bpy.context.scene == scene
+                        and obj.volumetric_gel.simulation_mode == 'TIMELINE'):
+                    try:
+                        begin_bake(bpy.context, obj, False)
+                    except (ValueError, RuntimeError, MemoryError) as exc:
+                        _live_error = str(exc)
                 return None
             bpy.app.timers.register(begin)
 
@@ -1312,8 +1477,16 @@ def stop_live(from_timer=False):
     if not from_timer and bpy.app.timers.is_registered(live_tick):
         bpy.app.timers.unregister(live_tick)
     if _live is not None:
+        previous = _live
         _live = None
+        if isinstance(previous, GelBake) and previous.persisted_index:
+            cached = cache_modifier(previous.obj)
+            if cached:
+                cached.show_viewport = True
         clean_live_data()
+        if isinstance(previous, GelBake) and previous.manual:
+            frame, sub = previous.return_frame
+            previous.sim.scene.frame_set(frame, subframe=sub)
         redraw_preview_controls()
 
 
@@ -1321,7 +1494,7 @@ def live_tick():
     global _live_error
     try:
         return _live.tick() if _live else None
-    except (ReferenceError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+    except (ReferenceError, RuntimeError, ValueError, MemoryError, FloatingPointError, np.linalg.LinAlgError) as exc:
         _live_error = str(exc)
         print("Volumetric Soft Body preview:", _live_error)
         stop_live(from_timer=True)
@@ -1350,6 +1523,8 @@ def start_live(context, obj):
 def before_file(*_):
     global _resume_uid
     _resume_uid = None
+    if isinstance(_live, GelBake):
+        _live.persist_partial()
     stop_live()
 
 
@@ -1435,7 +1610,7 @@ class GEL_OT_grab(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(_live and not isinstance(_live, TimelineGel) and context.area and context.area.type == 'VIEW_3D' and
+        return bool(_live and not isinstance(_live, (TimelineGel, GelBake)) and context.area and context.area.type == 'VIEW_3D' and
                     context.region and context.region.type == 'WINDOW' and
                     context.active_object == _live.obj and _live.obj.volumetric_gel.use_grab and
                     _live.grip is None and context.mode == 'OBJECT')
@@ -1479,8 +1654,31 @@ class GEL_OT_grab(bpy.types.Operator):
 
 
 def live_header(self, context):
-    if _live and context.scene == _live.sim.scene:
+    if isinstance(_live, GelBake) and context.scene == _live.sim.scene:
+        draw_bake_progress(self.layout)
+    elif _live and context.scene == _live.sim.scene:
         self.layout.operator(GEL_OT_live.bl_idname, text="Stop Soft Body Preview", icon='PAUSE').running = False
+
+
+def draw_bake_progress(layout):
+    job = _live
+    row = layout.row(align=True)
+    frame = job.start + job.index // job.rate
+    row.progress(factor=job.index / max(1, job.total), type='BAR',
+                 text=f"Bake {100 * job.index / max(1, job.total):.0f}%  ·  {frame} / {job.sim.scene.frame_end}")
+    row.operator("object.cancel_soft_body_bake", text="Cancel Bake", icon='CANCEL')
+
+
+class GEL_OT_cancel_bake(bpy.types.Operator):
+    bl_idname = "object.cancel_soft_body_bake"
+    bl_label = "Cancel Bake"
+
+    def execute(self, context):
+        if not isinstance(_live, GelBake):
+            return {'CANCELLED'}
+        pause_playback(_live.sim.scene, restore=False)
+        stop_live()
+        return {'FINISHED'}
 
 
 class GEL_OT_edit(bpy.types.Operator):
@@ -1495,6 +1693,27 @@ class GEL_OT_edit(bpy.types.Operator):
     def poll(cls, context):
         obj = context.object
         return bool(obj and obj.type == 'MESH' and obj.is_editable and context.mode == 'OBJECT')
+
+    def invoke(self, context, event):
+        if self.action != 'BAKE':
+            return self.execute(context)
+        try:
+            begin_bake(context, context.object, True)
+        except (ValueError, RuntimeError, MemoryError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.job = _live
+        self.timer = context.window_manager.event_timer_add(.1, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if _live is self.job and event.type == 'ESC' and event.value == 'PRESS':
+            stop_live()
+        if _live is self.job:
+            return {'PASS_THROUGH'}
+        context.window_manager.event_timer_remove(self.timer)
+        return {'FINISHED'} if self.job.committed else {'CANCELLED'}
 
     def execute(self, context):
         obj = context.object
@@ -1557,6 +1776,15 @@ class GEL_PT_physics(bpy.types.Panel):
         values = tuple(getattr(cfg, name) for name in MATERIAL_FIELDS)
         label = next((name for name, parameters in MATERIALS.values() if np.allclose(parameters, values)),
                      "Custom Material")
+        if isinstance(_live, GelBake):
+            if not _live.manual and _live.persisted_index and not context.screen.is_animation_playing:
+                layout.label(text=f"Cached through frame {_live.start + _live.persisted_index / _live.rate:g}")
+                row = layout.row()
+                row.operator(GEL_OT_edit.bl_idname, text="Bake Soft Body").action = 'BAKE'
+                row.operator(GEL_OT_edit.bl_idname, text="Clear Bake").action = 'CLEAR'
+                return
+            draw_bake_progress(layout)
+            return
         layout.prop(cfg, "simulation_mode", expand=True)
         row = layout.row()
         row.label(text="Material Preset")
@@ -1580,13 +1808,17 @@ class GEL_PT_physics(bpy.types.Panel):
         setup = layout.column()
         setup.enabled = not live
         setup.prop_search(cfg, "region_group", obj, "vertex_groups")
+        if cfg.region_group:
+            setup.prop(cfg, "region_proxy")
         setup.prop(cfg, "region_depth" if cfg.region_group else "resolution")
         setup.prop(cfg, "settle_frames")
         if timeline:
             setup.prop(cfg, "timeline_samples")
         for prop in MATERIAL_FIELDS:
             layout.prop(cfg, prop)
-        layout.prop(cfg, "volume_retention")
+        layout.prop(cfg, "use_volume_retention")
+        if cfg.use_volume_retention:
+            layout.prop(cfg, "volume_retention")
         layout.prop(cfg, "ground_mode")
         if cfg.ground_mode != 'OFF':
             layout.prop(cfg, 'floor')
@@ -1607,7 +1839,7 @@ class GEL_PT_physics(bpy.types.Panel):
 
 
 
-classes = (GelSettings, GEL_OT_edit, GEL_OT_live, GEL_OT_preset, GEL_OT_grab, GEL_PT_physics)
+classes = (GelSettings, GEL_OT_cancel_bake, GEL_OT_edit, GEL_OT_live, GEL_OT_preset, GEL_OT_grab, GEL_PT_physics)
 handlers = ((bpy.app.handlers.animation_playback_pre, on_playback),
             (bpy.app.handlers.load_pre, before_file), (bpy.app.handlers.save_pre, before_file),
             (bpy.app.handlers.load_post, after_load), (bpy.app.handlers.undo_pre, before_undo),

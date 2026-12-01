@@ -672,6 +672,20 @@ def regional_soft_body_test():
     session = gel_ui._live
     assert isinstance(session, gel_ui.TimelineGel)
     assert session.sim.region is not None and session.mod.name == "Live Volumetric Soft Body"
+    # A dent on an open patch must recover locally even when another area bulges.
+    sim = session.sim
+    patch, material = sim.region, sim.gel
+    pressed = sim.world.copy()
+    free = ~material.pinned[:len(pressed)]
+    pressed[free, 2] += np.where(pressed[free, 0] < 0, -.02, .02)
+    def worst_ratio(points):
+        tri = points[patch.faces] - material.x[len(points):, None]
+        six = np.einsum('ij,ij->i', tri[:, 0], np.cross(tri[:, 1], tri[:, 2]))
+        return np.min(material.orientation * six / (6 * material.volume))
+    original = worst_ratio(pressed)
+    assert patch.retain_surface(pressed, material, .98)
+    assert worst_ratio(pressed) > original + .05
+    np.testing.assert_array_equal(pressed[~free], sim.world[~free])
     expected = {}
     for frame in (4, 10, 4):
         scene.frame_set(frame)

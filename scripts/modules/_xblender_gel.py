@@ -554,6 +554,8 @@ class Gel:
         drag = math.exp(-self.damping * dt * (.45 if strain_damping else 1.))
         damping_stride = max(1, int(1. / (120. * dt))) if strain_damping else 1
         tool_v = (current - previous) / seconds if current is not None else None
+        has_contacts = meshes or current is not None or incline is not None or math.isfinite(floor)
+        fixed_indices = np.flatnonzero(self.pinned)
         if grab is not None:
             indices, goals, weight = grab
             # A small patch may support the entire body. Size the spring for that load
@@ -581,19 +583,21 @@ class Gel:
             self.x += dt * self.v
             if pin_positions is not None:
                 # Prescribe both position and velocity before strain/contact projection.
-                self.x[self.pinned] = pin_start + pin_motion * ((i + 1) / steps)
-                self.v[self.pinned] = pin_velocity
+                self.x[fixed_indices] = (pin_positions if pin_travel == 0. else
+                                         pin_start + pin_motion * ((i + 1) / steps))
+                self.v[fixed_indices] = pin_velocity
             elif interactive:
                 self.x[self.pinned] = self.rest[self.pinned]
                 self.v[self.pinned] = 0.
-            self._limit_compression()
+            compressed = self._limit_compression()
             ends = previous + (current - previous) * ((i + 1) / steps) if current is not None else None
-            mesh_normals = self._project_contacts(floor, incline, ends, tool_v, radius,
-                                                  record_normals=bool(self.volume_retention))
-            if self._retain_volume(dt, floor, incline, ends, radius, mesh_normals):
+            mesh_normals = (self._project_contacts(floor, incline, ends, tool_v, radius,
+                                                   record_normals=bool(self.volume_retention))
+                            if has_contacts else None)
+            if self.volume_retention and self._retain_volume(dt, floor, incline, ends, radius, mesh_normals):
                 self._limit_compression(.12, floor, incline, ends, radius)
                 self._project_contacts(floor, incline, ends, tool_v, radius)
-            if interactive:
+            if interactive and (compressed or has_contacts or self.volume_retention):
                 # Contact projection follows the elastic integration and can
                 # compress a one-node grab again. Reconcile both constraints.
                 for _ in range(6):

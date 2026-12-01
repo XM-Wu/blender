@@ -169187,8 +169187,16 @@ msgid "Mirror Chain"
 msgstr "镜像动骨链"
 
 
-msgid "Add the opposite bone chain with a copy of its settings and joint overrides"
-msgstr "为另一侧添加动骨链，并复制链参数和逐关节覆盖设置"
+msgid "Create or update the opposite chain with the active chain's settings and joint overrides"
+msgstr "用当前动骨链的参数和逐关节覆盖设置创建或更新对侧动骨链"
+
+
+msgid "Multiple chains use the opposite root"
+msgstr "有多条动骨链使用对侧根骨骼"
+
+
+msgid "Updated mirrored chain: %s"
+msgstr "已更新镜像动骨链：%s"
 
 
 msgid "Segmented Chest Rebound"

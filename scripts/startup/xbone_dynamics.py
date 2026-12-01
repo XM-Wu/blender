@@ -1454,7 +1454,7 @@ def mirrored_joints(rig, state, terminal_joints=()):
 class XBD_OT_mirror_chain(bpy.types.Operator):
     bl_idname = "xbone.dynamics_mirror_chain"
     bl_label = "Mirror Chain"
-    bl_description = "Add the opposite bone chain with a copy of its settings and joint overrides"
+    bl_description = "Create or update the opposite chain with the active chain's settings and joint overrides"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -1472,9 +1472,18 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         except ValueError as exc:
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        dst = cfg.chains.add()
-        dst.group_id, dst.overrides = src.group_id, src.overrides
-        dst.root = pairs[src.root]
+        root = pairs[src.root]
+        matches = [chain for chain in cfg.chains if chain.root == root]
+        if len(matches) > 1:
+            self.report({'WARNING'}, rpt_("Multiple chains use the opposite root"))
+            return {'CANCELLED'}
+        if matches:
+            dst = matches[0]
+            previous = dst.tip, dst.all_descendants, [entry.bone for entry in dst.terminal_joints]
+            dst.terminal_joints.clear()
+        else:
+            dst = cfg.chains.add()
+            dst.root = root
         dst.tip = pairs.get(src.tip, "")
         dst.all_descendants = src.all_descendants
         for entry in stops:
@@ -1484,14 +1493,20 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
                 raise ValueError("The opposite subtree has different branches")
             Preview(rig, context.scene, context.view_layer)
         except ValueError as exc:
-            cfg.chains.remove(len(cfg.chains) - 1)
+            if matches:
+                dst.tip, dst.all_descendants, old_stops = previous
+                dst.terminal_joints.clear()
+                for name in old_stops:
+                    dst.terminal_joints.add().bone = name
+            else:
+                cfg.chains.remove(len(cfg.chains) - 1)
             self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        for field in ('use_custom_gravity', 'curve_parameter', *(key for key, _, _ in CHAIN_FIELDS if key != 'depth_curves')):
-            setattr(dst, field, getattr(src, field))
+        dst.group_id, dst.overrides = src.group_id, src.overrides
+        dst.curve_parameter = src.curve_parameter
+        for field, _, _ in CHAIN_FIELDS:
+            copy_parameter(src, dst, field)
         dst.tuning_joint = pairs.get(src.tuning_joint, "")
-        if src.depth_curves:
-            dst.depth_curves = src.depth_curves.copy()
         for name in state.names:
             source, target = rig.pose.bones[name], rig.pose.bones[pairs[name]]
             target.property_unset("xbone_dynamics_override")
@@ -1500,7 +1515,10 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
                     for field in (key, "use_" + key):
                         setattr(target.xbone_dynamics_override, field,
                                 getattr(source.xbone_dynamics_override, field))
-        cfg.chain_index = len(cfg.chains) - 1
+        if matches:
+            self.report({'INFO'}, rpt_("Updated mirrored chain: %s") % root)
+        else:
+            cfg.chain_index = len(cfg.chains) - 1
         return {'FINISHED'}
 
 

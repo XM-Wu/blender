@@ -6,13 +6,15 @@ import uuid
 
 import bpy
 import numpy as np
-from bpy.props import (CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
                        IntProperty, PointerProperty, StringProperty)
+from bpy_extras.anim_utils import action_get_channelbag_for_slot
 from mathutils import Matrix, Quaternion, Vector
 
 
 class PD_Value(bpy.types.PropertyGroup):
     basis: FloatVectorProperty(size=16, options={'HIDDEN'})
+    pose_matrix: FloatVectorProperty(size=16, options={'HIDDEN'})
     location: FloatVectorProperty(size=3)
     rotation: FloatVectorProperty(size=4, subtype='QUATERNION', default=(1, 0, 0, 0))
     scale: FloatVectorProperty(size=3, default=(1, 1, 1))
@@ -32,18 +34,27 @@ class PD_Output(bpy.types.PropertyGroup):
 
 
 class PD_Sample(bpy.types.PropertyGroup):
+    is_base: BoolProperty()
     inputs: CollectionProperty(type=PD_Value)
     outputs: CollectionProperty(type=PD_Value)
+    recall_bones: CollectionProperty(type=PD_Value)
 
 
 class PD_Helper(bpy.types.PropertyGroup):
     obj: PointerProperty(type=bpy.types.Object)
 
 
+class PD_BaseShape(bpy.types.PropertyGroup):
+    keys: PointerProperty(type=bpy.types.Key)
+    amount: FloatProperty()
+    excluded: BoolProperty()
+
+
 class PD_Set(bpy.types.PropertyGroup):
     sources: CollectionProperty(type=PD_Source)
     outputs: CollectionProperty(type=PD_Output)
     samples: CollectionProperty(type=PD_Sample)
+    base_shapes: CollectionProperty(type=PD_BaseShape)
     helpers: CollectionProperty(type=PD_Helper)
     sample_index: IntProperty(min=0)
     source_index: IntProperty(min=0)
@@ -119,15 +130,105 @@ def store_value(item, value):
         item.amount = value
 
 
+def base_pose(setup):
+    if setup.samples and setup.samples[0].is_base:
+        return setup.samples[0]
+
+
+def stored_matrix(values):
+    return Matrix([values[i:i+4] for i in range(0, 16, 4)])
+
+
+def rig_shape_keys(rig):
+    seen = set()
+    for obj in bpy.context.scene.objects:
+        if obj.type != 'MESH' or obj.find_armature() != rig:
+            continue
+        keys = obj.data.shape_keys
+        if not keys or keys in seen or not keys.use_relative or not keys.is_editable:
+            continue
+        seen.add(keys)
+        anim = keys.animation_data
+        occupied = set()
+        if anim:
+            occupied.update(fc.data_path for fc in anim.drivers)
+            actions = [(anim.action, anim.action_slot)]
+            strips = [strip for track in anim.nla_tracks for strip in track.strips]
+            while strips:
+                strip = strips.pop()
+                if strip.type == 'CLIP':
+                    actions.append((strip.action, strip.action_slot))
+                elif strip.type == 'META':
+                    strips.extend(strip.strips)
+            for action, slot in actions:
+                if action and slot and (bag := action_get_channelbag_for_slot(action, slot)):
+                    occupied.update(fc.data_path for fc in bag.fcurves)
+        for key in keys.key_blocks:
+            if key != keys.reference_key and key.path_from_id("value") not in occupied:
+                yield obj, key
+
+
+def snapshot_base(rig, setup):
+    sample = setup.samples.add()
+    sample.is_base = True
+    sample.name = "Base Pose"
+    evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    for bone in evaluated.pose.bones:
+        item = sample.recall_bones.add()
+        item.name = bone.name
+        item.basis = [x for row in bone.matrix_basis for x in row]
+        item.pose_matrix = [x for row in bone.matrix for x in row]
+        store_value(item, source_matrix(evaluated, bone.name, ""))
+    for _, key in rig_shape_keys(rig):
+        item = setup.base_shapes.add()
+        item.keys, item.name, item.amount = key.id_data, key.name, key.value
+
+
+def sync_base_inputs(setup, sample):
+    # Reference space and source bones can be chosen after taking the snapshot.
+    ref = sample.recall_bones.get(setup.reference) if setup.reference else None
+    if setup.reference and not ref:
+        raise ValueError(f"Reference bone missing from Base Pose: {setup.reference}")
+    sample.inputs.clear()
+    for src in setup.sources:
+        bone = sample.recall_bones.get(src.bone)
+        if not bone:
+            raise ValueError(f"Source bone missing from Base Pose: {src.bone}")
+        item = sample.inputs.add()
+        item.name, item.basis = src.name, bone.basis[:]
+        if ref:
+            store_value(item, stored_matrix(ref.pose_matrix).inverted_safe() @ stored_matrix(bone.pose_matrix))
+        else:
+            item.location, item.rotation, item.scale = bone.location[:], bone.rotation[:], bone.scale[:]
+
+
+def discover_shape_outputs(rig, setup):
+    baselines = {(v.keys, v.name): v for v in setup.base_shapes}
+    existing = {(o.mesh.data.shape_keys, o.target) for o in setup.outputs if o.kind == 'SHAPE' and o.mesh}
+    for obj, key in rig_shape_keys(rig):
+        identity = (key.id_data, key.name)
+        saved = baselines.get(identity)
+        if identity in existing or (saved and saved.excluded):
+            continue
+        initial = saved.amount if saved else 0.
+        if abs(key.value - initial) > 1e-6:
+            append_output(rig, setup, 'SHAPE', obj, key.name, initial)
+
+
 def capture(rig, setup, sample=None):
     if not setup.sources:
         raise ValueError("Choose a source bone before recording a sample")
     evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
     inputs = [source_matrix(evaluated, src.bone, setup.reference) for src in setup.sources]
     outputs = [read_output(rig, out) for out in setup.outputs]
+    has_base = base_pose(setup) is not None
+    if has_base:
+        first_new = len(setup.outputs)
+        discover_shape_outputs(rig, setup)
+        outputs.extend(read_output(rig, setup.outputs[i]) for i in range(first_new, len(setup.outputs)))
     if sample is None:
         sample = setup.samples.add()
-        sample.name = f"Pose {len(setup.samples)}"
+        sample.name = f"Pose {len(setup.samples) - int(has_base)}"
         setup.sample_index = len(setup.samples) - 1
     sample.inputs.clear()
     sample.outputs.clear()
@@ -138,6 +239,15 @@ def capture(rig, setup, sample=None):
             store_value(item, value)
     for src in setup.sources:
         sample.inputs[src.name].basis = [x for row in evaluated.pose.bones[src.bone].matrix_basis for x in row]
+    # Keep the rest of the authored pose for Recall without making these bones RBF inputs.
+    recorded = {src.bone for src in setup.sources}
+    recorded.update(out.target for out in setup.outputs if out.kind == 'BONE')
+    sample.recall_bones.clear()
+    for bone in rig.pose.bones:
+        if bone.name not in recorded:
+            item = sample.recall_bones.add()
+            item.name = bone.name
+            item.basis = [x for row in bone.matrix_basis for x in row]
     return sample
 
 
@@ -293,6 +403,8 @@ def validate(rig, setup):
         if not downstream:
             break
         affected.update(downstream)
+    if base := base_pose(setup):
+        sync_base_inputs(setup, base)
     return interpolation(setup)
 
 
@@ -396,6 +508,10 @@ def add_output(rig, setup):
     kind = setup.output_kind
     name = setup.pick_key if kind == 'SHAPE' else setup.pick_bone
     mesh = setup.pick_mesh if kind == 'SHAPE' else None
+    append_output(rig, setup, kind, mesh, name)
+
+
+def append_output(rig, setup, kind, mesh, name, initial=None):
     if any((out.kind, out.mesh, out.target) == (kind, mesh, name) for out in setup.outputs):
         raise ValueError("This output is already in the list")
     out = named(setup.outputs)
@@ -405,11 +521,24 @@ def add_output(rig, setup):
     except ValueError:
         setup.outputs.remove(len(setup.outputs) - 1)
         raise
-    store_value(out.base, value)
+    base = base_pose(setup)
+    if base and initial is None:
+        if kind == 'SHAPE':
+            saved = next((v for v in setup.base_shapes if v.keys == mesh.data.shape_keys and v.name == name), None)
+            if saved:
+                initial = saved.amount
+                saved.excluded = False
+            elif mesh.find_armature() == rig:
+                initial = 0.
+        elif bone := base.recall_bones.get(name):
+            initial = stored_matrix(bone.basis)
+    if initial is None:
+        initial = value
+    store_value(out.base, initial)
     for sample in setup.samples:
         item = sample.outputs.add()
         item.name = out.name
-        store_value(item, value)
+        store_value(item, initial)
     setup.output_index = len(setup.outputs) - 1
 
 
@@ -419,9 +548,17 @@ def recall(rig, setup, sample):
                     for out in setup.outputs]
     if any(target is None for _, target in destinations) or any(s.bone not in rig.pose.bones for s in setup.sources):
         raise ValueError("A recorded bone or shape key is missing")
-    for src in setup.sources:
-        basis = sample.inputs[src.name].basis
-        rig.pose.bones[src.bone].matrix_basis = Matrix([basis[i:i+4] for i in range(0, 16, 4)])
+    bones = {v.name: v.basis[:] for v in sample.recall_bones if v.name in rig.pose.bones}
+    if not sample.is_base:
+        bones.update((src.bone, sample.inputs[src.name].basis[:]) for src in setup.sources)
+    for name, basis in bones.items():
+        rig.pose.bones[name].matrix_basis = stored_matrix(basis)
+    if sample.is_base:
+        baselines = {(v.keys, v.name): v for v in setup.base_shapes}
+        for _, key in rig_shape_keys(rig):
+            saved = baselines.get((key.id_data, key.name))
+            if saved and not saved.excluded and key.value != saved.amount:
+                key.value = saved.amount
     for out, target in destinations:
         v = sample.outputs[out.name]
         if out.kind == 'SHAPE':
@@ -463,6 +600,8 @@ class POSEDRIVER_OT_edit(bpy.types.Operator):
                 setup.name = f"Pose Driver {len(cfg.sets)}"
                 cfg.index = len(cfg.sets) - 1
                 add_sources(rig, setup, source_names(rig))
+                snapshot_base(rig, setup)
+                sync_base_inputs(setup, setup.samples[0])
             elif setup is None:
                 return {'CANCELLED'}
             elif action == 'DELETE':
@@ -487,7 +626,7 @@ class POSEDRIVER_OT_edit(bpy.types.Operator):
             elif action == 'OUTPUT':
                 add_output(rig, setup)
             elif action == 'BASE':
-                if setup.output_index >= len(setup.outputs):
+                if base_pose(setup) or setup.output_index >= len(setup.outputs):
                     return {'CANCELLED'}
                 out = setup.outputs[setup.output_index]
                 store_value(out.base, read_output(rig, out))
@@ -498,6 +637,14 @@ class POSEDRIVER_OT_edit(bpy.types.Operator):
                 i = getattr(setup, index_prop)
                 if i >= len(items):
                     return {'CANCELLED'}
+                if not source and base_pose(setup) and items[i].kind == 'SHAPE' and items[i].mesh:
+                    out = items[i]
+                    keys = out.mesh.data.shape_keys
+                    saved = next((v for v in setup.base_shapes if v.keys == keys and v.name == out.target), None)
+                    if not saved:
+                        saved = setup.base_shapes.add()
+                        saved.keys, saved.name, saved.amount = keys, out.target, out.base.amount
+                    saved.excluded = True
                 for sample in setup.samples:
                     data = sample.inputs if source else sample.outputs
                     k = data.find(items[i].name)
@@ -513,6 +660,9 @@ class POSEDRIVER_OT_edit(bpy.types.Operator):
                 if setup.sample_index >= len(setup.samples):
                     return {'CANCELLED'}
                 sample = setup.samples[setup.sample_index]
+                if sample.is_base and action in {'UPDATE', 'REMOVE_SAMPLE'}:
+                    self.report({'WARNING'}, "Base Pose stores the starting pose")
+                    return {'CANCELLED'}
                 if action == 'UPDATE':
                     capture(rig, setup, sample)
                 elif action == 'RECALL':
@@ -556,7 +706,14 @@ class POSEDRIVER_UL_items(bpy.types.UIList):
             layout.label(text=label, icon='SHAPEKEY_DATA' if item.kind == 'SHAPE' else 'BONE_DATA', translate=False)
         else:
             row = layout.row(align=True)
-            row.prop(item, "name", text="", emboss=False)
+            if isinstance(item, PD_Sample) and item.is_base:
+                row.label(text="Base Pose")
+            else:
+                row.prop(item, "name", text="", emboss=False)
+            if isinstance(item, PD_Sample) and data.output_index < len(data.outputs):
+                out = data.outputs[data.output_index]
+                if out.kind == 'SHAPE' and (value := item.outputs.get(out.name)):
+                    row.label(text=f"{out.target}  {value.amount:.3f}", translate=False)
             if isinstance(item, PD_Sample) and data.helpers:
                 graph = data.helpers[0].obj.evaluated_get(context.evaluated_depsgraph_get())
                 weight = float(graph.get(f"w{index}", 0.))
@@ -610,7 +767,7 @@ class POSEDRIVER_PT_sources(PosePanel, bpy.types.Panel):
         layout.prop(setup, "mode", expand=True)
         layout.prop(setup, "angle_radius" if setup.mode == 'ROTATION' else "distance_radius")
         ref = layout.row()
-        ref.enabled = not setup.samples
+        ref.enabled = not any(not s.is_base for s in setup.samples)
         ref.prop_search(setup, "reference", rig.data, "bones")
         layout.template_list("POSEDRIVER_UL_items", "sources", setup, "sources", setup, "source_index", rows=2)
         row = layout.row(align=True)
@@ -627,6 +784,8 @@ class POSEDRIVER_PT_outputs(PosePanel, bpy.types.Panel):
         rig = active_rig(context)
         setup = active_setup(rig)
         layout = self.layout
+        if not setup.helpers and base_pose(setup):
+            layout.label(text="Record Sample detects changed shape keys.")
         layout.template_list("POSEDRIVER_UL_items", "outputs", setup, "outputs", setup, "output_index", rows=2)
         if setup.helpers:
             return
@@ -646,7 +805,8 @@ class POSEDRIVER_PT_outputs(PosePanel, bpy.types.Panel):
                     rotation = {'QUATERNION': 'rotation_quaternion', 'AXIS_ANGLE': 'rotation_axis_angle'}
                     layout.prop(bone, rotation.get(bone.rotation_mode, 'rotation_euler'))
                     layout.prop(bone, "scale")
-            button(layout, 'BASE', 'FILE_REFRESH')
+            if not base_pose(setup):
+                button(layout, 'BASE', 'FILE_REFRESH')
         layout.prop(setup, "output_kind", expand=True)
         if setup.output_kind == 'BONE':
             layout.prop_search(setup, "pick_bone", rig.data, "bones")
@@ -675,13 +835,16 @@ class POSEDRIVER_PT_samples(PosePanel, bpy.types.Panel):
         else:
             button(row, 'RECORD', 'ADD')
             if setup.samples:
-                button(row, 'REMOVE_SAMPLE', 'REMOVE', "")
+                is_base = setup.samples[setup.sample_index].is_base
+                if not is_base:
+                    button(row, 'REMOVE_SAMPLE', 'REMOVE', "")
                 row = layout.row(align=True)
                 button(row, 'RECALL', 'LOOP_BACK')
-                button(row, 'UPDATE', 'FILE_REFRESH')
+                if not is_base:
+                    button(row, 'UPDATE', 'FILE_REFRESH')
 
 
-classes = (PD_Value, PD_Source, PD_Output, PD_Sample, PD_Helper, PD_Set, PD_Settings,
+classes = (PD_Value, PD_Source, PD_Output, PD_Sample, PD_Helper, PD_BaseShape, PD_Set, PD_Settings,
            POSEDRIVER_OT_edit, POSEDRIVER_HT_header, POSEDRIVER_UL_items, POSEDRIVER_PT_sets,
            POSEDRIVER_PT_sources, POSEDRIVER_PT_outputs, POSEDRIVER_PT_samples)
 

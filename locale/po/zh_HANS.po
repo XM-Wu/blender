@@ -169823,3 +169823,9 @@ msgstr "体积保持率"
 
 msgid "Minimum target volume under pressure, as a percentage of rest volume"
 msgstr "受压时希望保留的最低体积，以初始体积的百分比表示"
+
+msgid "Base Pose"
+msgstr "基础姿态"
+
+msgid "Record Sample detects changed shape keys."
+msgstr "记录样本时自动添加数值已改变的形态键。"

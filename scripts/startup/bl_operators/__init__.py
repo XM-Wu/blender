@@ -35,6 +35,7 @@ _modules = [
     "object_randomize_transform",
     "presets",
     "render",
+    "retopology",
     "rigidbody",
     "screen_play_rendered_anim",
     "skin_layers",
@@ -84,6 +85,7 @@ def register():
     bone_selection_sets.register()
     copy_global_transform.register()
     mesh_omni_outset.register()
+    retopology.register()
     workplane.register()
     skin_layers.register()
     skin_layers_tools.register()
@@ -105,6 +107,7 @@ def unregister():
     bone_selection_sets.unregister()
     copy_global_transform.unregister()
     mesh_omni_outset.unregister()
+    retopology.unregister()
     workplane.unregister()
     skin_layers_tools.unregister()
     skin_weight_slider.unregister()

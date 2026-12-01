@@ -23,6 +23,7 @@
 #include "DEG_depsgraph_query.hh"
 
 #include "DNA_windowmanager_types.h"
+#include "ED_object.hh"
 #include "ED_paint.hh"
 #include "ED_view3d.hh"
 
@@ -152,6 +153,11 @@ class Instance : public DrawEngine {
       case V3D_SHADING_MATERIAL_COLOR:
         if (blender::Material *_mat = BKE_object_material_get_eval(ob_ref.object, slot + 1)) {
           return Material(*_mat);
+        }
+        if (!draw_ctx->is_scene_render() && ob_ref.object->type == OB_MESH &&
+            ed::object::mode_compat_test(ob_ref.object, OB_MODE_RETOPOLOGY))
+        {
+          return Material(float3(0.018f, 0.55f, 0.75f));
         }
         ATTR_FALLTHROUGH;
       default:

@@ -11,6 +11,13 @@
 
 #include <Python.h>
 
+#include "BKE_lib_id.hh"
+#include "BKE_mesh.h"
+#include "BKE_library.hh"
+#include "DNA_mesh_types.h"
+#include "DNA_meshdata_types.h"
+
+#include "BLI_linklist.hh"
 #include "BLI_math_base_c.hh"
 #include "BLI_utildefines.hh"
 
@@ -19,6 +26,7 @@
 #include "../mathutils/mathutils.hh"
 
 #include "bmesh.hh"
+#include "tools/bmesh_path.hh"
 #include "bmesh_py_types.hh"
 #include "bmesh_py_utils.hh" /* own include */
 
@@ -985,7 +993,140 @@ static PyObject *bpy_bm_utils_uv_select_check(PyObject * /*self*/, PyObject *arg
 #  endif
 #endif
 
+/* Native shortest-path selection for a mesh interaction mode without an edit BMesh.
+ * Use an owned BMesh: the path solver uses element indices and tags as temporary storage. */
+static int mesh_path_domain_size(const Mesh &mesh, int domain)
+{
+  switch (domain) {
+    case ME_VSEL:
+      return mesh.verts_num;
+    case ME_ESEL:
+      return mesh.edges_num;
+    case ME_FSEL:
+      return mesh.faces_num;
+    default:
+      return -1;
+  }
+}
+
+static PyObject *bpy_bm_mesh_path_anchor(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *value;
+  int domain = -1, index = -1;
+  if (!PyArg_ParseTuple(args, "O|ii:_mesh_path_anchor", &value, &domain, &index)) {
+    return nullptr;
+  }
+  Mesh *mesh = static_cast<Mesh *>(PyC_RNA_AsPointer(value, "Mesh"));
+  if (!mesh) {
+    return nullptr;
+  }
+  if (PyTuple_GET_SIZE(args) == 1) {
+    if (mesh->totselect) {
+      const MSelect &last = mesh->mselect[mesh->totselect - 1];
+      if (last.index >= 0 && last.index < mesh_path_domain_size(*mesh, last.type)) {
+        return Py_BuildValue("(ii)", int(last.type), last.index);
+      }
+    }
+    Py_RETURN_NONE;
+  }
+  if (PyTuple_GET_SIZE(args) != 3 ||
+      ((domain != -1 || index != -1) && (index < 0 || index >= mesh_path_domain_size(*mesh, domain))))
+  {
+    PyErr_SetString(PyExc_ValueError, "Invalid mesh selection domain or element index");
+    return nullptr;
+  }
+  if (!ID_IS_EDITABLE(mesh) || (mesh->id.tag & ID_TAG_COPIED_ON_EVAL)) {
+    PyErr_SetString(PyExc_ValueError, "Selection history requires an editable original mesh");
+    return nullptr;
+  }
+  /* RNA topology changes may have invalidated old indices. The BKE validator
+   * assumes all recorded elements are still in range before checking selection. */
+  for (int i = 0; i < mesh->totselect; i++) {
+    const MSelect &entry = mesh->mselect[i];
+    if (entry.index < 0 || entry.index >= mesh_path_domain_size(*mesh, entry.type)) {
+      BKE_mesh_mselect_clear(mesh);
+      break;
+    }
+  }
+  BKE_mesh_mselect_validate(mesh);
+  if (index >= 0) {
+    BKE_mesh_mselect_active_set(mesh, index, eMSelect_Type(domain));
+    if (domain == ME_FSEL) {
+      mesh->act_face = index;
+    }
+  }
+  Py_RETURN_NONE;
+}
+
+static PyObject *bpy_bm_mesh_shortest_path(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *value;
+  int domain, start, end;
+  if (!PyArg_ParseTuple(args, "Oiii:_mesh_shortest_path", &value, &domain, &start, &end)) {
+    return nullptr;
+  }
+  Mesh *mesh = static_cast<Mesh *>(PyC_RNA_AsPointer(value, "Mesh"));
+  if (!mesh) {
+    return nullptr;
+  }
+  const int size = mesh_path_domain_size(*mesh, domain);
+  if (start < 0 || end < 0 || start >= size || end >= size) {
+    PyErr_SetString(PyExc_ValueError, "Invalid mesh path domain or element index");
+    return nullptr;
+  }
+  const BMeshCreateParams create_params{};
+  BMesh *bm = BKE_mesh_to_bmesh(mesh, 0, false, &create_params);
+  const BMCalcPathParams params{}; /* Edit Mode defaults: geometric distance, no face stepping. */
+  LinkNode *path = nullptr;
+  switch (domain) {
+    case ME_VSEL:
+      path = BM_mesh_calc_path_vert(
+          bm,
+          BM_vert_at_index_find(bm, start),
+          BM_vert_at_index_find(bm, end),
+          &params,
+          [](BMVert *v, void *) { return !BM_elem_flag_test(v, BM_ELEM_HIDDEN); },
+          nullptr);
+      break;
+    case ME_ESEL:
+      path = BM_mesh_calc_path_edge(
+          bm,
+          BM_edge_at_index_find(bm, start),
+          BM_edge_at_index_find(bm, end),
+          &params,
+          [](BMEdge *e, void *) { return !BM_elem_flag_test(e, BM_ELEM_HIDDEN); },
+          nullptr);
+      break;
+    case ME_FSEL:
+      path = BM_mesh_calc_path_face(
+          bm,
+          BM_face_at_index_find(bm, start),
+          BM_face_at_index_find(bm, end),
+          &params,
+          [](BMFace *f, void *) { return !BM_elem_flag_test(f, BM_ELEM_HIDDEN); },
+          nullptr);
+      break;
+  }
+  PyObject *result = PyTuple_New(BLI_linklist_count(path));
+  if (result) {
+    int i = 0;
+    for (LinkNode *node = path; node; node = node->next) {
+      PyObject *item = PyLong_FromLong(BM_elem_index_get(static_cast<BMElem *>(node->link)));
+      if (!item) {
+        Py_CLEAR(result);
+        break;
+      }
+      PyTuple_SET_ITEM(result, i++, item);
+    }
+  }
+  BLI_linklist_free(path, nullptr);
+  BM_mesh_free(bm);
+  return result;
+}
+
 static PyMethodDef BPy_BM_utils_methods[] = {
+    {"_mesh_path_anchor", bpy_bm_mesh_path_anchor, METH_VARARGS, "Read or set the active Mesh selection endpoint."},
+    {"_mesh_shortest_path", bpy_bm_mesh_shortest_path, METH_VARARGS, "Find an ordered visible path using Edit Mode's solver."},
     {"vert_collapse_edge",
      static_cast<PyCFunction>(bpy_bm_utils_vert_collapse_edge),
      METH_VARARGS,

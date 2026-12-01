@@ -3930,6 +3930,10 @@ def keymap_transform_tool_mmb(keymap):
             km_items = km_content["items"]
             km_items_new = []
             for kmi in km_items:
+                # This selection gesture is already defined explicitly like Mesh's
+                # native loop selection. An extra MMB press would steal navigation.
+                if kmi[0] in {"retopology.select_loop", "retopology.polystrip_insert", "retopology.polystrip_handle", "retopology.select_paint", "retopology.loop_insert"}:
+                    continue
                 ty = kmi[1]["type"]
                 value = kmi[1]["value"]
                 if km_name.endswith(" (fallback)"):

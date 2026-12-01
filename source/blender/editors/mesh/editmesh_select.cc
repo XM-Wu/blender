@@ -31,7 +31,10 @@
 #include "BKE_deform.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_layer.hh"
+#include "BKE_library.hh"
+#include "BKE_mesh_runtime.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh.h"
 #include "BKE_mesh_wrapper.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
@@ -44,6 +47,7 @@
 #include "RNA_enum_types.hh"
 
 #include "ED_mesh.hh"
+#include "ED_mesh_select_loop.hh"
 #include "ED_object.hh"
 #include "ED_screen.hh"
 #include "ED_select_utils.hh"
@@ -2141,6 +2145,53 @@ static void mouse_mesh_loop_edge(BMesh *bm,
   else {
     walker_select(bm, BMW_EDGELOOP, eed, select, BMW_FLAG_TEST_HIDDEN, delimit, nullptr);
   }
+}
+
+bool ED_mesh_select_loop(Mesh &mesh,
+                         const int seed,
+                         const int selectmode,
+                         const bool extend,
+                         const bool deselect)
+{
+  if (seed < 0 || seed >= mesh.edges_num || selectmode < 1 || selectmode > 7 ||
+      mesh.runtime->edit_mesh || !ID_IS_EDITABLE(&mesh.id) || (mesh.id.tag & ID_TAG_COPIED_ON_EVAL))
+  {
+    return false;
+  }
+  const BMeshCreateParams create_params{};
+  BMesh *bm = BKE_mesh_to_bmesh(&mesh, 0, false, &create_params);
+  BMEdge *edge = BM_edge_at_index_find(bm, seed);
+  if (BM_elem_flag_test(edge, BM_ELEM_HIDDEN)) {
+    BM_mesh_free(bm);
+    return false;
+  }
+  bm->selectmode = short(selectmode);
+  const bool clear = !extend && !deselect;
+  if (selectmode & SCE_SELECT_FACE) {
+    mouse_mesh_loop_face(bm, edge, !deselect, clear, BMW_DELIMIT_NONE);
+  }
+  else {
+    mouse_mesh_loop_edge(bm, edge, !deselect, clear, true,
+                         BMW_DELIMIT_EDGE_LOOP_OUTER_CORNERS | BMW_DELIMIT_EDGE_LOOP_NGONS);
+  }
+  EDBM_selectmode_flush(bm, short(selectmode));
+
+  /* Only copy the three selection domains. Topology, shape keys, and custom data remain in Mesh. */
+  bke::MutableAttributeAccessor attributes = mesh.attributes_for_write();
+  auto store_flags = [&](const char *name, bke::AttrDomain domain, auto elements) {
+    auto flags = attributes.lookup_or_add_for_write_span<bool>(name, domain);
+    for (const int i : elements.index_range()) {
+      flags.span[i] = BM_elem_flag_test(elements[i], BM_ELEM_SELECT);
+    }
+    flags.finish();
+  };
+  BM_mesh_elem_table_ensure(bm, BM_VERT | BM_EDGE | BM_FACE);
+  store_flags(".select_vert", bke::AttrDomain::Point, Span<BMVert *>(bm->vtable, bm->totvert));
+  store_flags(".select_edge", bke::AttrDomain::Edge, Span<BMEdge *>(bm->etable, bm->totedge));
+  store_flags(".select_poly", bke::AttrDomain::Face, Span<BMFace *>(bm->ftable, bm->totface));
+  BM_mesh_free(bm);
+  DEG_id_tag_update(&mesh.id, ID_RECALC_SELECT);
+  return true;
 }
 
 /**

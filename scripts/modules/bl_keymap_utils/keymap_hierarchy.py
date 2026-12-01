@@ -82,6 +82,9 @@ _km_hierarchy = [
         ]),
         ('Grease Pencil', 'EMPTY', 'WINDOW', []),
         ('Point Cloud', 'EMPTY', 'WINDOW', []),
+        ('Retopology', 'EMPTY', 'WINDOW', [
+            _km_expand_from_toolsystem('VIEW_3D', 'RETOPOLOGY'),
+        ]),
         ('Pose', 'EMPTY', 'WINDOW', [
             _km_expand_from_toolsystem('VIEW_3D', 'POSE'),
         ]),

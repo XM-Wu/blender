@@ -3678,6 +3678,58 @@ class _defs_sequencer_select:
         )
 
 
+def _retopology_tools():
+    from bl_operators.retopology import TOOLS
+
+    def draw_settings(context, layout, tool):
+        if tool.idname == "builtin.retopo_patches":
+            from bl_operators import retopology_patch
+            retopology_patch.draw_settings(context, layout, tool)
+        elif tool.idname == "builtin.retopo_strokes":
+            scene = context.scene
+            layout.prop(scene, "retopology_stroke_method", text="")
+            prop = {'FIXED': "retopology_stroke_count", 'LENGTH': "retopology_stroke_length"}.get(
+                scene.retopology_stroke_method, "retopology_radius")
+            layout.prop(scene, prop)
+            layout.popover(panel="VIEW3D_PT_retopology_strokes", text="", icon='PREFERENCES')
+        elif tool.idname == "builtin.retopo_select_paint":
+            layout.prop(context.scene, "retopology_radius")
+        elif tool.idname == "builtin.retopo_loops":
+            layout.prop(context.scene, "retopology_loop_cuts")
+        elif tool.idname == "builtin.retopo_contours":
+            layout.prop(context.scene, "retopology_spans")
+        elif tool.idname == "builtin.retopo_polypen":
+            layout.prop(context.scene, "retopology_pen_mode", text="")
+        elif tool.idname in {"builtin.retopo_polystrips", "builtin.retopo_relax", "builtin.retopo_tweak"}:
+            if tool.idname == "builtin.retopo_polystrips":
+                layout.popover(panel="VIEW3D_PT_polystrip_settings", text="PolyStrip Settings")
+            layout.prop(context.scene, "retopology_radius")
+            if tool.idname == "builtin.retopo_relax":
+                layout.prop(context.scene, "retopology_strength")
+            if tool.idname in {"builtin.retopo_relax", "builtin.retopo_tweak"}:
+                from bl_operators.retopology import draw_brush_pins
+                draw_brush_pins(layout.row(align=True), compact=True)
+
+    tools = {
+        name: ToolDef.from_dict(dict(
+            idname="builtin.retopo_" + name.lower(),
+            label="Patch" if name == "Patches" else name,
+            description=description,
+            icon=icon,
+            cursor='CROSSHAIR',
+            draw_settings=draw_settings,
+            keymap="3D View Tool: Retopology Patch" if name == "Patches" else "3D View Tool: Retopology",
+        )) for name, icon, description in TOOLS
+    }
+    paint = ToolDef.from_dict(dict(
+        idname="builtin.retopo_select_paint", label="Paint Select",
+        description="Drag to add to the selection. Ctrl-drag to subtract. L selects the linked island under the cursor",
+        icon="ops.generic.select_paint", cursor='CROSSHAIR', draw_settings=draw_settings,
+        keymap="3D View Tool: Retopology",
+    ))
+    return [tools.pop("Select"), tools.pop("Tweak"), paint, *tools.values()]
+
+
 _sdf_brush = ToolDef.from_dict(dict(
     idname="builtin.sdf_paint",
     label="SDF Brush",
@@ -4289,6 +4341,7 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
                 else ()
             ),
         ],
+        'RETOPOLOGY': _retopology_tools(),
         'PAINT_SDF': [_sdf_brush, _sdf_pen, _sdf_fill],
         'PAINT_TEXTURE': [
             _brush_tool,

@@ -1039,6 +1039,14 @@ def _activate_by_item(context, space_type, item, index, *, as_fallback=False):
             cls._tool_group_active_set_by_id(context, tool_fallback_id, stored_idname_fallback)
         del stored_idname_fallback
 
+    if not as_fallback and item.idname != tool.idname and "builtin.retopo_knife" in {item.idname, tool.idname}:
+        from bl_operators.retopology import clear_knife_anchor
+        clear_knife_anchor(context.workspace)
+
+    if (not as_fallback and item.idname in {"builtin.retopo_polypen", "builtin.retopo_strokes"}
+            and tool.idname != item.idname):
+        context.scene.retopology_select_mode = {'VERT', 'EDGE'}
+
     # Find fallback keymap.
     item_fallback = None
     _item, select_index = cls._tool_get_by_id(context, tool_fallback_id)

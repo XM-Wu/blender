@@ -1284,6 +1284,12 @@ static void rna_MeshPoly_material_index_range(
 }
 #  endif
 
+static int rna_MeshEdge_face_count_get(PointerRNA *ptr)
+{
+  const Mesh *mesh = rna_mesh(ptr);
+  return mesh->edge_to_corner_map()[rna_MeshEdge_index_get(ptr)].size();
+}
+
 static bool rna_MeshEdge_hide_get(PointerRNA *ptr)
 {
   const Mesh *mesh = rna_mesh(ptr);
@@ -2160,6 +2166,11 @@ static void rna_def_medge(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Sharp", "Sharp edge for shading");
   RNA_def_property_update(prop, 0, "rna_Mesh_update_data_legacy_deg_tag_all");
 
+  prop = RNA_def_property(srna, "face_count", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop, "rna_MeshEdge_face_count_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Face Count", "Number of faces using this edge");
+
   prop = RNA_def_property(srna, "is_loose", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_boolean_funcs(prop, "rna_MeshEdge_is_loose_get", nullptr);
@@ -2170,6 +2181,7 @@ static void rna_def_medge(BlenderRNA *brna)
   RNA_def_property_int_funcs(prop, "rna_MeshEdge_index_get", nullptr, nullptr);
   RNA_def_property_ui_text(prop, "Index", "Index of this edge");
 }
+
 
 static void rna_def_mlooptri(BlenderRNA *brna)
 {

@@ -368,6 +368,19 @@ add_blender_test(
 
 foreach(test_name IN ITEMS
   quick_lattice
+  retopology
+  retopology_brush_pins
+  retopology_cleanup
+  retopology_mirror
+  retopology_offset
+  retopology_uv
+  retopology_polystrips
+  retopology_patch_boundary
+  retopology_patch_smooth
+  retopology_patch_symmetry
+  retopology_patch_graph
+  retopology_patch_geometry
+  retopology_strokes
   sdf_editor
   sdf_fill
   sdf_ink_undo

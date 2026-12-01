@@ -929,8 +929,33 @@ def _restore_xm_addon_keys():
     _xm_disabled_keys.clear()
 
 
+def _restore_xm_linked_modifiers(configs):
+    # A saved override can move the inherited Ctrl-L entry to L. Restore
+    # only its modifier when the new plain-L binding is also active.
+    changed = False
+    for name, legacy, plain in (('Mesh', 'mesh.select_linked', 'mesh.select_linked_pick'),
+                                ('Object Mode', 'object.select_linked', 'object.select_linked')):
+        user = configs.user.keymaps.get(name)
+        preset = configs.active.keymaps.get(name)
+        if not user or not preset or not user.is_user_modified:
+            continue
+        bare = [k for k in user.keymap_items if k.active and k.type == 'L' and k.value == 'PRESS'
+                and k.key_modifier == 'NONE' and not any((k.ctrl, k.alt, k.shift, k.oskey, k.hyper, k.any))]
+        if len(bare) < 2 or not any(k.idname == plain for k in bare):
+            continue
+        for item in bare:
+            default = preset.keymap_items.from_id(item.id)
+            if (item.is_user_modified and item.idname == legacy and default and default.idname == legacy
+                    and default.type == 'L' and default.ctrl):
+                item.ctrl = True
+                changed = True
+    if changed:
+        # Flush user diffs against the original addon map before muting addon items.
+        configs.update()
+
+
 def _sync_xm_seam_keymap():
-    """Addon keymaps precede the preset: reserve C/Shift-C for seams only in XM."""
+    """Reserve XM's seam and linked-selection keys when higher priority maps overlap."""
     configs = bpy.context.window_manager.keyconfigs
     if configs.active is None or configs.active.name != 'XM_KeyMapping':
         if _xm_disabled_keys:
@@ -939,11 +964,28 @@ def _sync_xm_seam_keymap():
         return 1.0
     if configs.addon is None:
         return 1.0
+    _restore_xm_linked_modifiers(configs)
     changed = False
     for keymap in configs.addon.keymaps:
-        if keymap.name not in {'Mesh', '3D View', 'UV Editor', 'Image'}:
+        zen_transform = keymap.name == 'Image Editor Tool: Uv, Zen UV Transform'
+        if not zen_transform and keymap.name not in {'Mesh', 'Object Mode', '3D View', 'UV Editor', 'Image'}:
             continue
         for item in keymap.keymap_items:
+            if item.type == 'L':
+                lasso = (keymap.name, item.idname) in {
+                    ('Mesh', 'mesh.select_lasso_xray'), ('Object Mode', 'object.select_lasso_xray'),
+                    ('3D View', 'view3d.select_lasso_xray')}
+                resize = (zen_transform and item.idname == 'wm.context_set_enum'
+                          and item.properties.data_path == 'scene.zen_uv.ui.uv_tool.mode')
+                if (item.active and item.value == 'PRESS' and item.key_modifier == 'NONE'
+                        and not any((item.ctrl, item.shift, item.alt, item.oskey, item.hyper, item.any))
+                        and (lasso or resize)):
+                    _xm_disabled_keys[item.as_pointer()] = item
+                    item.active = False
+                    changed = True
+                continue
+            if zen_transform or keymap.name == 'Object Mode':
+                continue
             if item.type != 'C' or item.value != 'PRESS' or any((item.ctrl,item.alt,item.oskey)):
                 continue
             circle = item.idname in {'mesh.select_circle_xray','view3d.select_circle_xray','view3d.select_circle','uv.select_circle'}

@@ -9164,6 +9164,19 @@ def generate_keymaps(params=None):
     return [
         # Window, screen, area, region.
         km_window(params),
+        ("Retopology", {"space_type": 'EMPTY', "region_type": 'WINDOW'},
+         {"items": [
+             ("wm.tool_set_by_id", {"type": 'C', "value": 'PRESS'},
+              {"properties": [("name", "builtin.retopo_select_paint")]}),
+             *[("retopology.select_linked_pick", {"type": 'L', "value": 'PRESS', "shift": subtract},
+                {"properties": [("deselect", subtract)]}) for subtract in (False, True)],
+             ("retopology.slide", {"type": 'V', "value": 'PRESS', "shift": True}, None),
+             *[("retopology.select_mode", {"type": key, "value": 'PRESS', "shift": shift},
+                {"properties": [("domain", domain)]})
+               for key, domain in (('ONE', 'VERT'), ('TWO', 'EDGE'), ('THREE', 'FACE'))
+               for shift in (False, True)],
+             ("retopology.select_path", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True, "ctrl": True}, None),
+         ]}),
         ("SDF Paint", {"space_type": 'EMPTY', "region_type": 'WINDOW'},
          {"items": [("sdf.canvas_control", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
                     ("sdf.stroke", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
@@ -9386,6 +9399,78 @@ def generate_keymaps(params=None):
         km_3d_view_tool_edit_mesh_bisect(params),
         km_3d_view_tool_edit_mesh_target_weld(params),
         km_3d_view_tool_edit_mesh_poly_build(params),
+        ("3D View Tool: Retopology Patch", {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
+         {"items": [
+             ("retopology.refresh_cursor", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
+             *[("retopology.refresh_cursor", {"type": key, "value": 'PRESS', "any": True}, None)
+               for key in ('LEFT_SHIFT', 'RIGHT_SHIFT')],
+             ("retopology.patch_smooth", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, None),
+             *[("retopology.patch_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": ctrl}, None)
+               for ctrl in (False, True)],
+             ("retopology.patch_select", {"type": 'RIGHTMOUSE', "value": 'PRESS'}, None),
+             *[("retopology.patch_adjust", {"type": key, "value": 'PRESS', "ctrl": True},
+                {"properties": [("step", step)]})
+               for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1))],
+             *[("retopology.patch_generate", {"type": key, "value": 'PRESS'}, None)
+               for key in ('RET', 'NUMPAD_ENTER')],
+             *[("retopology.patch_edit", {"type": key, "value": 'PRESS'},
+                {"properties": [("action", 'REMOVE'), ("hover", True)]}) for key in ('DEL', 'X')],
+             *[("wm.tool_set_by_id", {"type": key, "value": 'PRESS', **mods},
+                {"properties": [("name", "builtin.retopo_" + tool)]})
+               for key, mods, tool in (('Q', {}, "select"), ('W', {}, "tweak"), ('K', {}, "knife"),
+                                       ('R', {"ctrl": True}, "loops"))],
+         ]}),
+        ("3D View Tool: Retopology", {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
+         {"items": [
+             ("retopology.refresh_cursor", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
+             *[("retopology.refresh_cursor", {"type": key, "value": 'PRESS', "any": True}, None)
+               for key in ('LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT')],
+             ("wm.tool_set_by_id", {"type": 'R', "value": 'PRESS', "ctrl": True},
+              {"properties": [("name", "builtin.retopo_loops")]}),
+             ("wm.tool_set_by_id", {"type": 'K', "value": 'PRESS'},
+              {"properties": [("name", "builtin.retopo_knife")]}),
+             ("wm.tool_set_by_id", {"type": 'Q', "value": 'PRESS'},
+              {"properties": [("name", "builtin.retopo_select")]}),
+             ("wm.tool_set_by_id", {"type": 'W', "value": 'PRESS'},
+              {"properties": [("name", "builtin.retopo_tweak")]}),
+             *[("retopology.loop_insert", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": ctrl}, None)
+               for ctrl in (False, True)],
+             *[("retopology.loop_count", {"type": key, "value": 'PRESS', "ctrl": True},
+                {"properties": [("step", step)]}) for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1))],
+             *[("retopology.select_paint", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": subtract}, None)
+               for subtract in (False, True)],
+             ("retopology.polystrip_controls", {"type": 'C', "value": 'PRESS', "alt": True}, None),
+             *[("retopology.polystrip_handle", {"type": 'LEFTMOUSE', "value": 'PRESS', **mods}, None)
+               for mods in ({}, {"alt": True}, {"alt": True,"shift": True})],
+             ("retopology.polystrip_insert", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
+             ("retopology.polystrip_adjust", {"type": 'V', "value": 'PRESS'}, {"properties": [("corner", True)]}),
+             *[(operator, {"type": key, "value": 'PRESS', mod: True},
+                {"properties": [("step", step), ("width", mod == 'alt')]})
+               for operator in ("retopology.polystrip_adjust_last", "retopology.polystrip_adjust")
+               for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1)) for mod in ('ctrl','alt')],
+             *[("retopology.select_loop", {"type": 'LEFTMOUSE', "value": 'DOUBLE_CLICK', **mods}, None)
+               for mods in ({}, {"shift": True}, {"ctrl": True})],
+             ("retopology.stroke", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
+             ("retopology.stroke", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, None),
+             ("retopology.strokes_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": True}, None),
+             *[("retopology.strokes_adjust", {"type": key, "value": 'PRESS', mod: True},
+                {"properties": [("step", step), ("bridge", mod == 'alt')]})
+               for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1)) for mod in ('ctrl','alt')],
+             *[("retopology.strokes_radius", {"type": key, "value": 'PRESS', "shift": shift},
+                {"properties": [("step", step)]})
+               for key, step in (('LEFT_BRACKET', -1), ('RIGHT_BRACKET', 1)) for shift in (False, True)],
+             ("retopology.strokes_radius", {"type": 'F', "value": 'PRESS', "shift": True}, None),
+             ("retopology.stroke", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": True}, None),
+             ("retopology.selection", {"type": 'A', "value": 'PRESS'}, {"properties": [("action", 'ALL')]}),
+             ("retopology.selection", {"type": 'A', "value": 'PRESS', "alt": True}, {"properties": [("action", 'NONE')]}),
+             *[("retopology.selection", {"type": key, "value": 'PRESS'}, {"properties": [("action", 'DELETE')]})
+               for key in ('DEL', 'X')],
+             *[("retopology.knife_finish", {"type": key, "value": 'PRESS'}, None)
+               for key in ('RIGHTMOUSE', 'RET', 'NUMPAD_ENTER')],
+             ("retopology.knife_cancel", {"type": 'ESC', "value": 'PRESS'}, None),
+             ("wm.call_menu", {"type": 'RIGHTMOUSE', "value": 'PRESS'},
+              {"properties": [("name", "RETOPOLOGY_MT_context")]}),
+         ]}),
         km_3d_view_tool_edit_mesh_spin(params),
         km_3d_view_tool_edit_mesh_spin_duplicate(params),
         km_3d_view_tool_edit_mesh_smooth(params),

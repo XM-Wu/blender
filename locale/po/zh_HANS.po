@@ -169823,3 +169823,541 @@ msgstr "体积保持率"
 
 msgid "Minimum target volume under pressure, as a percentage of rest volume"
 msgstr "受压时希望保留的最低体积，以初始体积的百分比表示"
+
+msgid "Retopology Mode"
+msgstr "重拓扑模式"
+
+msgctxt "Operator"
+msgid "Retopo Mesh"
+msgstr "Retopo Mesh（重拓扑网格）"
+
+msgid "Retopology Targets"
+msgstr "重拓扑目标"
+
+msgctxt "Operator"
+msgid "Finish Retopology"
+msgstr "结束重拓扑"
+
+msgctxt "Operator"
+msgid "Edit Retopo Mesh"
+msgstr "编辑重拓扑网格"
+
+msgid "Base Pose"
+msgstr "基础姿态"
+
+msgid "Record Sample detects changed shape keys."
+msgstr "记录样本时自动添加数值已改变的形态键。"
+
+msgid "Insert Geometry"
+msgstr "插入几何"
+
+msgid "Move Geometry / Box Select Empty Space"
+msgstr "拖动元素移动 / 空白处拖动框选"
+
+msgid "1/2/3  Vertex/Edge/Face"
+msgstr "1/2/3  点 / 边 / 面"
+
+msgid "Release to insert    Esc to cancel"
+msgstr "松开以插入    Esc 取消"
+
+msgid "Release to move    Esc to cancel"
+msgstr "松开以确认移动    Esc 取消"
+
+msgid "Release to box select    Esc to cancel"
+msgstr "松开以完成框选    Esc 取消"
+
+msgid "Quad Insert"
+msgstr "Quad Insert（四边面插入）"
+
+msgid "Extend a boundary edge with a quad, snapping corners or bridging to another edge"
+msgstr "从边界边延伸四边面，支持角点吸附和边桥接"
+
+msgid "Move Hit / Box Select"
+msgstr "移动命中元素 / 空白处框选"
+
+msgid "Insert Loop"
+msgstr "插入循环边"
+
+msgid "Slide Loop"
+msgstr "滑动循环边"
+
+msgid "Start / Continue Cut"
+msgstr "开始 / 继续切割"
+
+msgid "Cut Across Faces"
+msgstr "跨面切割"
+
+msgid "Relax Brush"
+msgstr "平滑笔刷"
+
+msgid "Ctrl+R  Loop Cut    K  Knife"
+msgstr "Ctrl+R  循环边    K  切割"
+
+msgid "Release to finish smoothing    Esc to cancel"
+msgstr "松开以结束平滑    Esc 取消"
+
+msgid "Finish Cut / Enter"
+msgstr "完成切割（或回车）"
+
+msgid "Q  Select    Del  Delete    Ctrl+R  Loop Cut    K  Knife"
+msgstr "Q  选择    Del  删除    Ctrl+R  循环边    K  切割"
+
+msgctxt "Operator"
+msgid "Mesh Cleanup"
+msgstr "网格清理"
+
+msgid "Mesh Cleanup"
+msgstr "网格清理"
+
+msgid "Snap to Targets"
+msgstr "吸附至目标"
+
+msgid "Pre-Snap Normal Offset"
+msgstr "吸附前法线偏移"
+
+msgid "Maximum Sides"
+msgstr "最大边数"
+
+msgid "Selected Vertices"
+msgstr "选中顶点"
+
+msgid "Faceless Edges"
+msgstr "无面边"
+
+msgid "Isolated Vertices"
+msgstr "孤立顶点"
+
+msgid "Concave Faces"
+msgstr "凹面"
+
+msgid "Non-Planar Faces"
+msgstr "非平面面"
+
+msgid "Interior Faces"
+msgstr "内部面"
+
+msgid "Recalculate Normals"
+msgstr "重算法线"
+
+msgid "Q  Select    Del  Dissolve    Ctrl+R  Loop Cut    K  Knife"
+msgstr "Q  选择    Del  溶解    Ctrl+R  循环边    K  切割"
+
+msgid "Draw Stroke"
+msgstr "绘制笔画"
+
+msgid "Ctrl Wheel  Count    Alt Wheel  Bridge Offset    [ ]  Radius"
+msgstr "Ctrl 滚轮  数量    Alt 滚轮  桥接偏移    [ ]  半径"
+
+msgid "Strokes Settings"
+msgstr "Strokes 笔刷设置"
+
+msgid "Adapt to Curvature"
+msgstr "沿曲率外推"
+
+msgid "Spacing Bias"
+msgstr "间距偏向"
+
+msgid "Circularize"
+msgstr "圆形化"
+
+msgid "Esc  Cancel Cut"
+msgstr "Esc  取消本轮切割"
+
+msgid "Draw / Extend Strip"
+msgstr "绘制 / 从选线铺面"
+
+msgid "Shortest Path"
+msgstr "最短路径"
+
+msgid "Draw Boundary"
+msgstr "绘制边界"
+
+msgid "Select Line / Patch"
+msgstr "选择线 / 补片"
+
+msgid "Divisions / Pattern"
+msgstr "分段 / 布线方案"
+
+msgid "Esc  Cancel Stroke"
+msgstr "Esc 取消当前笔画"
+
+msgid "Create Geometry"
+msgstr "生成网格"
+
+msgid "Patch Settings"
+msgstr "补片设置"
+
+msgid "Freehand"
+msgstr "手绘"
+
+msgid "Free Hand"
+msgstr "手绘"
+
+msgid "Straight Lines"
+msgstr "直线"
+
+msgid "Default Divisions"
+msgstr "默认分段"
+
+msgid "Selected Divisions"
+msgstr "所选线分段"
+
+msgid "Endpoint Radius"
+msgstr "端点吸附半径"
+
+msgid "Line Sample Spacing"
+msgstr "草线采样间距"
+
+msgid "Line Smoothing"
+msgstr "草线平滑"
+
+msgid "Brush Smooth"
+msgstr "平滑强度"
+
+msgid "Border Blend"
+msgstr "共边过渡"
+
+msgid "Allow Geometry Lines"
+msgstr "允许几何边界线"
+
+msgid "Allow Triangles"
+msgstr "允许三角面"
+
+msgid "Conform Geometry"
+msgstr "将网格贴合到目标"
+
+msgid "Always Show Lines"
+msgstr "始终显示草线"
+
+msgid "Conform Straight Lines"
+msgstr "直线贴面"
+
+msgid "Screen Project"
+msgstr "沿视线投射"
+
+msgid "Auto Loft Divisions"
+msgstr "自动放样分段"
+
+msgid "Use First Loft Spacing"
+msgstr "采用首条线的间距"
+
+msgid "Match Loft Sides"
+msgstr "两侧分段一致"
+
+msgid "Loft Divisions"
+msgstr "放样侧边分段"
+
+msgid "Allow Loft Geometry Lines"
+msgstr "允许放样连接现有网格"
+
+msgid "Loft"
+msgstr "放样"
+
+msgctxt "Operator"
+msgid "Generate Patch Geometry"
+msgstr "生成补片网格"
+
+msgctxt "Operator"
+msgid "Optimize for Quads"
+msgstr "优化为四边面"
+
+msgctxt "Operator"
+msgid "Add Geometry Line"
+msgstr "添加几何边界线"
+
+msgctxt "Operator"
+msgid "Enable Patch"
+msgstr "启用补片"
+
+msgctxt "Operator"
+msgid "Disable Patch"
+msgstr "禁用补片"
+
+msgctxt "Operator"
+msgid "Previous Pattern"
+msgstr "上一布线方案"
+
+msgctxt "Operator"
+msgid "Next Pattern"
+msgstr "下一布线方案"
+
+msgctxt "Operator"
+msgid "Clear Draft"
+msgstr "清空草稿"
+
+msgctxt "Operator"
+msgid "Clear Unconnected"
+msgstr "清除未连接线"
+
+msgctxt "Operator"
+msgid "Remove Selected"
+msgstr "移除选中项"
+
+msgctxt "Operator"
+msgid "Intersect"
+msgstr "相交切分"
+
+msgid "Project onto Mirror Plane"
+msgstr "投射到镜像面"
+
+msgctxt "Operator"
+msgid "Trim Mesh at Mirror Plane"
+msgstr "沿镜像面修剪网格"
+
+msgid "Cut the editable mesh at the mirror planes and remove faces on the reflected side"
+msgstr "沿镜像面切开可编辑网格，移除镜像侧的多余面"
+
+msgctxt "Operator"
+msgid "Smooth Patch"
+msgstr "平滑补片"
+
+msgid "Brush a free patch line under the cursor, or relax existing Retopo Mesh vertices"
+msgstr "平滑光标下的自由草线，或松弛已生成的重拓扑网格顶点"
+
+msgid "Draw on the editable side of the mirror"
+msgstr "请在镜像的可编辑侧绘制"
+
+msgid "Remove the attached Patch line on the discarded side before trimming"
+msgstr "请先移除绑定到待修剪一侧的补片草线"
+
+msgid "The editable mesh already ends at the mirror plane"
+msgstr "可编辑网格已止于镜像面"
+
+msgid "Enable Mirror Clipping or Bisect on the axis to trim"
+msgstr "请在要修剪的轴上启用镜像限位或切分"
+
+msgid "Mesh Settings"
+msgstr "网格设置"
+
+msgid "Retopo Mesh Settings"
+msgstr "重拓扑网格设置"
+
+msgid "Target Surface"
+msgstr "目标表面"
+
+msgctxt "Operator"
+msgid "Surface Offset"
+msgstr "贴面距离"
+
+msgid "Overlay Depth Bias"
+msgstr "显示深度偏移"
+
+msgid "Show Mirrored Edges"
+msgstr "显示镜像边线"
+
+msgctxt "Operator"
+msgid "Add Mirror"
+msgstr "添加镜像"
+
+msgctxt "Operator"
+msgid "Apply Mirror"
+msgstr "应用镜像"
+
+msgctxt "Operator"
+msgid "Apply Retopology Mirror"
+msgstr "应用重拓扑镜像"
+
+msgid "Place the whole mesh and patch draft at a signed distance along the nearest target normals"
+msgstr "沿最近目标表面的法线整体设置网格和补片草线的距离"
+
+msgid "Lift the retopology overlay towards the viewer in depth-buffer space"
+msgstr "调整视口网格的深度显示，不改变顶点位置"
+
+msgid "World-space distance; positive follows the target normals"
+msgstr "世界空间距离；正值沿目标法线向外"
+
+msgid "Double-Click  Loop"
+msgstr "双击  选择循环"
+
+msgid "{ }  Brush Radius"
+msgstr "{ }  调整笔刷半径"
+
+msgid "Q  Select    W  Tweak"
+msgstr "Q  选择    W  微调"
+
+msgid "Q  Select    W  Tweak    Del  Dissolve    Ctrl+R  Loop Cut    K  Knife"
+msgstr "Q  选择    W  微调    Del  溶解    Ctrl+R  环切    K  切割"
+
+msgctxt "Operator"
+msgid "Pin Selected Vertices"
+msgstr "固定选中顶点"
+
+msgctxt "Operator"
+msgid "Unpin Selected Vertices"
+msgstr "解除固定选中顶点"
+
+msgid "Keep the selected vertices in place when using Relax or Tweak"
+msgstr "平滑或微调时，将选中的顶点固定在原位"
+
+msgid "Allow Relax and Tweak to move the selected vertices again"
+msgstr "允许平滑和微调笔刷再次移动选中的顶点"
+
+msgid "Select vertices to pin or unpin"
+msgstr "请先选择要固定或解除固定的顶点"
+
+msgid "PolyStrip Settings"
+msgstr "多边形条带设置"
+
+msgid "Size Method"
+msgstr "宽度来源"
+
+msgid "From Face"
+msgstr "继承连接面宽度"
+
+msgid "Fixed Width"
+msgstr "固定宽度"
+
+msgid "Ctrl Drag    Draw / Extend Strip"
+msgstr "Ctrl 拖动　绘制条带或从面延伸"
+
+msgid "Ctrl Wheel    Segment Count"
+msgstr "Ctrl 滚轮　调整分段数"
+
+msgid "Shift Wheel    Width"
+msgstr "Shift 滚轮　调整宽度"
+
+msgid "Alt Drag    Scale Width"
+msgstr "Alt 拖动　调整局部宽度"
+
+msgid "Alt Shift Drag    Rotate"
+msgstr "Alt Shift 拖动　旋转截面"
+
+msgid "V    Toggle Corner"
+msgstr "V　切换锐角"
+
+msgid "Alt C    Curve Handles"
+msgstr "Alt C　显示或隐藏曲线手柄"
+
+msgid "Shift V    Slide Vertices or Edges"
+msgstr "Shift V　顶点或边滑移"
+
+msgctxt "Operator"
+msgid "Slide Vertices or Edges"
+msgstr "顶点或边滑移"
+
+msgctxt "Operator"
+msgid "Insert PolyStrip"
+msgstr "插入多边形条带"
+
+msgctxt "Operator"
+msgid "Edit PolyStrip Curve"
+msgstr "调整条带曲线"
+
+msgctxt "Operator"
+msgid "Adjust Selected Strip"
+msgstr "调整选中条带"
+
+msgctxt "Operator"
+msgid "Toggle Strip Handles"
+msgstr "切换条带手柄"
+
+msgid "Patch disabled"
+msgstr "补片已禁用"
+
+msgid "Try {} → {} divisions"
+msgstr "建议将此边从 {} 段调为 {} 段"
+
+msgid "A patch folds flat on the mirror plane; adjust its boundary or pattern"
+msgstr "补片投影后出现折叠，请调整边界或布线方案"
+
+msgid "A patch face crosses a mirror plane; adjust its boundary"
+msgstr "补片面越过镜像面，请调整边界"
+
+msgid "A patch face lies entirely on the mirror plane"
+msgstr "补片中有面完全落在镜像面上"
+
+msgid "A bound mesh edge crosses the mirror plane; trim the base mesh or choose another edge"
+msgstr "绑定边跨过镜像面，请修剪网格或改选边界"
+
+msgid "A bound corner is outside the editable mirror side"
+msgstr "绑定角点位于镜像面的另一侧"
+
+msgid "A patch side collapses at the mirror plane; redraw or trim its boundary"
+msgstr "一条补片边在镜像面上缩成了一点，请调整草线"
+
+msgid "Odd boundary division count; optimize divisions or allow triangles"
+msgstr "边界总段数为奇数，请优化分段或允许三角面"
+
+msgid "The boundary must form one simple closed loop"
+msgstr "边界需要围成一个无自交的闭环"
+
+msgid "The boundary has no enclosed area"
+msgstr "边界围成的面积为零"
+
+msgid "The boundary cannot be filled without folded faces"
+msgstr "填充会产生折叠面，请调整边界"
+
+msgid "The patch boundary is too complex; split it into smaller patches"
+msgstr "边界过于复杂，请拆为较小的补片"
+
+msgid "The boundary folds over itself; split it into smaller patches"
+msgstr "边界发生折叠，请拆为较小的补片"
+
+msgid "The boundary has a collapsed or self-crossing face"
+msgstr "边界中有退化或自交的面"
+
+msgid "Coincident patch divisions"
+msgstr "补片边界有重合的分段点"
+
+msgid "Could not reconcile odd patch divisions"
+msgstr "无法衔接奇数分段，请调整边界分段"
+
+msgid "Invalid rectangular patch subdivision"
+msgstr "四边补片的分段无法组成网格"
+
+msgid "A patch needs two to six connected sides"
+msgstr "补片需要两至六条首尾相连的边"
+
+msgid "An existing mesh boundary changed; remove and redraw its geometry line"
+msgstr "绑定的网格边界已改变，请重画几何边界线"
+
+msgid "A bound vertex no longer exists; remove its patch line"
+msgstr "绑定的顶点已移除，请重画对应草线"
+
+msgctxt "Operator"
+msgid "Transfer Target UVs"
+msgstr "传递目标 UV"
+
+msgid "Q  Select    W  Tweak    Del  Delete / Dissolve    Ctrl+R  Loop Cut    K  Knife"
+msgstr "Q  选择    W  微调    Del  删面 / 溶解    Ctrl+R  环切    K  切割"
+
+msgid "Paint Select"
+msgstr "绘制选择"
+
+msgctxt "Operator"
+msgid "Paint Select"
+msgstr "绘制选择"
+
+msgctxt "Operator"
+msgid "Select Linked Under Cursor"
+msgstr "选择光标下的相连网格"
+
+msgid "Drag to add to the selection. Ctrl-drag to subtract. L selects the linked island under the cursor"
+msgstr "拖动刷选，Ctrl 拖动减选。L 选择光标下的连通网格"
+
+msgid "Drag    Draw / Extend Strip"
+msgstr "左键拖动　绘制或延伸条带"
+
+msgid "Alt Wheel    Width"
+msgstr "Alt 滚轮　调整宽度"
+
+msgid "Insert Vertex / Select"
+msgstr "插入顶点 / 选择"
+
+msgid "Insert Edge or Face"
+msgstr "插入边或面"
+
+msgid "Draw Strip / Move Handle"
+msgstr "画条带 / 拖手柄"
+
+msgid "Ctrl Wheel  Segments    Alt Wheel  Width"
+msgstr "Ctrl 滚轮　分段数　　Alt 滚轮　宽度"
+
+msgid "Centered Cut"
+msgstr "居中环切"
+
+msgid "Offset Cut"
+msgstr "拖动偏移"
+
+msgid "Ctrl Wheel  Number of Cuts"
+msgstr "Ctrl 滚轮　环切条数"

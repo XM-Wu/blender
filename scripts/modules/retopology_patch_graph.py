@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Find bounded Patch regions from endpoint-connected surface curves.
+
+Lines are distinct graph edges: two different curves between the same two
+nodes can legitimately bound a lens. Crossings without a node do not weld.
+"""
+from math import atan2
+from mathutils import Vector
+import numpy as np
+
+
+def patch_key(sides):
+    return tuple(sorted(edge for edge, _reverse in sides))
+
+
+def _bridges(graph):
+    """Tarjan bridge search with explicit frames for large stroke networks."""
+    entered = {}
+    low = {}
+    bridges = set()
+    for root in graph:
+        if root in entered:
+            continue
+        entered[root] = low[root] = len(entered)
+        stack = [(root, None, None, iter(graph[root]))]
+        while stack:
+            v, parent, via, items = stack[-1]
+            try:
+                e, other = next(items)
+            except StopIteration:
+                stack.pop()
+                if parent is not None:
+                    low[parent] = min(low[parent], low[v])
+                    if low[v] > entered[parent]:
+                        bridges.add(via)
+                continue
+            if e == via:
+                continue
+            if other in entered:
+                low[v] = min(low[v], entered[other])
+            else:
+                entered[other] = low[other] = len(entered)
+                stack.append((other, v, e, iter(graph[other])))
+    return bridges
+
+
+def _plane(points):
+    data = np.asarray(points, dtype=float)
+    if len(data) < 3:
+        return None
+    _, scale, axes = np.linalg.svd(data - data.mean(axis=0), full_matrices=False)
+    if len(scale) < 2 or scale[1] <= scale[0] * 1e-8:
+        return None
+    return Vector(axes[-1])
+
+
+def _valid_outline(points, normal):
+    """Check orientation and reject self intersections of the candidate outline."""
+    x = normal.orthogonal().normalized()
+    y = normal.cross(x).normalized()
+    origin = points[0]
+    flat = [((p - origin).dot(x), (p - origin).dot(y)) for p in points]
+    span = max(max(p[k] for p in flat) - min(p[k] for p in flat) for k in (0, 1))
+    eps = max(1e-30, span * span * 1e-10)
+    area = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(flat, flat[1:] + flat[:1]))
+    if area <= eps:
+        return False
+
+    def side(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    segments = []
+    for i, (a, b) in enumerate(zip(flat, flat[1:] + flat[:1])):
+        segments.append((min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]), max(a[1], b[1]), i, a, b))
+    segments.sort()
+    active = []
+    for lo, hi, bottom, top, i, a, b in segments:
+        active = [s for s in active if s[1] >= lo]
+        for _, _, y0, y1, j, c, d in active:
+            if y1 < bottom or top < y0 or abs(i - j) in (1, len(flat) - 1):
+                continue
+            s1, s2, s3, s4 = side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b)
+            if (max(s1, s2) >= -eps and min(s1, s2) <= eps and
+                    max(s3, s4) >= -eps and min(s3, s4) <= eps):
+                return False
+        active.append((lo, hi, bottom, top, i, a, b))
+    return True
+
+
+def discover(lines, project_2d=None, *, normal=None):
+    """Return circuits of two to six sides. Each side is (line ID, reverse)."""
+    graph = {}
+    curves = {}
+    for edge, line in lines.items():
+        a, b = line["nodes"]
+        points = []
+        for co in line["points"]:
+            p = Vector(co)
+            if not points or (p - points[-1]).length_squared > 1e-24:
+                points.append(p)
+        if a == b or len(points) < 2:
+            continue
+        curves[edge] = points
+        graph.setdefault(a, []).append((edge, b))
+        graph.setdefault(b, []).append((edge, a))
+
+    ignored = _bridges(graph)
+    visited = set()
+    result = []
+    for start in graph:
+        if start in visited:
+            continue
+        todo = [start]
+        vertices = []
+        edges = set()
+        visited.add(start)
+        while todo:
+            v = todo.pop()
+            vertices.append(v)
+            for e, w in graph[v]:
+                if e in ignored:
+                    continue
+                edges.add(e)
+                if w not in visited:
+                    visited.add(w)
+                    todo.append(w)
+        if len(edges) < 2:
+            continue
+        fallback = _plane([p for e in edges for p in curves[e]])
+        order = {}
+        normals = {}
+        for v in vertices:
+            fan = []
+            for e, _w in graph[v]:
+                if e not in edges:
+                    continue
+                rev = lines[e]["nodes"][1] == v
+                pts = curves[e]
+                pos, inner = (pts[-1], pts[-2]) if rev else (pts[0], pts[1])
+                fan.append(((e, rev), pos, inner))
+            if not fan:
+                continue
+            pos = fan[0][1]
+            n = normal(pos) if normal else None
+            if n is None or not n.length_squared:
+                n = fallback
+            if n is not None:
+                n = n.normalized()
+                u = n.orthogonal().normalized()
+                w = n.cross(u)
+                normals[v] = n
+
+                def angle(item):
+                    d = item[2] - item[1]
+                    return atan2(d.dot(w), d.dot(u))
+            elif project_2d:
+                def angle(item):
+                    p, q = project_2d(item[1]), project_2d(item[2])
+                    return atan2(q.y - p.y, q.x - p.x) if p is not None and q is not None else 0.0
+            else:
+                break
+            order[v] = [item[0] for item in sorted(fan, key=lambda item: (angle(item), item[0]))]
+        if len(order) != len(vertices):
+            continue
+        # Choosing the clockwise predecessor of the arriving twin follows the
+        # face immediately to the left, excluding unions of adjacent patches.
+        following = {}
+        for fan in order.values():
+            for i, (edge, rev) in enumerate(fan):
+                following[(edge, not rev)] = fan[i - 1]
+        seen = set()
+        for first in following:
+            if first in seen:
+                continue
+            cycle = []
+            current = first
+            while current not in seen:
+                seen.add(current)
+                cycle.append(current)
+                current = following[current]
+            if current != first or not 2 <= len(cycle) <= 6:
+                continue
+            nodes = [lines[e]["nodes"][int(rev)] for e, rev in cycle]
+            if len(set(nodes)) != len(nodes) or len({e for e, _ in cycle}) != len(cycle):
+                continue
+            outline = []
+            for e, rev in cycle:
+                pts = curves[e]
+                outline.extend(pts[:0:-1] if rev else pts[:-1])
+            n = sum((normals[v] for v in nodes if v in normals), Vector())
+            if not n.length_squared:
+                n = fallback
+            if n is not None and len(outline) >= 3 and _valid_outline(outline, n.normalized()):
+                result.append(cycle)
+    return sorted(result, key=patch_key)

@@ -1061,6 +1061,18 @@ static void rna_Window_view_layer_set(PointerRNA *ptr, PointerRNA value, ReportL
   WM_window_set_active_view_layer(win, view_layer);
 }
 
+static bool rna_Window_ctrl_held_get(PointerRNA *ptr)
+{
+  const wmWindow *win = static_cast<const wmWindow *>(ptr->data);
+  return win->runtime->eventstate && (win->runtime->eventstate->modifier & KM_CTRL);
+}
+
+static bool rna_Window_shift_held_get(PointerRNA *ptr)
+{
+  const wmWindow *win = static_cast<const wmWindow *>(ptr->data);
+  return win->runtime->eventstate && (win->runtime->eventstate->modifier & KM_SHIFT);
+}
+
 static bool rna_Window_support_hdr_color_get(PointerRNA *ptr)
 {
   wmWindow *win = static_cast<wmWindow *>(ptr->data);
@@ -2842,6 +2854,16 @@ static void rna_def_window(BlenderRNA *brna)
   RNA_def_property_int_sdna(prop, nullptr, "posy");
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Y Position", "Vertical location of the window");
+
+  prop = RNA_def_property(srna, "ctrl_held", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_boolean_funcs(prop, "rna_Window_ctrl_held_get", nullptr);
+  RNA_def_property_ui_text(prop, "Ctrl Held", "Whether the Ctrl modifier is held in this window");
+
+  prop = RNA_def_property(srna, "shift_held", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_boolean_funcs(prop, "rna_Window_shift_held_get", nullptr);
+  RNA_def_property_ui_text(prop, "Shift Held", "Whether the Shift modifier is held in this window");
 
   prop = RNA_def_property(srna, "width", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_sdna(prop, nullptr, "sizex");

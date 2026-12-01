@@ -91,9 +91,10 @@ XM 沿用 Industry Compatible 的鼠标操作，并去掉了各模式里 `builti
 - **Shift+V** 开始顶点/边滑动。先尝试 Edge Slide，不行再 Vertex Slide。变换模态里原来的 `VERT_EDGE_SLIDE` 快捷键已去掉，只保留这一组 **Shift+V**。
 
 - 网格编辑模式下，**Delete** 按当前点、边、面选择模式直接溶解所选几何（`mesh.dissolve_mode`），**Backspace** 打开原生删除菜单。这两个键位由 XM 预设提供，无需 Interactive Tools 插件。
-- **Y** 切换到 Target Weld，**S** 调出 Loop Cut 工具组。工具组快捷键默认返回上次使用的子工具，可在 XM 预设中关闭 **Remember Last Tool in Group**。
+- **Y** 切换到 Target Weld，**Ctrl+R** 激活 Loop Cut 工具。工具组快捷键默认返回上次使用的子工具，可在 XM 预设中关闭 **Remember Last Tool in Group**。
 - **A** 在物体模式打开 Apply 菜单，在网格编辑模式应用物体变换；**Alt+F** 显示全部物体。**4** 在物体与编辑模式间切换。
 - 在网格或 UV 编辑中，**C** 标记接缝，**Shift+C** 清除接缝。XM 会处理 X-Ray Selection Tools 圆选快捷键对这两个键位的占用。
+- 在网格编辑或 UV 编辑中，把鼠标放在目标上按 **L**，即可选中对应连通体或 UV 岛；**Ctrl+L** 从已有选区扩展。曲线、骨架编辑和姿态模式的 **L** 使用各自的相连选择，物体模式的 **L** 打开关联选择菜单。XM 会避开 X-Ray 套索和 Zen UV 变换工具对裸 **L** 的占用。
 
 已经加载过的用户键位是一份拷贝。改完后要在偏好设置里重新选择 XM KeyMapping，新快捷键才会写进去。
 

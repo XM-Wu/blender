@@ -17,6 +17,7 @@
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
+#include "BKE_idprop.hh"
 #include "BKE_idtype.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -73,6 +74,9 @@ static const char *object_mode_op_string(eObjectMode mode)
   if (mode == OB_MODE_WEIGHT_PAINT) {
     return "PAINT_OT_weight_paint_toggle";
   }
+  if (mode == OB_MODE_RETOPOLOGY) {
+    return "OBJECT_OT_retopology_toggle";
+  }
   if (mode == OB_MODE_SDF_PAINT) {
     return "OBJECT_OT_sdf_paint_toggle";
   }
@@ -111,6 +115,10 @@ bool mode_compat_test(const Object *ob, eObjectMode mode)
 
   switch (ob->type) {
     case OB_MESH:
+      if (mode == OB_MODE_RETOPOLOGY) {
+        const IDProperty *marker = IDP_GetPropertyFromGroup_null(ob->id.properties, "_is_retopo_mesh");
+        return marker && marker->type == IDP_BOOLEAN && IDP_bool_get(marker);
+      }
       if (mode & (OB_MODE_EDIT | OB_MODE_SCULPT | OB_MODE_VERTEX_PAINT | OB_MODE_WEIGHT_PAINT |
                   OB_MODE_TEXTURE_PAINT | OB_MODE_SDF_PAINT))
       {
@@ -321,7 +329,7 @@ static bool ed_object_mode_generic_exit_ex(
       ED_object_posemode_exit_ex(bmain, ob);
     }
   }
-  else if (ob->mode & OB_MODE_SDF_PAINT) {
+  else if (ob->mode & (OB_MODE_SDF_PAINT | OB_MODE_RETOPOLOGY)) {
     if (only_test) {
       return true;
     }

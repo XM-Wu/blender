@@ -938,6 +938,19 @@ class VIEW3D_HT_header(Header):
         )
         del act_mode_item
 
+        if object_mode == 'RETOPOLOGY':
+            domains = layout.row(align=True)
+            for domain, icon in (('VERT', 'VERTEXSEL'), ('EDGE', 'EDGESEL'), ('FACE', 'FACESEL')):
+                domains.operator("retopology.select_mode", text="", icon=icon,
+                                 depress=domain in context.scene.retopology_select_mode).domain = domain
+            layout.popover(panel="VIEW3D_PT_retopology_targets", text="Targets", icon='SNAP_FACE')
+            layout.popover(panel="VIEW3D_PT_retopology_mesh_settings", text="Mesh Settings", icon='MODIFIER')
+            cleanup = layout.row(align=True)
+            cleanup.operator_context = 'INVOKE_DEFAULT'
+            cleanup.operator("retopology.cleanup", text="Cleanup", icon='BRUSH_DATA')
+            cleanup.operator_context = 'EXEC_REGION_WIN'
+            cleanup.operator("retopology.cleanup", text="", icon='PLAY')
+
         if object_mode == 'SDF_PAINT':
             from .space_sdf import draw_brush_ink, draw_brush_radius, draw_onion_control, draw_wire_control, key_at
             settings = context.scene.sdf_editor
@@ -1304,7 +1317,7 @@ class VIEW3D_MT_editor_menus(Menu):
                 layout.menu("VIEW3D_MT_select_paint_mask_vertex")
         elif mode_string not in {
                 'SCULPT', 'SCULPT_CURVES', 'SCULPT_GREASE_PENCIL', 'WEIGHT_GREASE_PENCIL',
-                'VERTEX_GREASE_PENCIL', 'PAINT_SDF',
+                'VERTEX_GREASE_PENCIL', 'PAINT_SDF', 'RETOPOLOGY',
         }:
             layout.menu("VIEW3D_MT_select_" + mode_string.lower())
 
@@ -1348,7 +1361,8 @@ class VIEW3D_MT_editor_menus(Menu):
 
         elif obj:
             if mode_string not in {
-                'PAINT_TEXTURE', 'PAINT_SDF', 'SCULPT_CURVES', 'PAINT_GREASE_PENCIL', 'SCULPT_GREASE_PENCIL', 'VERTEX_GREASE_PENCIL'
+                'PAINT_TEXTURE', 'PAINT_SDF', 'RETOPOLOGY', 'SCULPT_CURVES',
+                'PAINT_GREASE_PENCIL', 'SCULPT_GREASE_PENCIL', 'VERTEX_GREASE_PENCIL',
             }:
                 layout.menu("VIEW3D_MT_" + mode_string.lower())
             if mode_string == 'SCULPT':
@@ -2643,10 +2657,14 @@ class VIEW3D_MT_mesh_add(Menu):
     bl_label = "Mesh"
     bl_options = {'SEARCH_ON_KEY_PRESS'}
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
 
         layout.operator_context = 'INVOKE_REGION_WIN'
+
+        if context.mode == 'OBJECT':
+            layout.operator("object.retopo_mesh_add", icon='MOD_REMESH')
+            layout.separator()
 
         layout.operator("mesh.primitive_plane_add", text="Plane", icon='MESH_PLANE')
         layout.operator("mesh.primitive_cube_add", text="Cube", icon='MESH_CUBE')

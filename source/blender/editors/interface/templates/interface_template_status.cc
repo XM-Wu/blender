@@ -349,6 +349,91 @@ void uiTemplateInputStatus(Layout *layout, bContext *C)
     return;
   }
 
+  /* PolyPen uses the same mouse button for different actions depending on its modifier
+   * and whether the press landed on a component. The generic operator name is ambiguous. */
+  const bToolRef *tool = area->runtime.tool;
+  if (area->spacetype == SPACE_VIEW3D && region->regiontype == RGN_TYPE_WINDOW && tool &&
+      tool->mode == CTX_MODE_RETOPOLOGY)
+  {
+    auto hint = [&](const BIFIconID modifier, const BIFIconID mouse, const char *text) {
+      if (modifier != ICON_NONE) {
+        row.label("", modifier);
+        row.separator(event_icon_offset(modifier));
+      }
+      row.label("", mouse);
+      row.separator(event_icon_offset(mouse));
+      row.label(text, ICON_NONE);
+      row.separator(0.6f);
+    };
+    auto path_hint = [&]() {
+      row.label("", ICON_EVENT_SHIFT);
+      row.separator(event_icon_offset(ICON_EVENT_SHIFT));
+      hint(ICON_EVENT_CTRL, ICON_MOUSE_LMB, IFACE_("Shortest Path"));
+    };
+    if (STREQ(tool->idname, "builtin.retopo_polypen")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB, IFACE_("Insert Vertex / Select"));
+      hint(ICON_EVENT_CTRL, ICON_MOUSE_LMB, IFACE_("Insert Edge or Face"));
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Move Hit / Box Select"));
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_polystrips")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Draw Strip / Move Handle"));
+      row.label(IFACE_("Ctrl Wheel  Segments    Alt Wheel  Width"), ICON_NONE);
+      return;
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_select")) {
+      row.label(IFACE_("Double-Click  Loop"), ICON_NONE);
+      hint(ICON_NONE, ICON_MOUSE_LMB, IFACE_("Select"));
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Move Hit / Box Select"));
+      path_hint();
+    }
+    else if (STR_ELEM(tool->idname, "builtin.retopo_tweak", "builtin.retopo_relax")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG,
+           STREQ(tool->idname, "builtin.retopo_relax") ? IFACE_("Relax Brush") : IFACE_("Tweak"));
+      row.label(IFACE_("{ }  Brush Radius"), ICON_NONE);
+      if (STREQ(tool->idname, "builtin.retopo_tweak")) {
+        hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+      }
+      row.label(IFACE_("Q  Select    W  Tweak"), ICON_NONE);
+      return;
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_loops")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB, IFACE_("Centered Cut"));
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Offset Cut"));
+      row.label(IFACE_("Ctrl Wheel  Number of Cuts"), ICON_NONE);
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_patches")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Draw Boundary"));
+      hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+      hint(ICON_NONE, ICON_MOUSE_RMB, IFACE_("Select Line / Patch"));
+      hint(ICON_EVENT_CTRL, ICON_MOUSE_MMB_SCROLL, IFACE_("Divisions / Pattern"));
+      hint(ICON_NONE, ICON_EVENT_RETURN, IFACE_("Create Geometry"));
+      row.label(IFACE_("Esc  Cancel Stroke"), ICON_NONE);
+      return;
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_strokes")) {
+      hint(ICON_EVENT_CTRL, ICON_MOUSE_LMB_DRAG, IFACE_("Draw / Extend Strip"));
+      path_hint();
+      hint(ICON_NONE, ICON_MOUSE_LMB, IFACE_("Select"));
+      row.label(IFACE_("Ctrl Wheel  Count    Alt Wheel  Bridge Offset    [ ]  Radius"), ICON_NONE);
+      hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+      return;
+    }
+    else if (STREQ(tool->idname, "builtin.retopo_knife")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB, IFACE_("Start / Continue Cut"));
+      hint(ICON_EVENT_CTRL, ICON_MOUSE_LMB, IFACE_("Insert Loop"));
+      hint(ICON_NONE, ICON_MOUSE_RMB, IFACE_("Finish Cut / Enter"));
+      row.label(IFACE_("Esc  Cancel Cut"), ICON_NONE);
+    }
+    hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+    if (STR_ELEM(tool->idname, "builtin.retopo_select", "builtin.retopo_polypen", "builtin.retopo_loops", "builtin.retopo_knife")) {
+      row.label(IFACE_("Q  Select    W  Tweak    Del  Delete / Dissolve    Ctrl+R  Loop Cut    K  Knife"), ICON_NONE);
+      if (STREQ(tool->idname, "builtin.retopo_polypen")) {
+        row.label(IFACE_("1/2/3  Vertex/Edge/Face"), ICON_NONE);
+      }
+      return;
+    }
+  }
+
   /* Otherwise should cursor keymap status. */
   for (int i = 0; i < 3; i++) {
     row.alignment_set(LayoutAlign::Left);

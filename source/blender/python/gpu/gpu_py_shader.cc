@@ -75,6 +75,9 @@ namespace blender {
   "``POINT_FLAT_COLOR``\n" \
   "   :Attributes: vec3 pos, vec4 color\n" \
   "   :Uniforms: float size\n" \
+  "``POINT_UNIFORM_COLOR_OUTLINE``\n" \
+  "   :Attributes: vec3 pos\n" \
+  "   :Uniforms: vec4 color, float size, vec4 outlineColor, float outlineWidth\n" \
   "``POINT_UNIFORM_COLOR``\n" \
   "   :Attributes: vec3 pos\n" \
   "   :Uniforms: vec4 color, float size\n"
@@ -93,6 +96,7 @@ static const PyC_StringEnumItems pygpu_shader_builtin_items[] = {
     {GPU_SHADER_3D_POLYLINE_UNIFORM_COLOR, "POLYLINE_UNIFORM_COLOR"},
     {GPU_SHADER_3D_POINT_FLAT_COLOR, "POINT_FLAT_COLOR"},
     {GPU_SHADER_3D_POINT_UNIFORM_COLOR, "POINT_UNIFORM_COLOR"},
+    {GPU_SHADER_2D_POINT_UNIFORM_SIZE_UNIFORM_COLOR_OUTLINE_AA, "POINT_UNIFORM_COLOR_OUTLINE"},
     {0, nullptr},
 };
 

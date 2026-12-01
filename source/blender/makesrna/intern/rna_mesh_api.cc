@@ -20,6 +20,8 @@
 
 #  include "DNA_mesh_types.h"
 
+#  include "BLI_math_matrix.hh"
+
 #  include "BKE_anim_data.hh"
 #  include "BKE_attribute.hh"
 #  include "BKE_customdata.hh"
@@ -32,6 +34,7 @@
 #  include "BKE_report.hh"
 
 #  include "ED_mesh.hh"
+#  include "ED_mesh_select_loop.hh"
 #  include "ED_uvedit.hh"
 
 #  include "DEG_depsgraph.hh"
@@ -39,6 +42,89 @@
 #  include "WM_api.hh"
 
 namespace blender {
+
+static bool rna_Mesh_retopology_select_loop(
+    Mesh *mesh, int edge_index, int selectmode, bool extend, bool deselect)
+{
+  return ED_mesh_select_loop(*mesh, edge_index, selectmode, extend, deselect);
+}
+
+/* Project each point once; hit testing is also used by the live pen cursor. */
+static void rna_Mesh_retopology_pick(Mesh *mesh,
+                                     const float matrix[16],
+                                     int width,
+                                     int height,
+                                     float x,
+                                     float y,
+                                     bool boundary,
+                                     int exclude_vertex,
+                                     bool exclude_selected,
+                                     float vertex_radius,
+                                     int *vertex,
+                                     int *edge,
+                                     float *factor)
+{
+  const float4x4 transform(matrix);
+  const Span<float3> positions = mesh->vert_positions();
+  Array<float3> screen(positions.size());
+  const auto attributes = mesh->attributes();
+  const auto hidden_verts = attributes.lookup<bool>(".hide_vert");
+  const auto hidden_edges = attributes.lookup<bool>(".hide_edge");
+  const auto selected = exclude_selected ? attributes.lookup<bool>(".select_vert") :
+                                           bke::AttributeReader<bool>{};
+  float best_vert = vertex_radius * vertex_radius, best_edge = 144.0f;
+  float vertex_z = FLT_MAX, edge_z = FLT_MAX;
+  *vertex = *edge = -1;
+  *factor = 0;
+  for (const int i : positions.index_range()) {
+    const float4 clip = transform * float4(positions[i], 1.0f);
+    if (clip.w <= 0 || i == exclude_vertex || (selected && selected.varray[i]) ||
+        (hidden_verts && hidden_verts.varray[i]))
+    {
+      screen[i] = float3(0, 0, FLT_MAX);
+      continue;
+    }
+    const float3 p((clip.x / clip.w + 1) * (0.5f * width) - x,
+                   (clip.y / clip.w + 1) * (0.5f * height) - y,
+                   clip.z / clip.w);
+    screen[i] = p;
+    const float d = p.x * p.x + p.y * p.y;
+    if (d < best_vert || (d == best_vert && p.z < vertex_z)) {
+      *vertex = i;
+      best_vert = d;
+      vertex_z = p.z;
+    }
+  }
+  const Span<int2> edges = mesh->edges();
+  for (const int i : edges.index_range()) {
+    const float3 a = screen[edges[i][0]], b = screen[edges[i][1]];
+    if (a.z == FLT_MAX || b.z == FLT_MAX || (a.x > 12 && b.x > 12) ||
+        (a.x < -12 && b.x < -12) || (a.y > 12 && b.y > 12) || (a.y < -12 && b.y < -12))
+    {
+      continue;
+    }
+    const float2 direction = b.xy() - a.xy();
+    const float len_sq = math::length_squared(direction);
+    if (len_sq < 1e-8f) {
+      continue;
+    }
+    const float t = std::clamp(-math::dot(a.xy(), direction) / len_sq, 0.0f, 1.0f);
+    const float d = math::length_squared(a.xy() + t * direction);
+    const float z = a.z + t * (b.z - a.z);
+    if ((d < best_edge || (d == best_edge && z < edge_z)) &&
+        !(hidden_edges && hidden_edges.varray[i]) &&
+        (!boundary || mesh->edge_to_corner_map()[i].size() < 2))
+    {
+      *edge = i;
+      /* Perspective-correct interpolation along the actual 3D edge. */
+      const float wa = (transform * float4(positions[edges[i][0]], 1.0f)).w;
+      const float wb = (transform * float4(positions[edges[i][1]], 1.0f)).w;
+      *factor = (t * wa) / ((1.0f - t) * wb + t * wa);
+      best_edge = d;
+      edge_z = z;
+    }
+  }
+}
 
 static const char *rna_Mesh_unit_test_compare(Mesh *mesh, Mesh *mesh2, float threshold)
 {
@@ -272,6 +358,35 @@ void RNA_api_mesh(StructRNA *srna)
   FunctionRNA *func;
   PropertyRNA *parm;
   const int normals_array_dim[] = {1, 3};
+
+  func = RNA_def_function(srna, "retopology_select_loop", "rna_Mesh_retopology_select_loop");
+  RNA_def_function_ui_description(func, "Select a mesh loop using Edit Mode traversal rules");
+  parm = RNA_def_int(func, "edge_index", 0, 0, INT_MAX, "", "Starting edge", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(func, "selectmode", 2, 1, 7, "", "Vertex (1), edge (2), face (4) selection flags", 1, 7);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func, "extend", false, "", "Extend the selection");
+  RNA_def_boolean(func, "deselect", false, "", "Deselect the loop");
+  RNA_def_function_return(func, RNA_def_boolean(func, "success", false, "", "Selection updated"));
+
+  func = RNA_def_function(srna, "retopology_pick", "rna_Mesh_retopology_pick");
+  RNA_def_function_ui_description(func, "Find the nearest projected vertex and edge in a 3D region");
+  parm = RNA_def_float_matrix(func, "matrix", 4, 4, nullptr, 0, 0, "", "Local to clip space", 0, 0);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_int(func, "width", 1, 1, INT_MAX, "", "Region width", 1, INT_MAX);
+  RNA_def_int(func, "height", 1, 1, INT_MAX, "", "Region height", 1, INT_MAX);
+  RNA_def_float(func, "x", 0, -FLT_MAX, FLT_MAX, "", "Cursor X", -FLT_MAX, FLT_MAX);
+  RNA_def_float(func, "y", 0, -FLT_MAX, FLT_MAX, "", "Cursor Y", -FLT_MAX, FLT_MAX);
+  RNA_def_boolean(func, "boundary", false, "", "Only pick boundary or loose edges");
+  RNA_def_int(func, "exclude_vertex", -1, -1, INT_MAX, "", "Ignore this vertex and its incident edges", -1, INT_MAX);
+  RNA_def_boolean(func, "exclude_selected", false, "", "Ignore selected vertices and their incident edges");
+  RNA_def_float(func, "vertex_radius", 10.0f, 1.0f, 100.0f, "", "Vertex hit radius in region pixels", 1.0f, 100.0f);
+  parm = RNA_def_int(func, "vertex", -1, -1, INT_MAX, "", "Vertex index", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_OUTPUT);
+  parm = RNA_def_int(func, "edge", -1, -1, INT_MAX, "", "Edge index", -1, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_OUTPUT);
+  parm = RNA_def_float(func, "factor", 0, 0, 1, "", "Fraction along the edge", 0, 1);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_OUTPUT);
 
   func = RNA_def_function(srna, "transform", "rna_Mesh_transform");
   RNA_def_function_ui_description(func,

@@ -80,6 +80,22 @@ def _keymap_items(keyconfig_data, km_name):
 
 
 def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
+    # Match Blender's hover selection in geometry editors; Object Mode uses
+    # its native Select Linked menu. Ctrl-L remains available from a selection.
+    linked = {
+        'Mesh': 'mesh.select_linked_pick', 'UV Editor': 'uv.select_linked_pick',
+        'Object Mode': 'object.select_linked', 'Armature': 'armature.select_linked_pick',
+        'Pose': 'pose.select_linked_pick', 'Curve': 'curve.select_linked_pick',
+    }
+    for name in (*linked, '3D View', 'Image'):
+        items = _keymap_items(keyconfig_data, name)
+        items[:] = [item for item in items if not (
+            item[1].get('type') == 'L' and item[1].get('key_modifier', 'NONE') == 'NONE'
+            and not any(item[1].get(m, False) for m in ('ctrl', 'shift', 'alt', 'oskey', 'hyper', 'any'))
+        )]
+        if name in linked:
+            items.append((linked[name], {'type': 'L', 'value': 'PRESS'}, None))
+
     outliner = _keymap_items(keyconfig_data, "Outliner")
     for index, (operator, event, options) in enumerate(outliner):
         if operator == "outliner.delete" and event == {"type": 'DEL', "value": 'PRESS'}:
@@ -179,17 +195,20 @@ def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
     mesh_items = _keymap_items(keyconfig_data, "Mesh")
     # Mesh-only overrides; global framing and transform modal keys stay intact.
     mesh_items[:] = [item for item in mesh_items if not (
-        item[1].get("type") in {'Y', 'A', 'S', 'DEL'}
+        item[1].get("type") in {'Y', 'A', 'DEL'}
         and not any(item[1].get(mod, False) for mod in ("ctrl", "shift", "alt", "oskey", "hyper"))
     )]
+    mesh_items[:] = [item for item in mesh_items
+                     if not (item[0] == "wm.tool_set_by_id" and item[2] and
+                             dict(item[2].get("properties", ())).get("name") == "builtin.loop_cut")
+                     and item[1] != {"type": 'R', "value": 'PRESS', "ctrl": True}]
     mesh_items.extend([
         ("mesh.xm_smart_delete", {"type": 'DEL', "value": 'PRESS'}, None),
         ("wm.tool_set_by_id", {"type": 'Y', "value": 'PRESS'},
          {"properties": [("name", "builtin.target_weld")]}),
         ("mesh.apply_all_transforms", {"type": 'A', "value": 'PRESS'}, None),
-        ("wm.tool_set_by_id", {"type": 'S', "value": 'PRESS'},
-         {"properties": [("name", "builtin.loop_cut"),
-                         ("cycle", not remember_last_tool), ("use_last", remember_last_tool)]}),
+        ("wm.tool_set_by_id", {"type": 'R', "value": 'PRESS', "ctrl": True},
+         {"properties": [("name", "builtin.loop_cut")]}),
     ])
     slide_ops = {"transform.vert_slide", "transform.edge_slide", "mesh.vert_edge_slide"}
     mesh_items[:] = [item for item in mesh_items if item[0] not in slide_ops]

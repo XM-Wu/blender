@@ -323,8 +323,16 @@ void view3d_operatortypes()
   WM_operatortype_append(VIEW3D_OT_gizmo_pivot_edit);
 }
 
+static bool retopology_keymap_poll(bContext *C)
+{
+  return CTX_data_mode_enum(C) == CTX_MODE_RETOPOLOGY;
+}
+
 void view3d_keymap(wmKeyConfig *keyconf)
 {
+  wmKeyMap *retopo = WM_keymap_ensure(keyconf, "Retopology", SPACE_EMPTY, RGN_TYPE_WINDOW);
+  retopo->poll = retopology_keymap_poll;
+
   WM_keymap_ensure(keyconf, "3D View Generic", SPACE_VIEW3D, RGN_TYPE_WINDOW);
 
   /* only for region 3D window */

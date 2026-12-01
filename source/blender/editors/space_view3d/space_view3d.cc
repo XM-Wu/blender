@@ -338,6 +338,10 @@ static void view3d_main_region_init(wmWindowManager *wm, ARegion *region)
   ListBaseT<wmDropBox> *lb;
   wmKeyMap *keymap;
 
+  /* Selection domains and paths belong to the mode, including when using another tool. */
+  keymap = WM_keymap_ensure(wm->runtime->defaultconf, "Retopology", SPACE_EMPTY, RGN_TYPE_WINDOW);
+  WM_event_add_keymap_handler(&region->runtime->handlers, keymap);
+
   /* object ops. */
   keymap = WM_keymap_ensure(wm->runtime->defaultconf, "SDF Paint", SPACE_EMPTY, RGN_TYPE_WINDOW);
   WM_event_add_keymap_handler(&region->runtime->handlers, keymap);

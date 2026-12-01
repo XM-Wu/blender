@@ -23,6 +23,10 @@
 #include "BKE_appdir.hh"
 #include "BKE_blender_version.h"
 #include "BKE_bpath.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_mesh.hh"
+
+#include "DNA_mesh_types.h"
 #include "BKE_global.hh" /* XXX, G_MAIN only */
 
 #include "RNA_access.hh"
@@ -677,7 +681,36 @@ static PyObject *bpy_wm_capabilities(PyObject *self)
 #  endif
 #endif
 
+/* Owned packed buffers for the retopology overlay. Never expose mesh storage across updates. */
+static PyObject *bpy_retopology_buffers(PyObject * /*self*/, PyObject *value)
+{
+  ID *id = nullptr;
+  if (!pyrna_id_FromPyObject(value, &id) || GS(id->name) != ID_ME) {
+    PyErr_SetString(PyExc_TypeError, "Expected a Mesh");
+    return nullptr;
+  }
+  const Mesh &mesh = *id_cast<Mesh *>(id);
+  const Span<int3> tris = mesh.corner_tris();
+  const Span<int> corners = mesh.corner_verts();
+  PyObject *triangles = PyBytes_FromStringAndSize(nullptr, tris.size() * sizeof(int3));
+  if (triangles == nullptr) {
+    return nullptr;
+  }
+  char *dst = PyBytes_AS_STRING(triangles);
+  for (const int i : tris.index_range()) {
+    const int3 loops = tris[i];
+    const int3 vertices(corners[loops.x], corners[loops.y], corners[loops.z]);
+    memcpy(dst + i * sizeof(int3), &vertices, sizeof(int3));
+  }
+  auto pack = [](const auto span) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(span.data()), span.size_in_bytes());
+  };
+  return Py_BuildValue("(NNNN)", pack(mesh.vert_positions()), pack(mesh.edges()), triangles,
+                       pack(mesh.corner_tri_faces()));
+}
+
 static PyMethodDef bpy_methods[] = {
+    {"retopology_buffers", bpy_retopology_buffers, METH_O, "Get owned mesh buffers for viewport drawing."},
     {"script_paths",
      reinterpret_cast<PyCFunction>(bpy_script_paths),
      METH_NOARGS,

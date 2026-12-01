@@ -1454,6 +1454,9 @@ enum eContextObjectMode CTX_data_mode_enum_ex(const Object *obedit,
       if (object_mode & OB_MODE_VERTEX_PAINT) {
         return CTX_MODE_PAINT_VERTEX;
       }
+      if (object_mode & OB_MODE_RETOPOLOGY) {
+        return CTX_MODE_RETOPOLOGY;
+      }
       if (object_mode & OB_MODE_SDF_PAINT) {
         return CTX_MODE_PAINT_SDF;
       }
@@ -1536,6 +1539,7 @@ static const char *data_mode_strings[] = {
     "grease_pencil_weight",
     "grease_pencil_vertex",
     "sdf_paint",
+    "retopology",
     nullptr,
 };
 BLI_STATIC_ASSERT(ARRAY_SIZE(data_mode_strings) == CTX_MODE_NUM + 1,

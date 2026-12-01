@@ -91,9 +91,14 @@ _cleaning = False
 
 
 @persistent
-def _cleanup_groups(*_):
+def _cleanup_groups(_scene_or_filepath=None, depsgraph=None):
     global _cleaning
     if _cleaning:
+        return
+    # Pose evaluation can deform mesh objects without changing the source faces
+    # that own UV groups. Collection and scene edits can remove their last user.
+    if depsgraph is not None and not any(
+            depsgraph.id_type_updated(kind) for kind in ('MESH', 'COLLECTION', 'SCENE')):
         return
     _cleaning = True
     try:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import bpy
 import bmesh
-from bl_operators.uv_tools_texel_pack import group_entries, group_name, _cleanup_groups
+from bl_operators.uv_tools_texel_pack import group_entries, group_name
 
 bpy.ops.object.select_all(action='SELECT')
 bpy.ops.object.delete(use_global=False)
@@ -60,6 +60,13 @@ bpy.ops.uv_tools.group_membership(operation='NEW')
 index = next(iter(group_entries(bpy.context)))
 a.data.clear_geometry()
 bpy.context.view_layer.update()
-_cleanup_groups()
+assert str(index) not in bpy.context.scene['uvpack_group_names']
+bpy.context.view_layer.objects.active = b
+a.select_set(False)
+b.select_set(True)
+bpy.ops.uv_tools.group_membership(operation='NEW')
+index = next(iter(group_entries(bpy.context)))
+b.users_collection[0].objects.unlink(b)
+bpy.context.view_layer.update()
 assert str(index) not in bpy.context.scene['uvpack_group_names']
 print('PASS: mesh/island assignment, reassignment, hidden members, delete and empty-group cleanup')

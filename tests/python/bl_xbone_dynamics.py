@@ -821,6 +821,63 @@ def verify_nested_chains():
             bpy.ops.xbone.dynamics_stop()
     assert max((a - b).length for a, b in zip(*results)) < .0001
 
+    # A local FK control drives a nested chain while the whole rig is dragged.
+    # Compare evaluated heads as well as particles with the staged graph solve.
+    bpy.ops.object.mode_set(mode='EDIT')
+    bones = rig.data.edit_bones
+    mount = bones.new("Mount")
+    mount.head, mount.tail = (0, 0, -.2), (0, 0, -.1)
+    bones["Chest"].parent = mount
+    control = bones.new("Chest FK")
+    control.head, control.tail, control.parent = bones["Chest"].head, bones["Chest"].tail, mount
+    display = bones.new("Attachment Display")
+    display.head, display.tail = (0, 0, 0), (0, .1, 0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    display = rig.pose.bones["Attachment Display"]
+    follow = display.constraints.new('COPY_LOCATION')
+    follow.target, follow.subtarget = rig, "ClothMid"
+    con = rig.pose.bones["Chest"].constraints.new('COPY_TRANSFORMS')
+    con.target, con.subtarget = rig, "Chest FK"
+    con.target_space = con.owner_space = 'LOCAL'
+    cfg.use_scene_collision = False
+    ctrl = rig.pose.bones["Chest FK"]
+    ctrl.rotation_mode = 'XYZ'
+    traces = []
+    for reference in (True, False):
+        rig.location, ctrl.rotation_euler.z = base, 0
+        p = dynamics.Preview(rig, bpy.context.scene, bpy.context.view_layer)
+        p.install()
+        trace = []
+        try:
+            bpy.context.view_layer.update()
+            evaluated = rig.evaluated_get(bpy.context.view_layer.depsgraph)
+            assert p._local_pose_inputs(evaluated) is not None
+            if reference:
+                p._local_pose_inputs = lambda evaluated: None
+            for i in range(8):
+                rig.location.x += .002
+                ctrl.rotation_euler.z += .02
+                p.tick(1 if i % 2 else 3)
+                evaluated = rig.evaluated_get(bpy.context.view_layer.depsgraph)
+                trace.append(evaluated.pose.bones[display.name].head.copy())
+                for chain in p.chains:
+                    trace.extend(point.copy() for point in chain.positions)
+                    trace.extend(evaluated.pose.bones[n].head.copy() for n in chain.names)
+            if not reference:
+                assert display.name in p.state["_xbone_fk_names"]
+                assert p.state["_xbone_fk_rig_uid"] == rig.session_uid
+                extra = display.constraints.new('LIMIT_LOCATION')
+                p.tick(1)
+                assert p.state["_xbone_fk_rig_uid"] == 0
+                display.constraints.remove(extra)
+                con.influence = .5
+                bpy.context.view_layer.update()
+                assert p._local_pose_inputs(rig.evaluated_get(bpy.context.view_layer.depsgraph)) is None
+        finally:
+            p.close()
+        traces.append(trace)
+    assert max((a - b).length for a, b in zip(*traces)) < .0001
+
 
 def verify_dynamics_groups():
     bpy.ops.wm.read_factory_settings(use_empty=True)

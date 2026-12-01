@@ -476,6 +476,13 @@ def joint_rotation(source, target):
     if len(source) == 1:
         a, b = source[0], target[0]
         return a.rotation_difference(b) if min(a.length, b.length) > EPS else Quaternion()
+    if len(source) == 2 and (source[0] - source[1]).length_squared == 0:
+        # Coincident FK and deform children give a rank-one fit. Its target
+        # direction is the sum of their two offsets.
+        axis = target[0] + target[1]
+        if source[0].length * axis.length > EPS ** 2:
+            return source[0].rotation_difference(axis)
+        return Quaternion()
     a, b = np.asarray(source), np.asarray(target)
     u, singular, vt = np.linalg.svd(a.T @ b)
     if singular[0] <= EPS ** 2:
@@ -825,6 +832,18 @@ class Preview:
         self.state["_xbone_enabled_depth"] = -1
         if self.fk_input:
             self.state["_xbone_fk_names"] = {n: 1 for chain in self.chains for n in chain.names}
+        elif any(self.depths):
+            bones = self.rig.pose.bones
+            names = {n for chain in self.chains for n in chain.names}
+            for chain in self.chains:
+                names.update(b.name for b in bones[chain.names[0]].children_recursive)
+            # Leaf display bones track the same joints via ordinary constraint
+            # relations. Their updates need not invalidate the entire pose.
+            displays = {b.name for b in bones if not b.parent and not b.children
+                        and any(c.type in {'COPY_LOCATION', 'STRETCH_TO'} and c.target == self.rig
+                                and c.subtarget in names for c in b.constraints)}
+            self.local_consumers = names | displays
+            self.state["_xbone_fk_names"] = dict.fromkeys(self.local_consumers, 1)
         samples = self.state["_xbone_pose_samples_v1"]
         for chain, depth in zip(self.chains, self.depths):
             for i in chain.drivers:
@@ -870,18 +889,100 @@ class Preview:
             self.fk_signature = signature
         return self.fk_matrices
 
+    def _local_pose_inputs(self, evaluated):
+        """Read FK channels whose local transform is independent of the preview output."""
+        bones = evaluated.pose.bones
+        relative = {}
+        mounts = []
+        controls = set()
+        for index, chain in enumerate(self.chains):
+            parent = bones[chain.names[0]].parent
+            ancestor = self.parent_chains[index]
+            if not parent or (ancestor is not None and parent.name not in self.chains[ancestor].names):
+                return None
+            mounts.append((parent.name, parent.matrix.copy()))
+            if ancestor is None and not self._rigid_basis(parent.matrix):
+                return None
+            for name in chain.names:
+                if name in relative:
+                    continue
+                b = bones[name]
+                constraints = list(b.constraints)
+                if name in self.moving:
+                    if not constraints or constraints[-1].type != 'COPY_ROTATION':
+                        return None
+                    preview = constraints.pop()
+                    if (not preview.target or preview.target.original != self.state or preview.subtarget != name
+                            or preview.mute or preview.influence != 1 or preview.owner_space != 'POSE'
+                            or preview.mix_mode != 'REPLACE' or not all((preview.use_x, preview.use_y, preview.use_z))
+                            or any((preview.invert_x, preview.invert_y, preview.invert_z))):
+                        return None
+                source = b
+                if constraints:
+                    con = constraints[0]
+                    if (len(constraints) != 1 or con.type != 'COPY_TRANSFORMS' or con.mute or con.influence != 1
+                            or con.target != evaluated or con.owner_space != 'LOCAL' or con.target_space != 'LOCAL'
+                            or con.mix_mode != 'REPLACE' or con.head_tail != 0):
+                        return None
+                    source = bones.get(con.subtarget)
+                    if not source or source.constraints or source.parent != b.parent or source.is_in_ik_chain:
+                        return None
+                for joint in (b, source):
+                    bone = joint.bone
+                    if (joint.is_in_ik_chain or bone.inherit_scale != 'FULL' or not bone.use_inherit_rotation
+                            or not bone.use_local_location or bone.use_connect):
+                        return None
+                controls.update((b.name, source.name))
+                matrix = b.parent.bone.matrix_local.inverted_safe() @ b.bone.matrix_local @ source.matrix_basis
+                if not self._rigid_basis(matrix):
+                    return None
+                relative[name] = matrix
+        # A driven channel can depend on another chain's solved pose at this depth.
+        anim = evaluated.animation_data
+        if anim and anim.drivers:
+            paths = tuple(bones[n].path_from_id() for n in controls)
+            if any(fc.data_path.startswith(paths) for fc in anim.drivers):
+                return None
+        return relative, mounts
+
+    @staticmethod
+    def _rigid_basis(matrix):
+        basis = matrix.to_3x3()
+        scale = basis.to_scale()
+        return (basis.is_orthogonal_axis_vectors and basis.determinant() > EPS
+                and max(scale) - min(scale) < 1e-6 * max(scale))
+
+    def _local_chain_pose(self, chain, relative, mount, samples=None, index=None):
+        matrices = []
+        for name, parent in zip(chain.names, chain.parents):
+            matrix = (mount if parent == -1 else matrices[parent]) @ relative[name]
+            if samples is not None and self.moving.get(name) == index:
+                rotation = Quaternion(tuple(samples[name])[1:])
+                matrix = Matrix.LocRotScale(matrix.translation, rotation.normalized(), matrix.to_scale())
+            matrices.append(matrix)
+        return matrices
+
     def tick(self, steps, frame_dt=STEP, *, defer_output=False, _batch=None):
         rig = self.rig
         if rig.mode == 'EDIT' or self.layer.objects.get(rig.name) != rig:
             raise ValueError("The armature is no longer available for preview")
+        cfg = rig.xbone_dynamics
+        index_in_batch, batch_size, snapped, base, local = _batch or (0, 1, set(), None, None)
+        if (_batch is None and self.depths[self.order[-1]] and rig.data.pose_position == 'POSE'
+                and not cfg.colliders and not cfg.use_scene_collision
+                and not any(axial_limits(c) for c in cfg.chains)):
+            if not defer_output:
+                self.layer.update()
+            local = self._local_pose_inputs(rig.evaluated_get(self.layer.depsgraph))
         if steps > 1 and self.depths[self.order[-1]]:
             snapped = set()
+            # All substeps see one authored animation sample. Keep the base pose
+            # for this batch only. Collision sampling still needs the live graph.
+            base = {} if not cfg.colliders and not cfg.use_scene_collision else None
             for i in range(steps):
-                self.tick(1, frame_dt, _batch=(i, steps, snapped), defer_output=defer_output and i == steps - 1)
+                self.tick(1, frame_dt, _batch=(i, steps, snapped, base, local), defer_output=defer_output)
             return
-        index_in_batch, batch_size, snapped = _batch or (0, 1, set())
         phase = (index_in_batch / batch_size, 1. / batch_size)
-        cfg = rig.xbone_dynamics
         fk = self.fk_input and rig.data.pose_position == 'POSE' and not any(
             c.bone in self.moving or c.end in self.moving for c in cfg.colliders)
         if fk and cfg.use_scene_collision:
@@ -897,8 +998,17 @@ class Preview:
             bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
             fk = all(len(bones[n].constraints) == (j < len(c.names) - 1)
                      for c in self.chains for j, n in enumerate(c.names))
-        self.state["_xbone_fk_rig_uid"] = rig.session_uid if fk else 0
-        if not fk:
+        if index_in_batch == 0:
+            partial = fk
+            if local is not None:
+                bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
+                partial = all((b := bones.get(n)) is not None and not b.is_in_ik_chain
+                              and all(c.type in {'COPY_TRANSFORMS', 'COPY_ROTATION', 'COPY_LOCATION', 'STRETCH_TO'}
+                                      for c in b.constraints)
+                              for n in self.local_consumers)
+            self.state["_xbone_fk_rig_uid"] = rig.session_uid if partial else 0
+        graph_at_input = local is None and not fk and not base
+        if graph_at_input:
             self.state["_xbone_enabled_depth"] = -1
             publish_sample(self.state, self.layer, redraw=False, transform_only=True)
         evaluated = rig.evaluated_get(self.layer.depsgraph)
@@ -906,6 +1016,11 @@ class Preview:
         world = evaluated.matrix_world.copy()
         inverse = world.to_3x3().inverted_safe()
         bones = evaluated.pose.bones
+        if local is None and base is not None and not base:
+            for index in self.order:
+                if self.depths[index]:
+                    break
+                base[index] = [bones[n].matrix.copy() for n in self.chains[index].names]
         # Match samples by attachment, never by collection position alone: an
         # edited or replaced collider must start from its own current geometry.
         current_sample = {(c.as_pointer(), c.bone, c.end, c.shape): shape for c in cfg.colliders
@@ -959,14 +1074,25 @@ class Preview:
             self.lateral_signature = signature
         pending = {}
         offsets = {}
+        stage_changed = True
+        attachments = {}
         for index in self.order:
             if self.depths[index] != depth:
-                self.state["_xbone_enabled_depth"] = depth
-                publish_sample(self.state, self.layer, redraw=False, transform_only=True)
-                bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
+                if local is None and stage_changed:
+                    self.state["_xbone_enabled_depth"] = depth
+                    publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                    bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
                 depth = self.depths[index]
             chain, settings = self.chains[index], cfg.chains[index]
-            matrices = fk_matrices[index] if fk else [bones[n].matrix for n in chain.names]
+            if local is not None:
+                relative, mounts = local
+                parent_name, parent_pose = mounts[index]
+                mount = attachments.get(parent_name, parent_pose)
+                matrices = self._local_chain_pose(chain, relative, mount)
+            elif base and depth == 0:
+                matrices = base[index]
+            else:
+                matrices = fk_matrices[index] if fk else [bones[n].matrix for n in chain.names]
             pose = [world @ m.translation for m in matrices]
             reach = sum((pose[j] - pose[p]).length for j, p in enumerate(chain.parents[1:], 1))
             parent = self.parent_chains[index]
@@ -1000,12 +1126,22 @@ class Preview:
                                         gravity, targets, None if snap else prior, packed_targets,
                                         None if snap else prior_packed, axial_limits(settings))
             if index in self.stage_ends:
-                self._solve_stage(pending, (linear, inverse), meshes, phase, frame_dt, steps, cfg, depth, samples)
+                check_rest = graph_at_input and depth == 0 and self.depths[self.order[-1]] > 0
+                stage_changed = self._solve_stage(pending, (linear, inverse), meshes, phase, frame_dt,
+                                                  steps, cfg, depth, samples, check_rest)
+                if local is not None and depth < self.depths[self.order[-1]]:
+                    for parent_index, item in pending.items():
+                        parent_name, parent_pose = mounts[parent_index]
+                        solved = self._local_chain_pose(item.chain, relative, attachments.get(parent_name, parent_pose),
+                                                        samples, parent_index)
+                        attachments.update(zip(item.chain.names, solved))
                 pending.clear()
-        self.state["_xbone_enabled_depth"] = depth
-        publish_sample(self.state, self.layer, evaluate=not defer_output, transform_only=True)
+        if index_in_batch + 1 == batch_size:
+            self.state["_xbone_enabled_depth"] = depth
+            publish_sample(self.state, self.layer, evaluate=not defer_output, transform_only=True)
 
-    def _solve_stage(self, inputs, space, meshes, phase, frame_dt, steps, cfg, depth, samples):
+    def _solve_stage(self, inputs, space, meshes, phase, frame_dt, steps, cfg, depth, samples, check_rest):
+        changed = not check_rest
         coupled = set()
         if steps:
             for key, links in self.lateral_networks:
@@ -1026,6 +1162,7 @@ class Preview:
             for i, (name, _) in zip(c.drivers, c.outputs):
                 kids = c.children[i]
                 if s.elastic:
+                    changed = True
                     src = [s.pose[j] - s.pose[i] for j in kids]
                     dst = [c.positions[j] - c.positions[i] for j in kids]
                     authored = space[0] @ s.matrices[i].to_3x3()
@@ -1037,6 +1174,13 @@ class Preview:
                     dst = [space[1] @ (c.positions[j] - c.positions[i]) for j in kids]
                     turn = joint_rotation(src, dst)
                     samples[name] = [float(depth), *(turn @ s.matrices[i].to_quaternion())]
+                    if not changed:
+                        # An identity pose-space rotation on an orthogonal, positive
+                        # basis leaves the child's already evaluated attachment intact.
+                        basis = s.matrices[i].to_3x3()
+                        changed = (turn.x**2 + turn.y**2 + turn.z**2 > 1e-14 or
+                                   not basis.is_orthogonal_axis_vectors or basis.determinant() <= EPS)
+        return changed
 
     def close(self):
         if self.wake_timer is not None:

@@ -639,6 +639,55 @@ def native_scene_timeline_test():
         assert gel_ui.cache_modifier(obj) is None
 
 
+def regional_contact_stability_test():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = bpy.context
+    ctx.scene.use_gravity = False
+    # Downward-facing tissue. The rising plane eventually passes the attached
+    # apexes, even though the underlying material remains well conditioned.
+    vertices = [(.020 * i, .018 * j, .003 * i + .0008 * j + .001 * ((i + j) % 2))
+                for i in range(5) for j in range(5)]
+    faces = []
+    for i in range(4):
+        for j in range(4):
+            a = 5 * i + j
+            faces.extend(((a, a + 1, a + 6), (a, a + 6, a + 5)))
+    mesh = bpy.data.meshes.new("Open tissue")
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new("Open tissue", mesh)
+    ctx.collection.objects.link(obj)
+    group = obj.vertex_groups.new(name="Tissue")
+    group.add(list(range(len(vertices))), 1., 'REPLACE')
+    cfg = obj.volumetric_gel
+    cfg.region_group, cfg.region_proxy, cfg.region_depth = group.name, 'ORIGINAL', .018
+    cfg.ground_mode, cfg.floor = 'ON', -.002
+    cfg.use_volume_retention, cfg.volume_retention = True, 98.
+    sim = gel_ui.Simulation(ctx, obj, cfg)
+    previous = sim.source
+    for tick in range(130):
+        cfg.floor = -.002 + .0005 * min(tick, 90)
+        positions = sim.source + sim.step(ctx, 1 / 60, interactive=True)
+        assert positions[:, 2].min() >= cfg.floor - 1e-7
+        # A 0.5 mm vertical input used to cause >30 mm lateral jumps here.
+        sideways = np.linalg.norm((positions - previous)[:, :2], axis=1).max()
+        assert sideways < .002, (tick, sideways)
+        assert sim.gel._volume_ratios().min() > 0.
+        previous = positions
+    # Away from the support, an actual material compression can still recover.
+    cfg.floor = -.02
+    def released_ratio(retain):
+        cfg.use_volume_retention = retain
+        state = gel_ui.Simulation(ctx, obj, cfg)
+        n = len(state.region.ids)
+        state.gel.x[:n, 2] += .004
+        skin = state.source + state.step(ctx, .0001, interactive=True)
+        basis = skin[state.region.ids][state.region.faces] - state.gel.x[n:, None]
+        return (np.linalg.det(basis) * state.gel.orientation / (6 * state.gel.volume)).min()
+    assert released_ratio(True) > released_ratio(False) + .1
+    print("PASS continuous open tissue contact during deep compression and hold")
+
+
 def regional_soft_body_test():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -1143,6 +1192,7 @@ def proxy_boundary_ear_test():
 
 
 if __name__ == "__main__":
+    regional_contact_stability_test()
     proxy_boundary_ear_test()
     proxy_skin_binding_test()
     proxy_pin_test()

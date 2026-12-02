@@ -391,7 +391,7 @@ class SurfaceRegion:
         return offsets + amount * (average / self.degree - offsets)
 
     def retain_surface(self, positions, gel, fraction):
-        """Correct compressed tissue on the smoothed, contact-projected surface."""
+        """Recover local tissue volume on the smoothed surface before display contact."""
         if gel.kernels:
             moved = gel.kernels.retain_surface(positions, self.open_faces, fraction)
             if moved is not None:

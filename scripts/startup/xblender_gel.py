@@ -877,6 +877,11 @@ class Simulation:
             if cfg.surface_smoothing > 0.:
                 offset = self.region.smooth_offsets(offset, cfg.surface_smoothing)
             positions = self.world + offset
+            # An open patch has kinematic apexes. A deep contact can push the
+            # visible triangle past its apex while the material tet stays valid.
+            # Recover the material surface first, then enforce contact once.
+            if retention and self.region.open_faces.any():
+                self.region.retain_surface(positions, gel, retention)
         else:
             shell = (gel.x - gel.rest)[-self.stencil.shape[1]:]
             if self.after_skin:
@@ -904,12 +909,6 @@ class Simulation:
         self.previous = current
         if self.region:
             delta = np.zeros_like(self.source)
-            if retention and self.region.open_faces.any():
-                before = positions.copy()
-                if self.region.retain_surface(positions, gel, retention):
-                    project_skin_contacts(positions, current, radius, floor, incline)
-                    if gel.mesh_contacts:
-                        self.contacts.project(before, positions, None, ~gel.pinned[:len(positions)], 0., 1., seconds, cfg.friction)
             if cfg.pin_group:
                 # Display smoothing and contact projection must respect the
                 # same kinematic targets as the material, including moving pins.

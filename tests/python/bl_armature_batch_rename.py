@@ -31,6 +31,22 @@ def test_armature():
     group = mesh.vertex_groups.new(name="Branch")
     group.add([0], 0.75, 'REPLACE')
     group.skin_channel = 187
+    # The same armature data may have several objects, each with its own dynamic setup.
+    instance = bpy.data.objects.new("Shared pose", arm)
+    bpy.context.collection.objects.link(instance)
+    for owner in (rig, instance):
+        cfg = owner.xbone_dynamics
+        chain = cfg.chains.add()
+        chain.root, chain.tip, chain.tuning_joint = "Arm_002_L", "Branch", "Arm_001_L"
+        chain.terminal_joints.add().bone = "Branch"
+        cfg.groups.add().name = "Branch"
+        chain.group_id = "Branch"
+        collider = cfg.colliders.add()
+        collider.bone, collider.end = "Arm_001_L", "Branch"
+    transform = rig.pose.bones["Untouched"].constraints.new('TRANSFORM')
+    transform.target, transform.subtarget = rig, "Arm_001_L"
+    transform.target_space = 'CUSTOM'
+    transform.space_object, transform.space_subtarget = rig, "Branch"
     constraint = mesh.constraints.new('COPY_ROTATION')
     constraint.target, constraint.subtarget = rig, "Arm_001_L"
     rig.pose.bones["Arm_001_L"].keyframe_insert(data_path="location", frame=1)
@@ -45,6 +61,12 @@ def test_armature():
     assert mesh.vertex_groups['Arm_003_L'].weight(0) == 0.75
     assert mesh.vertex_groups['Arm_003_L'].skin_channel == 187
     assert mesh.skin_layers.strength == 0.25
+    for owner in (rig, instance):
+        chain = owner.xbone_dynamics.chains[0]
+        assert (chain.root, chain.tip, chain.tuning_joint) == ("Arm_001_L", "Arm_003_L", "Arm_002_L")
+        assert chain.terminal_joints[0].bone == "Arm_003_L" and chain.group_id == "Branch"
+        collider = owner.xbone_dynamics.colliders[0]
+        assert (collider.bone, collider.end) == ("Arm_002_L", "Arm_003_L")
 
     bpy.ops.object.mode_set(mode='POSE')
     for bone in rig.pose.bones:
@@ -52,6 +74,9 @@ def test_armature():
     assert bpy.ops.armature.batch_rename_hierarchy(base_name="Limb", side='NONE') == {'FINISHED'}
     assert constraint.subtarget == "Limb_002"
     assert mesh.vertex_groups["Limb_003"].weight(0) == 0.75
+    transform = rig.pose.bones["Untouched"].constraints[0]
+    assert (transform.subtarget, transform.space_subtarget) == ("Limb_002", "Limb_003")
+    assert instance.xbone_dynamics.chains[0].tip == "Limb_003"
     action = rig.animation_data.action
     channelbag = action.layers[0].strips[0].channelbag(rig.animation_data.action_slot)
     assert all(fc.data_path == 'pose.bones["Limb_002"].location' for fc in channelbag.fcurves)
@@ -115,4 +140,4 @@ if __name__ == "__main__":
     test_armature()
     test_xbone()
     test_multiple_armatures()
-    print("PASS brush strength, DFS, atomic conflicts, pose and skin references, XBone side suffixes and mirror")
+    print("PASS hierarchy rename, skin references and XBone dynamics names on shared armatures")

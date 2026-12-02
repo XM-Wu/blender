@@ -20,6 +20,7 @@ import _xbone_collision as collision
 import _xbone_collision_view as collision_view
 import _xbone_native as native
 import _xbone_lateral as lateral
+import _xbone_position_follow as position_follow
 
 
 STEP = 1.0 / 60.0
@@ -858,6 +859,8 @@ class Preview:
         self.chains = chain_states if chain_states is not None else [chain_state(rig, chain) for chain in cfg.chains]
         # Group independent chains in one evaluation pass, regardless of list order.
         moving, depths, self.parent_chains = lateral.dependencies(self.chains, rig.pose.bones)
+        depths, self.has_follow_dependency = position_follow.simulation_depths(
+            self.chains, rig.pose.bones, moving, self.parent_chains, depths)
         self.depths = depths
         # Only complete, unconstrained FK twigs can reconstruct the authored
         # pose while their displayed rotations remain applied.
@@ -1026,7 +1029,8 @@ class Preview:
             raise ValueError("The armature is no longer available for preview")
         cfg = rig.xbone_dynamics
         index_in_batch, batch_size, snapped, base, local = _batch or (0, 1, set(), None, None)
-        if (_batch is None and self.depths[self.order[-1]] and rig.data.pose_position == 'POSE'
+        if (_batch is None and self.depths[self.order[-1]] and not self.has_follow_dependency
+                and rig.data.pose_position == 'POSE'
                 and not cfg.colliders and not cfg.use_scene_collision
                 and not any(axial_limits(c) for c in cfg.chains)):
             if not defer_output:
@@ -1855,6 +1859,44 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XBD_OT_position_follow(bpy.types.Operator):
+    bl_idname = "xbone.add_position_follow"
+    bl_label = "Two-Bone Position Follow"
+    bl_description = "Move the anchor by the average displacement of two bones relative to its parent"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    owner: StringProperty(name="Anchor Bone", options={'SKIP_SAVE'})
+    target_a: StringProperty(name="First Target", options={'SKIP_SAVE'})
+    target_b: StringProperty(name="Second Target", options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return XBD_OT_edit.poll(context) and context.object.mode in {'POSE', 'OBJECT'}
+
+    def invoke(self, context, event):
+        active = context.object.data.bones.active
+        if active:
+            self.owner = active.name
+        others = [b.name for b in getattr(context, "selected_pose_bones", ()) or () if b.name != self.owner]
+        if len(others) == 2:
+            self.target_a, self.target_b = others
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        for field in ("owner", "target_a", "target_b"):
+            self.layout.prop_search(self, field, context.object.data, "bones")
+
+    def execute(self, context):
+        rig = context.object
+        evaluated = rig.evaluated_get(context.evaluated_depsgraph_get())
+        try:
+            position_follow.bind(rig, evaluated, self.owner, self.target_a, self.target_b)
+        except ValueError as exc:
+            self.report({'WARNING'}, rpt_(str(exc)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class XBD_OT_start(bpy.types.Operator):
     bl_idname = "xbone.dynamics_start"
     bl_label = "Start Live Simulation"
@@ -1911,6 +1953,7 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         else:
             layout.operator("xbone.dynamics_start", icon='PLAY')
         layout.prop(rig.xbone_dynamics, "gravity")
+        layout.operator(XBD_OT_position_follow.bl_idname, icon='CONSTRAINT_BONE')
 
 
 class XBD_MT_add(bpy.types.Menu):
@@ -2286,7 +2329,7 @@ def header_stop(self, context):
 
 
 classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ChainGroup, XBD_Chain, XBD_Collider, XBD_Settings,
-           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots,
+           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_OT_position_follow,
            XBD_OT_start, XBD_OT_stop,
            XBD_MT_add, XBD_UL_colliders,
            XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,

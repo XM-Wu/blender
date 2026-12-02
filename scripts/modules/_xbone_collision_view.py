@@ -134,7 +134,9 @@ def lateral_lines(rig, evaluated, live):
             children.setdefault(b.parent.name, []).append(b.name)
     try:
         states = [dynamics.chain_state(rig, c, bones, children) for c in cfg.chains]
-        _, depths, _ = lateral.dependencies(states, bones)
+        moving, depths, parents = lateral.dependencies(states, bones)
+        if rig.mode != 'EDIT':
+            depths, _ = dynamics.position_follow.simulation_depths(states, bones, moving, parents, depths)
     except ValueError:
         return []
     rest = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones

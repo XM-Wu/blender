@@ -1458,6 +1458,69 @@ def verify_lateral_constraints():
     print("PASS: horizontal connectivity, pinned roots, free hems, transmitted motion and solver agreement")
 
 
+def verify_two_bone_position_follow():
+    from mathutils import Quaternion
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    rig.data.edit_bones.active.name = "Torso"
+    for x, chain in ((0., "Scarf"), (-.25, "Left"), (.25, "Right")):
+        parent = "Torso"
+        names = ("Knot", "Scarf", "Scarf Tip") if chain == "Scarf" else (chain, chain + " Tip")
+        for i, name in enumerate(names):
+            bone = rig.data.edit_bones.new(name)
+            bone.parent = rig.data.edit_bones[parent]
+            bone.head, bone.tail = (x, .15 * (i + 1), .2), (x, .15 * (i + 2), .2)
+            parent = name
+    bpy.ops.object.mode_set(mode='POSE')
+    layer = bpy.context.view_layer
+    bones = rig.pose.bones
+    follow = bpy.ops.xbone.add_position_follow
+    bind = dict(owner="Knot", target_a="Left Tip", target_b="Right Tip")
+    start = bones["Knot"].head.copy()
+    assert follow(**bind) == {'FINISHED'} and follow(**bind) == {'FINISHED'}
+    assert len(bones["Knot"].constraints) == 2
+    assert follow(owner="Knot", target_a="Scarf", target_b="Left") == {'CANCELLED'}
+    layer.update()
+    assert (bones["Knot"].head - start).length < 1e-6
+    bones["Left"].location.x = .1
+    layer.update()
+    assert (bones["Knot"].head - start - Vector((.05, 0, 0))).length < 1e-5
+    bones["Right"].location.x = .1
+    layer.update()
+    assert (bones["Knot"].head - start - Vector((.1, 0, 0))).length < 1e-5
+    bones["Left"].location.x = bones["Right"].location.x = 0
+    bones["Torso"].rotation_quaternion = Quaternion((0., 0., 1.), .7)
+    layer.update()
+    torso_delta = bones["Torso"].matrix @ bones["Torso"].bone.matrix_local.inverted()
+    assert (bones["Knot"].head - torso_delta @ start).length < 1e-5
+
+    cfg = rig.xbone_dynamics
+    cfg.enabled, cfg.gravity = True, 0.
+    for root in ("Scarf", "Left", "Right"):
+        chain = cfg.chains.add()
+        chain.root, chain.tip = root, root + " Tip"
+    baseline = [bones[name].head.copy() for name in ("Knot", "Left Tip", "Right Tip")]
+    p = dynamics.Preview(rig, bpy.context.scene, layer)
+    assert p.depths == [1, 0, 0]
+    try:
+        p.install()
+        p.tick(1)
+        for state in p.chains[1:]:
+            state.previous[1].z -= .025
+        p.tick(3)
+        evaluated = rig.evaluated_get(layer.depsgraph).pose.bones
+        displacement = ((evaluated["Left Tip"].head - baseline[1]) +
+                        (evaluated["Right Tip"].head - baseline[2])) * .5
+        assert displacement.length > .001
+        assert (evaluated["Knot"].head - baseline[0] - displacement).length < 2e-5
+        assert (evaluated["Scarf"].head - p.chains[0].positions[0]).length < 2e-5
+    finally:
+        p.close()
+    print("PASS: two-bone attachment follows current simulated targets and preserves the parent-relative bind")
+
+
 if __name__ == "__main__":
     if "--gizmo-test" in sys.argv:
         move_gizmo_test()
@@ -1484,3 +1547,4 @@ if __name__ == "__main__":
             verify_isolated_fk_publication()
             verify_lateral_constraints()
             verify_axial_elasticity()
+            verify_two_bone_position_follow()

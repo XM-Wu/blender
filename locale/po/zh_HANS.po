@@ -169484,6 +169484,40 @@ msgstr "动骨分组"
 msgid "Groups and Bone Chains"
 msgstr "分组与骨链"
 
+msgctxt "Operator"
+msgid "Two-Bone Position Follow"
+msgstr "双骨位置跟随"
+
+msgid "Move the anchor by the average displacement of two bones relative to its parent"
+msgstr "按两个目标骨相对锚点父骨的平均位移移动锚点"
+
+msgid "Position Follow"
+msgstr "位置跟随"
+
+msgid "Anchor Bone"
+msgstr "跟随锚点骨"
+
+msgid "First Target"
+msgstr "第一目标骨"
+
+msgid "Second Target"
+msgstr "第二目标骨"
+
+msgid "Choose an anchor and two different target bones"
+msgstr "请选择一个锚点和两个不同的目标骨"
+
+msgid "Choose an unconnected anchor bone so its head can move"
+msgstr "请选择未与父骨首尾相连的锚点骨，使其头部可以移动"
+
+msgid "A position target depends on the anchor"
+msgstr "目标骨依赖锚点骨，无法建立循环跟随"
+
+msgid "Remove the existing position follow before binding new targets"
+msgstr "请先移除已有的位置跟随约束，再绑定新目标"
+
+msgid "Position follow would create a cycle between simulated chains"
+msgstr "位置跟随会使动骨链之间形成循环依赖"
+
 msgid "Override Gravity"
 msgstr "覆盖重力"
 

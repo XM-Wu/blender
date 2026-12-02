@@ -4626,10 +4626,12 @@ class VIEW3D_MT_pose_ik(Menu):
 class VIEW3D_MT_pose_constraints(Menu):
     bl_label = "Constraints"
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
 
         layout.operator("pose.constraint_add_with_targets", text="Add (with Targets)...")
+        if context.object.data.is_xbone:
+            layout.operator("xbone.add_position_follow", icon='CONSTRAINT_BONE')
         layout.operator("pose.constraints_copy")
         layout.operator("pose.constraints_clear")
 

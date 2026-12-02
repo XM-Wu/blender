@@ -81,6 +81,11 @@ class _ChainParameters:
                                description="Maximum extension as a percentage of the animated link length")
     max_compression: FloatProperty(name="Maximum Compression", subtype='PERCENTAGE', default=10., min=0., max=95.,
                                    description="Maximum shortening as a percentage of the animated link length")
+    limit_backward_drift: BoolProperty(name="Limit Backward Drift", default=False)
+    backward_distance: FloatProperty(
+        name="Backward Allowance", subtype='DISTANCE', min=0.,
+        description="Maximum distance a simulated joint may move behind its animated position "
+                    "along armature +Y, following the root parent")
 
 
 CHAIN_FIELDS = (
@@ -91,6 +96,7 @@ CHAIN_FIELDS = (
     ('depth_curves', "Depth Curves", ""),
     ('use_axial_elasticity', "Longitudinal Elasticity", ""), ('max_stretch', "Maximum Stretch", ""),
     ('max_compression', "Maximum Compression", ""),
+    ('backward_distance', "Limit Backward Drift", ""),
 )
 
 
@@ -207,6 +213,8 @@ def axial_limits(chain):
 def copy_parameter(src, dst, field):
     if field == 'gravity':
         dst.use_custom_gravity = src.use_custom_gravity
+    if field == 'backward_distance':
+        dst.limit_backward_drift = src.limit_backward_drift
     if field == 'depth_curves':
         # An explicit copy is independent; inherited chains read the group's tree directly.
         old = dst.depth_curves
@@ -579,6 +587,24 @@ class ChainInput(NamedTuple):
     packed: object
     prior_packed: object
     elastic: object = None
+    rear_limit: object = None
+
+
+def backward_plane(settings, root, world, mount=None):
+    owner = parameter_owner(settings, 'backward_distance')
+    if not owner.limit_backward_drift:
+        return None
+    # Transport a rest-armature plane with the animated mount, including non-uniform scaling.
+    frame = world.to_3x3()
+    if root.parent:
+        parent = root.parent
+        pose = parent.matrix if mount is None else mount
+        frame = frame @ pose.to_3x3() @ parent.bone.matrix_local.to_3x3().inverted_safe()
+    normal = frame.inverted_safe().transposed() @ Vector((0., 1., 0.))
+    scale = normal.length
+    if scale <= EPS:
+        return None
+    return normal / scale, owner.backward_distance / scale
 
 
 def step_count(lengths, gravity, frame_dt):
@@ -639,7 +665,7 @@ class ChainState:
 
     def advance(self, pose, cfg, gravity, colliders, space=None, values=None, meshes=(), phase=(0., 1.),
                 packed_capsules=None, frame_dt=STEP, repeats=1, previous_colliders=None, previous_packed=None,
-                elastic=None):
+                elastic=None, rear_limit=None):
         rest = [Vector()] + [pose[j] - pose[p] for j, p in enumerate(self.parents[1:], 1)]
         lengths = [v.length for v in rest]
         substeps = step_count(lengths, gravity, frame_dt)
@@ -650,7 +676,7 @@ class ChainState:
             elastic = axial_limits(cfg)
         # Spread the nominal step's constraint work and bend relaxation across substeps.
         passes = max(1, math.ceil(8 * frame_dt / (STEP * substeps)))
-        if (packed_capsules is not None and not meshes and
+        if (packed_capsules is not None and not meshes and rear_limit is None and
                 (self.is_linear or (not elastic and not len(packed_capsules) and not previous_colliders
                                     and not gravity.x and not gravity.y and native.fork_kernel()))):
             if previous_packed is None and previous_colliders is not None:
@@ -659,11 +685,11 @@ class ChainState:
                            packed_capsules if previous_packed is None else previous_packed, elastic)
             return
         for _ in self.constraint_sweeps(pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                                        space, meshes, phase, dt, substeps, passes, repeats, elastic):
+                                        space, meshes, phase, dt, substeps, passes, repeats, elastic, rear_limit):
             pass
 
     def constraint_sweeps(self, pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                          space, meshes, phase, dt, substeps, passes, repeats, elastic=None):
+                          space, meshes, phase, dt, substeps, passes, repeats, elastic=None, rear_limit=None):
         axes = [v.normalized() for v in rest]
         normals = [axes[p].cross(axes[j]) for j, p in enumerate(self.parents)]
         angles = [math.atan2(normals[j].length, axes[p].dot(axes[j])) for j, p in enumerate(self.parents)]
@@ -672,6 +698,11 @@ class ChainState:
         decay = [0.] + [math.exp(-v[2] * dt) for v in values[1:]]
         start = self.positions[0]
         total_steps = repeats * substeps
+        rear = None
+        if rear_limit is not None:
+            rear_normal, allowance = rear_limit
+            rear_depths = [(v - pose[0]).dot(rear_normal) + allowance for v in pose]
+            rear = (rear_normal, rear_depths, rest)
         # Implicit damped axial spring around the authored length. Unlike a
         # free interval constraint, unloaded links return to their input pose length.
         omega_dt = math.tau * 4. * dt
@@ -717,8 +748,13 @@ class ChainState:
                 t0 = phase[0] + phase[1] * (k - 1) / total_steps
                 planes = collision.mesh_contact_planes(meshes, old, predicted, self.parents, targets, values,
                                                        t0, t0 + phase[1] / total_steps, dt * total_steps / phase[1])
+            if rear_limit is not None:
+                if planes is None:
+                    planes = [[] for _ in pose]
+                for j in range(1, len(planes)):
+                    planes[j].append((1., anchor + rear_normal * rear_depths[j], -rear_normal))
             self._fit_pose(predicted, fit_rest, targets, axes, limits, None if elastic else space,
-                           contacts, values, planes)
+                           contacts, values, planes, rear)
             self.previous, self.positions = old, predicted
             self.previous_dt = dt
 
@@ -744,7 +780,7 @@ class ChainState:
             if p and relaxation[j] and min(lengths[p], lengths[j]) > EPS:
                 project_bend(predicted, self.parents[p], p, j, angles[j], normals[j], relaxation[j])
 
-    def _fit_pose(self, predicted, rest, lengths, axes, limits, space, colliders, values, planes):
+    def _fit_pose(self, predicted, rest, lengths, axes, limits, space, colliders, values, planes, rear=None):
         for p in self.drivers:
             parent = predicted[p]
             kids = self.children[p]
@@ -758,7 +794,7 @@ class ChainState:
                                                 values[j][4], planes[j] if planes else ())
                 desired.append(direction * lengths[j])
 
-            if len(kids) == 1 and space is None:
+            if len(kids) == 1 and space is None and rear is None:
                 predicted[kids[0]] = parent + desired[0]
                 continue
             # A branch rotates as a single frame, so its opening angle and every
@@ -783,19 +819,26 @@ class ChainState:
                             adjusted = True
                     if not adjusted:
                         break
-                # Conflicting contacts can leave an earlier sibling outside
-                # its swing cone. Keep the largest admissible shared rotation.
+            if len(kids) > 1 or rear is not None:
+                # Contact, fork fitting or non-uniform scale can leave a sibling outside its
+                # limits. Back off the actual shared rotation before publishing the joint.
                 def within_limits(rotation):
                     for j, v in zip(kids, local):
                         if lengths[j] > EPS:
                             edge = space[0] @ (rotation @ v) if space else rotation @ v
                             if axes[j].angle(edge, 0.) > limits[j] + 1e-5:
                                 return False
+                            if rear and (parent - predicted[0] + edge).dot(rear[0]) > rear[1][j] + EPS:
+                                return False
                     return True
 
                 if not within_limits(turn):
                     lo, hi = 0., 1.
                     identity = Quaternion()
+                    if rear and not within_limits(identity):
+                        # A stretched or compressed span can itself cross the plane at zero turn.
+                        # The authored span is always feasible when the parent is on its side.
+                        local = [space[1] @ rear[2][j] if space else rear[2][j] for j in kids]
                     for _ in range(12):
                         mid = .5 * (lo + hi)
                         if within_limits(identity.slerp(turn, mid)):
@@ -822,14 +865,14 @@ def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, ste
     targets = np.ascontiguousarray(links.rest @ np.asarray(space[0]).T)
     first = inputs[0]
     if (not meshes and first.packed is not None and native.lateral_kernel() and
-            all(s.chain.is_linear and s.packed is first.packed and s.prior_packed is first.prior_packed
-                for s in inputs)):
+            all(s.rear_limit is None and s.chain.is_linear and s.packed is first.packed and
+                s.prior_packed is first.prior_packed for s in inputs)):
         native.advance_lateral(inputs, links.edges, targets, factor, substeps, passes, dt, steps)
         return
     vectors = [Vector(row) for row in targets]
     distances = [v.length for v in vectors]
     solvers = [s.chain.constraint_sweeps(s.pose, edges, sizes, s.gravity, s.values, s.colliders,
-                                         s.prior, space, meshes, phase, dt, substeps, passes, steps, s.elastic)
+                                         s.prior, space, meshes, phase, dt, substeps, passes, steps, s.elastic, s.rear_limit)
                for s, edges, sizes in zip(inputs, rest, lengths)]
     for _ in range(steps * substeps):
         for sweep in range(passes):
@@ -1184,9 +1227,10 @@ class Preview:
             packed_targets = packed
             if packed is not None and targets is not colliders:
                 packed_targets = native.pack_capsules(targets)
+            rear_limit = backward_plane(settings, bones[chain.names[0]], world, mount if local is not None else None)
             pending[index] = ChainInput(chain, matrices, pose, parameters[index] if parameters else None,
                                         gravity, targets, None if snap else prior, packed_targets,
-                                        None if snap else prior_packed, axial_limits(settings))
+                                        None if snap else prior_packed, axial_limits(settings), rear_limit)
             if index in self.stage_ends:
                 check_rest = graph_at_input and depth == 0 and self.depths[self.order[-1]] > 0
                 stage_changed = self._solve_stage(pending, (linear, inverse), meshes, phase, frame_dt,
@@ -1228,7 +1272,7 @@ class Preview:
             c = s.chain
             if steps and index not in coupled:
                 c.advance(s.pose, cfg.chains[index], s.gravity, s.colliders, space, s.values, meshes, phase,
-                          s.packed, frame_dt, steps, s.prior, s.prior_packed, s.elastic)
+                          s.packed, frame_dt, steps, s.prior, s.prior_packed, s.elastic, s.rear_limit)
             c.anchor = s.pose[0].copy()
             if cfg.show_bone_colliders:
                 self.overlay_links.extend((c.positions[p], c.positions[j], s.values[j][4])
@@ -1992,6 +2036,10 @@ def draw_parameters(layout, owner, group=None):
         if field == 'gravity':
             row.prop(target, "use_custom_gravity")
             if target.use_custom_gravity:
+                row.prop(target, field)
+        elif field == 'backward_distance':
+            row.prop(target, "limit_backward_drift")
+            if target.limit_backward_drift:
                 row.prop(target, field)
         else:
             row.prop(target, field)

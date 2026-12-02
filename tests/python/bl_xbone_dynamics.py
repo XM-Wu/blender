@@ -1455,7 +1455,108 @@ def verify_lateral_constraints():
     assert .107 < max(v.x for st in peers for v in st.positions) <= .1081
     a, b = (fork.positions[j] - fork.positions[0] for j in (1, 2))
     assert abs(a.angle(b) - (ps[1][1]-ps[1][0]).angle(ps[1][2]-ps[1][0])) < 1e-5
+
+    # Even one constrained member must participate in the coupled solve, including linear
+    # groups that would otherwise use the native kernel. Keep the fork opening intact.
+    for strands, points, network in ((states, poses, links), (peers, ps, fork_links)):
+        packed = dynamics.native.pack_capsules([])
+        inputs = []
+        for i, (state, pose) in enumerate(zip(strands, points)):
+            state.reset(pose)
+            values = [None] + [(1., .25, 5., math.pi, .01)] * (len(pose) - 1)
+            inputs.append(dynamics.ChainInput(state, [], pose, values, Vector((18., 0., -9.81)),
+                                              [], None, packed, None,
+                                              rear_limit=(Vector((1., 0., 0.)), .008) if i == 1 else None))
+        for _ in range(24):
+            dynamics.advance_lateral(inputs, network, .65, space, (), (0., 1.), dynamics.STEP, 1)
+            assert max(p.x - ref.x for p, ref in zip(strands[1].positions, points[1])) <= .00801
+        assert max(p.x - ref.x for p, ref in zip(strands[0].positions, points[0])) > .012
+    a, b = (fork.positions[j] - fork.positions[0] for j in (1, 2))
+    assert abs(a.angle(b) - (ps[1][1]-ps[1][0]).angle(ps[1][2]-ps[1][0])) < 1e-5
     print("PASS: horizontal connectivity, pinned roots, free hems, transmitted motion and solver agreement")
+
+
+def verify_backward_drift():
+    import numpy as np
+    from _xblender_mesh_collision import MeshContact
+    from mathutils import Quaternion
+
+    rig, _ = make_demo()
+    cfg, layer = rig.xbone_dynamics, bpy.context.view_layer
+    cfg.colliders.clear()
+    cfg.use_scene_collision = False
+    cfg.gravity = 0.
+    group = dynamics.new_group(cfg)
+    chain = cfg.chains[0]
+    chain.group_id = group.name
+    group.backward_distance = .008
+    assert not group.limit_backward_drift
+    rig.scale = (1.6, .85, 1.15)
+    rig.rotation_euler.z = -.37
+    mount = rig.pose.bones["Head"]
+    basis = mount.bone.matrix_local.to_quaternion()
+    mount.rotation_quaternion = basis.inverted() @ Quaternion((0., 0., 1.), 1.1) @ basis
+    layer.update()
+    transform = rig.matrix_world.to_3x3() @ mount.matrix.to_3x3() @ mount.bone.matrix_local.to_3x3().inverted()
+    rear_axis = transform.inverted().transposed() @ Vector((0., 1., 0.))
+    space = rig.matrix_world.to_3x3().inverted()
+    root_bone = rig.pose.bones[chain.root]
+    assert dynamics.backward_plane(chain, root_bone, rig.matrix_world) is None
+    for enabled, sign in ((False, 1.), (True, 1.), (True, -1.)):
+        group.limit_backward_drift = enabled
+        p = dynamics.Preview(rig, bpy.context.scene, layer)
+        try:
+            p.install()
+            p.tick(1)
+            state = p.chains[0]
+            reference = [v.copy() for v in state.positions]
+            for v in state.previous[1:]:
+                v -= sign * .04 * rear_axis.normalized()
+            drift = []
+            for _ in range(6):
+                p.tick(1)
+                evaluated = rig.evaluated_get(layer.depsgraph)
+                for i, name in enumerate(state.names[1:], 1):
+                    joint = state.positions[i]
+                    assert (evaluated.matrix_world @ evaluated.pose.bones[name].head - joint).length < 3e-5
+                    assert abs((space @ (joint-state.positions[i-1])).length -
+                               (space @ (reference[i]-reference[i-1])).length) < 3e-5
+                    drift.append((joint-reference[i]).dot(rear_axis))
+            if not enabled:
+                assert max(drift) > .012
+            elif sign > 0:
+                assert .006 < max(drift) <= .00802, max(drift)
+            else:
+                assert min(drift) < -.012
+                mount.rotation_quaternion = basis.inverted() @ Quaternion((0., 0., 1.), -.8) @ basis
+                layer.update()
+                p.tick(1)
+                moved = rig.matrix_world @ mount.matrix @ mount.bone.matrix_local.inverted()
+                normal = moved.to_3x3().inverted().transposed() @ Vector((0., 1., 0.))
+                for i, name in enumerate(state.names):
+                    animated = moved @ rig.data.bones[name].head_local
+                    assert (state.positions[i] - animated).dot(normal) <= .00802
+        finally:
+            p.close()
+    chain.overrides = {'backward_distance'}
+    assert dynamics.backward_plane(chain, root_bone, rig.matrix_world) is None
+    # Intersect the rear limit with a supporting surface while the link is free to stretch.
+    surface = np.array([(-2., -2., -.1), (2., -2., -.1), (0., 2., -.1)])
+    floor = MeshContact(surface, np.array([(0, 1, 2)], dtype=np.int32))
+    floor.culling, floor.friction, floor.surface_margin = False, 0., .002
+    floor.update(surface, surface, .012)
+    pose = [Vector((0., 0., 0.)), Vector((.4, 0., 0.))]
+    state = dynamics.ChainState(["Anchor", "Tip"])
+    state.reset(pose)
+    for _ in range(48):
+        state.advance(pose, chain, Vector((0., 12., -9.81)), [],
+                      values=[None, (0., 0., 5., math.pi, .01)], meshes=[floor],
+                      elastic=(.95, 1.1), rear_limit=(Vector((0., 1., 0.)), .015))
+        point = state.positions[1]
+        assert point.y <= .01501 and point.z >= -.0881, tuple(point)
+        assert .4*.95 - 1e-5 <= point.length <= .4*1.1 + 1e-5
+    assert point.y > .013 and point.z < -.086
+    print("PASS: backward drift follows the rotated mount, respects scale and permits forward motion")
 
 
 def verify_two_bone_position_follow():
@@ -1547,4 +1648,5 @@ if __name__ == "__main__":
             verify_isolated_fk_publication()
             verify_lateral_constraints()
             verify_axial_elasticity()
+            verify_backward_drift()
             verify_two_bone_position_follow()

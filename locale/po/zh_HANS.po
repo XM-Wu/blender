@@ -169518,6 +169518,15 @@ msgstr "请先移除已有的位置跟随约束，再绑定新目标"
 msgid "Position follow would create a cycle between simulated chains"
 msgstr "位置跟随会使动骨链之间形成循环依赖"
 
+msgid "Limit Backward Drift"
+msgstr "限制向后飘动"
+
+msgid "Backward Allowance"
+msgstr "允许后移距离"
+
+msgid "Maximum distance a simulated joint may move behind its animated position along armature +Y, following the root parent"
+msgstr "关节相对动画位置可向后移动的最大距离。后方取骨架静置姿态的 +Y 方向，随根骨的父骨转动"
+
 msgid "Override Gravity"
 msgstr "覆盖重力"
 

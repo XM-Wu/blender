@@ -1109,6 +1109,96 @@ def verify_chain_tree_assignment():
     print("PASS: chain tree selection, reassignment, live group parameters and detaching")
 
 
+def verify_group_mirror():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    bones.active.name = "Mount"
+    for side, sign in (("L", 1), ("R", -1)):
+        for name, parent, x, y in (("Base", None, 1, 0), ("Stop", "Base", 2, 1),
+                                   ("Beyond", "Stop", 3, 1), ("Strand", "Base", 2, -1),
+                                   ("Tip", "Strand", 3, -1)):
+            joint = bones.new(f"{name}.{side}")
+            joint.parent = bones[f"{parent}.{side}"] if parent else bones["Mount"]
+            joint.head, joint.tail = (x * sign, y, 0), (x * sign, y + .1, 0)
+    extra = bones.new("Asymmetric")
+    extra.parent = bones["Strand.R"]
+    extra.head, extra.tail = (-3, -2, 0), (-3, -2.1, 0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    group = dynamics.new_group(cfg)
+    group.stiffness = 56
+    base = cfg.chains.add()
+    base.root, base.all_descendants, base.group_id = "Base.L", True, group.name
+    base.tip = "Beyond.L"
+    base.terminal_joints.add().bone = "Stop.L"
+    strand = cfg.chains.add()
+    strand.root, strand.all_descendants, strand.group_id = "Strand.L", True, group.name
+    strand.overrides, strand.damping, strand.tuning_joint = {'damping'}, 12, "Tip.L"
+    tune = rig.pose.bones["Tip.L"].xbone_dynamics_override
+    tune.use_radius, tune.radius = True, .125
+
+    # An existing destination can have different topology and settings.
+    old = cfg.chains.add()
+    old.root, old.tip, old.damping = "Base.R", "Stop.R", 23
+    independent = cfg.chains.add()
+    independent.root, independent.tip = "Stop.L", "Beyond.L"
+    mirror = bpy.ops.xbone.dynamics_mirror_chain
+    cfg.group_index = 0
+    assert mirror.poll()
+    assert mirror() == {'CANCELLED'}
+    assert [c.root for c in cfg.chains] == ["Base.L", "Strand.L", "Base.R", "Stop.L"]
+    old = cfg.chains[2]
+    assert (old.all_descendants, old.tip, old.group_id, old.damping) == (False, "Stop.R", "", 23)
+    assert not old.terminal_joints and cfg.active_item_type == 'GROUP'
+
+    # Mirroring only the parent carries the other chain's root over as a terminal.
+    # The unmatched joint below that boundary is outside the selected chain.
+    cfg.chain_index = 0
+    assert mirror() == {'FINISHED'} and len(cfg.chains) == 4
+    assert {e.bone for e in old.terminal_joints} == {"Stop.R", "Strand.R"}
+    assert set(dynamics.chain_state(rig, old).names) == {"Base.R", "Stop.R", "Strand.R"}
+    cfg.group_index = 0
+
+    bpy.ops.object.mode_set(mode='EDIT')
+    bones = rig.data.edit_bones
+    bones.remove(bones["Asymmetric"])
+    bpy.ops.object.mode_set(mode='OBJECT')
+    # Both projected nested roots must exist before comparing either side's children.
+    assert mirror() == {'FINISHED'}
+    by_root = {c.root: c for c in cfg.chains}
+    assert len(cfg.chains) == len(by_root) == 5
+    assert set(by_root) == {"Base.L", "Strand.L", "Base.R", "Strand.R", "Stop.L"}
+    assert cfg.active_item_type == 'GROUP' and cfg.groups[cfg.group_index] == group
+    assert {c.root for c in cfg.chains if c.group_id == group.name} == set(by_root) - {"Stop.L"}
+    base, strand, old = by_root["Base.L"], by_root["Strand.L"], by_root["Base.R"]
+    assert old.tip == "Beyond.R"
+    assert [e.bone for e in old.terminal_joints] == ["Stop.R"]
+    assert set(dynamics.chain_state(rig, old).names) == {"Base.R", "Stop.R", "Strand.R"}
+    other = by_root["Strand.R"]
+    assert other.overrides == {'damping'} and other.damping == 12 and other.tuning_joint == "Tip.R"
+    group.stiffness = 77
+    assert dynamics.inherited_values(other, [0])[0][0] == 77
+    mirrored_tune = rig.pose.bones["Tip.R"].xbone_dynamics_override
+    assert mirrored_tune.use_radius and mirrored_tune.radius == .125
+
+    # Both sides are now members. Repeating must update each pair once, in the same direction.
+    strand.damping = 16
+    assert mirror() == {'FINISHED'} and len(cfg.chains) == 5
+    assert strand.damping == other.damping == 16 and cfg.active_item_type == 'GROUP'
+    # Selecting a member still mirrors just that chain, including from right back to left.
+    base.stiffness = 90
+    base.overrides = {'stiffness'}
+    cfg.chain_index = next(i for i, c in enumerate(cfg.chains) if c == other)
+    other.damping = 20
+    assert mirror() == {'FINISHED'} and len(cfg.chains) == 5
+    assert strand.damping == other.damping == 20 and cfg.active_item_type == 'CHAIN'
+    assert base.overrides == {'stiffness'} and not old.overrides
+    print("PASS: grouped and single chain mirroring, nested roots, repeat and failure rollback")
+
+
 def verify_scene_and_capsule_collision():
     import numpy as np
     from _xblender_mesh_collision import MeshContact
@@ -1389,6 +1479,7 @@ if __name__ == "__main__":
             verify_nested_chains()
             verify_dynamics_groups()
             verify_chain_tree_assignment()
+            verify_group_mirror()
             verify_scene_and_capsule_collision()
             verify_isolated_fk_publication()
             verify_lateral_constraints()

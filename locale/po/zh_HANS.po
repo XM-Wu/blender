@@ -169186,6 +169186,22 @@ msgctxt "Operator"
 msgid "Mirror Chain"
 msgstr "镜像动骨链"
 
+msgctxt "Operator"
+msgid "Mirror Group Chains"
+msgstr "镜像组内骨链"
+
+msgid "Mirror the selected chain or all chains in the selected group, including joint overrides"
+msgstr "镜像选中的骨链或所选分组内的全部骨链，并复制逐关节覆盖设置"
+
+msgid "Multiple chains use the same root"
+msgstr "多条骨链使用了同一根骨骼"
+
+msgid "The opposite subtree has different branches: %s"
+msgstr "对侧骨链 %s 的分支结构不同"
+
+msgid "Mirrored chain pairs: %d"
+msgstr "已镜像 %d 对骨链"
+
 
 msgid "Create or update the opposite chain with the active chain's settings and joint overrides"
 msgstr "用当前动骨链的参数和逐关节覆盖设置创建或更新对侧动骨链"

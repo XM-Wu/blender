@@ -318,11 +318,27 @@ def chain_names(rig, chain, bones=None):
     raise ValueError("The tip must be a descendant of the root bone")
 
 
+class ChainTopology(NamedTuple):
+    root: str
+    tip: str
+    all_descendants: bool
+    terminals: tuple
+
+    @classmethod
+    def from_chain(cls, chain):
+        return cls(chain.root, chain.tip, chain.all_descendants,
+                   tuple(entry.bone for entry in chain.terminal_joints))
+
+
 def chain_state(rig, cfg, bones=None, children=None):
+    return topology_state(rig, ChainTopology.from_chain(cfg), bones, children)
+
+
+def topology_state(rig, topology, bones=None, children=None, roots=None):
     bones = rig.pose.bones if bones is None else bones
-    if not cfg.all_descendants:
-        return ChainState(chain_names(rig, cfg, bones))
-    root = bones.get(cfg.root)
+    if not topology.all_descendants:
+        return ChainState(chain_names(rig, topology, bones))
+    root = bones.get(topology.root)
     if not root:
         raise ValueError("Choose a root bone for the simulated subtree")
     if children is None:
@@ -333,13 +349,13 @@ def chain_state(rig, cfg, bones=None, children=None):
     names, parents = [], []
     # A nested chain owns the outgoing links at its root. Its attachment
     # remains a terminal particle in the parent chain.
-    roots = {chain.root for chain in rig.xbone_dynamics.chains}
-    for entry in cfg.terminal_joints:
-        if entry.bone:
-            bone = bones.get(entry.bone)
+    roots = {chain.root for chain in rig.xbone_dynamics.chains} if roots is None else set(roots)
+    for name in topology.terminals:
+        if name:
+            bone = bones.get(name)
             if bone is None or root not in bone.parent_recursive:
-                raise ValueError(f"Terminal joint must be a descendant of {root.name}: {entry.bone}")
-            roots.add(entry.bone)
+                raise ValueError(f"Terminal joint must be a descendant of {root.name}: {name}")
+            roots.add(name)
     stack = [(root.name, -1)]
     while stack:
         name, parent = stack.pop()
@@ -823,7 +839,7 @@ def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, ste
 
 
 class Preview:
-    def __init__(self, rig, scene, layer):
+    def __init__(self, rig, scene, layer, *, chain_states=None):
         self.rig = rig
         self.state = None
         self.published_pose = None
@@ -839,7 +855,7 @@ class Preview:
         cfg = rig.xbone_dynamics
         if not cfg.chains:
             raise ValueError("Add a bone chain before starting the simulation")
-        self.chains = [chain_state(rig, chain) for chain in cfg.chains]
+        self.chains = chain_states if chain_states is not None else [chain_state(rig, chain) for chain in cfg.chains]
         # Group independent chains in one evaluation pass, regardless of list order.
         moving, depths, self.parent_chains = lateral.dependencies(self.chains, rig.pose.bones)
         self.depths = depths
@@ -1671,22 +1687,25 @@ class XBD_OT_copy_to_roots(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def mirrored_joints(rig, state, terminal_joints=()):
+def mirrored_joints(rig, state, terminal_joints=(), tip=""):
     from xbone_rigging.guide_symmetry import counterpart
 
     bones = rig.data.bones
     pairs = {}
-    names = dict.fromkeys(state.names)
-    # Keep explicit stops below another boundary when mirroring the settings.
-    for entry in terminal_joints:
-        if entry.bone and entry.bone not in names:
-            bone = bones[entry.bone]
-            path = []
-            while bone.name not in names:
-                path.append(bone.name)
-                bone = bone.parent
-            names.update(dict.fromkeys(reversed(path)))
-    for name in names:
+    names = dict.fromkeys(state.names, True)
+    # An explicit stop or the saved tip can lie beyond the current nested-chain boundary.
+    # A dormant tip is optional when mirroring an all-descendants chain.
+    endpoints = [(entry.bone, True) for entry in terminal_joints]
+    endpoints.append((tip, False))
+    for endpoint, required in endpoints:
+        bone = bones.get(endpoint) if endpoint else None
+        path = []
+        while bone and bone.name not in names:
+            path.append(bone.name)
+            bone = bone.parent
+        if bone:
+            names.update(dict.fromkeys(reversed(path), required))
+    for name, required in names.items():
         src = bones[name]
         parent = bones[pairs[src.parent.name]] if src.parent and src.parent.name in pairs else None
         flipped = counterpart(name, 'L') or counterpart(name, 'R') or bpy.utils.flip_name(name)
@@ -1700,79 +1719,139 @@ def mirrored_joints(rig, state, terminal_joints=()):
                        and (b.head_local - reflected).length < 1e-5]
             dst = matches[0] if len(matches) == 1 else None
         if dst is None or (parent and dst.parent != parent) or dst.name in pairs.values():
+            if not required:
+                break
             raise ValueError(f"No unique matching joint on the opposite side for {name}")
         pairs[name] = dst.name
     return pairs
 
 
-class XBD_OT_mirror_chain(bpy.types.Operator):
-    bl_idname = "xbone.dynamics_mirror_chain"
-    bl_label = "Mirror Chain"
-    bl_description = "Create or update the opposite chain with the active chain's settings and joint overrides"
-    bl_options = {'REGISTER', 'UNDO'}
+class ChainMirror(NamedTuple):
+    source: int
+    target: int
+    pairs: dict
+    simulated: tuple
 
-    @classmethod
-    def poll(cls, context):
-        return _session is None and current_chain(context) is not None and XBD_OT_chain_preset.poll(context)
 
-    def execute(self, context):
-        rig = context.object
-        cfg = rig.xbone_dynamics
-        src = cfg.chains[cfg.chain_index]
-        try:
-            state = chain_state(rig, src)
-            stops = src.terminal_joints if src.all_descendants else ()
-            pairs = mirrored_joints(rig, state, stops)
-        except ValueError as exc:
-            self.report({'WARNING'}, str(exc))
-            return {'CANCELLED'}
+def plan_chain_mirrors(context, sources):
+    rig = context.object
+    cfg = rig.xbone_dynamics
+    topology = [ChainTopology.from_chain(c) for c in cfg.chains]
+    by_root = {entry.root: i for i, entry in enumerate(topology)}
+    if len(by_root) != len(topology):
+        raise ValueError("Multiple chains use the same root")
+    children = {}
+    for bone in rig.pose.bones:
+        if bone.parent:
+            children.setdefault(bone.parent.name, []).append(bone.name)
+    handled = set()
+    plans = []
+    for index in sources:
+        src = cfg.chains[index]
+        # If both sides belong to the group, the earlier row is the source for that pair.
+        if src.root in handled:
+            continue
+        state = chain_state(rig, src, children=children)
+        stops = src.terminal_joints if src.all_descendants else ()
+        pairs = mirrored_joints(rig, state, stops, src.tip)
         root = pairs[src.root]
-        matches = [chain for chain in cfg.chains if chain.root == root]
-        if len(matches) > 1:
-            self.report({'WARNING'}, rpt_("Multiple chains use the opposite root"))
-            return {'CANCELLED'}
-        if matches:
-            dst = matches[0]
-            previous = dst.tip, dst.all_descendants, [entry.bone for entry in dst.terminal_joints]
-            dst.terminal_joints.clear()
+        if root in handled:
+            raise ValueError("Multiple chains use the opposite root")
+        handled.update((src.root, root))
+        mirrored = ChainTopology(root, pairs.get(src.tip, ""), src.all_descendants,
+                                 tuple(pairs.get(entry.bone, "") for entry in stops))
+        target = by_root.get(root, len(topology))
+        if target == len(topology):
+            topology.append(mirrored)
         else:
-            dst = cfg.chains.add()
-            dst.root = root
-        dst.tip = pairs.get(src.tip, "")
-        dst.all_descendants = src.all_descendants
-        for entry in stops:
-            dst.terminal_joints.add().bone = pairs.get(entry.bone, "")
-        try:
-            if set(chain_state(rig, dst).names) != {pairs[name] for name in state.names}:
-                raise ValueError("The opposite subtree has different branches")
-            Preview(rig, context.scene, context.view_layer)
-        except ValueError as exc:
-            if matches:
-                dst.tip, dst.all_descendants, old_stops = previous
-                dst.terminal_joints.clear()
-                for name in old_stops:
-                    dst.terminal_joints.add().bone = name
-            else:
-                cfg.chains.remove(len(cfg.chains) - 1)
-            self.report({'WARNING'}, str(exc))
-            return {'CANCELLED'}
+            topology[target] = mirrored
+        plans.append(ChainMirror(index, target, pairs, tuple(state.names)))
+
+    # If a nested chain is outside this operation, keep its boundary on the mirrored parent.
+    roots = {entry.root for entry in topology}
+    for plan in plans:
+        entry = topology[plan.target]
+        if entry.all_descendants:
+            stops = [plan.pairs[name] for name in plan.simulated[1:] if name in by_root
+                     and plan.pairs[name] not in roots and plan.pairs[name] not in entry.terminals]
+            topology[plan.target] = entry._replace(terminals=(*entry.terminals, *stops))
+
+    # Validate the complete projected rig before writing any collection, curve or pose override.
+    states = [topology_state(rig, entry, children=children, roots=roots) for entry in topology]
+    for plan in plans:
+        if set(states[plan.target].names) != {plan.pairs[name] for name in plan.simulated}:
+            raise ValueError(rpt_("The opposite subtree has different branches: %s") % topology[plan.target].root)
+    Preview(rig, context.scene, context.view_layer, chain_states=states)
+    return plans, topology
+
+
+def apply_chain_mirrors(rig, plans, topology):
+    cfg = rig.xbone_dynamics
+    # Appending may relocate RNA collection entries. Resolve indices after the final append.
+    for _ in range(len(topology) - len(cfg.chains)):
+        cfg.chains.add()
+    joint_settings = {}
+    for plan in plans:
+        src, dst = cfg.chains[plan.source], cfg.chains[plan.target]
+        entry = topology[plan.target]
+        dst.root, dst.tip, dst.all_descendants = entry.root, entry.tip, entry.all_descendants
+        dst.terminal_joints.clear()
+        for name in entry.terminals:
+            dst.terminal_joints.add().bone = name
         dst.group_id, dst.overrides = src.group_id, src.overrides
         dst.curve_parameter = src.curve_parameter
         for field, _, _ in CHAIN_FIELDS:
             copy_parameter(src, dst, field)
-        dst.tuning_joint = pairs.get(src.tuning_joint, "")
-        for name in state.names:
-            source, target = rig.pose.bones[name], rig.pose.bones[pairs[name]]
-            target.property_unset("xbone_dynamics_override")
-            if source.is_property_set("xbone_dynamics_override"):
-                for key, _, _ in PARAMETERS:
-                    for field in (key, "use_" + key):
-                        setattr(target.xbone_dynamics_override, field,
-                                getattr(source.xbone_dynamics_override, field))
-        if matches:
-            self.report({'INFO'}, rpt_("Updated mirrored chain: %s") % root)
+        dst.tuning_joint = plan.pairs.get(src.tuning_joint, "")
+        # Adjacent chains can share a joint. Read every source before replacing any pose data.
+        for name in plan.simulated:
+            bone = rig.pose.bones[name]
+            values = {}
+            if bone.is_property_set("xbone_dynamics_override"):
+                override = bone.xbone_dynamics_override
+                values = {field: getattr(override, field) for key, _, _ in PARAMETERS
+                          for field in (key, "use_" + key) if override.is_property_set(field)}
+            joint_settings[plan.pairs[name]] = values
+    for name, values in joint_settings.items():
+        bone = rig.pose.bones[name]
+        bone.property_unset("xbone_dynamics_override")
+        for field, value in values.items():
+            setattr(bone.xbone_dynamics_override, field, value)
+
+
+class XBD_OT_mirror_chain(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_mirror_chain"
+    bl_label = "Mirror Chain"
+    bl_description = "Mirror the selected chain or all chains in the selected group, including joint overrides"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if not XBD_OT_edit.poll(context) or not context.object.xbone_dynamics.enabled:
+            return False
+        cfg = context.object.xbone_dynamics
+        if selected_item_type(cfg) == 'GROUP':
+            group = active_group(cfg)
+            return bool(group and any(c.group_id == group.name for c in cfg.chains))
+        return current_chain(context) is not None
+
+    def execute(self, context):
+        cfg = context.object.xbone_dynamics
+        group = active_group(cfg) if selected_item_type(cfg) == 'GROUP' else None
+        sources = [i for i, c in enumerate(cfg.chains) if c.group_id == group.name] if group else [cfg.chain_index]
+        count = len(cfg.chains)
+        try:
+            plans, topology = plan_chain_mirrors(context, sources)
+        except ValueError as exc:
+            self.report({'WARNING'}, rpt_(str(exc)))
+            return {'CANCELLED'}
+        apply_chain_mirrors(context.object, plans, topology)
+        if group:
+            self.report({'INFO'}, rpt_("Mirrored chain pairs: %d") % len(plans))
+        elif plans[0].target >= count:
+            cfg.chain_index = plans[0].target
         else:
-            cfg.chain_index = len(cfg.chains) - 1
+            self.report({'INFO'}, rpt_("Updated mirrored chain: %s") % topology[plans[0].target].root)
         return {'FINISHED'}
 
 
@@ -1881,6 +1960,7 @@ def draw_group_settings(layout, context, group):
     row.operator("xbone.dynamics_edit", text="Add Selected Roots to Group", icon='ADD').action = 'ADD_ROOTS'
     layout.operator_menu_enum("xbone.dynamics_chain_preset", "preset", text="Group Presets",
                               icon='PRESET').for_group = True
+    layout.operator(XBD_OT_mirror_chain.bl_idname, text="Mirror Group Chains", icon='MOD_MIRROR')
     layout.use_property_split = True
     layout.prop(group, "label")
     layout.prop(group, "lateral_mode")

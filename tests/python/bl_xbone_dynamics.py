@@ -284,6 +284,34 @@ def verify_native_capsule_steps(cfg):
     print("PASS: moving shaft contact matches individual physics ticks across irregular catch-up batches")
 
 
+def verify_native_fork_steps(cfg):
+    if not dynamics.native.fork_kernel():
+        return
+    # Non-consecutive parent indices, a coincident pair and a zero-length pivot.
+    parents = [-1, 0, 0, 1, 1, 2, 3, 5]
+    rest = [Vector(p) for p in ((0, 0, 0), (.12, .04, 0), (.12, -.04, 0),
+                                (.2, .05, .01), (.2, .05, .01), (.12, -.04, 0),
+                                (.24, .07, .02), (.21, -.08, .02))]
+    states = [dynamics.ChainState([str(i) for i in range(len(rest))], parents) for _ in range(2)]
+    for state in states:
+        state.reset(rest)
+    packed = dynamics.native.pack_capsules([])
+    values = [None] + [(30., .24, 3., .35, 0.)] * (len(rest) - 1)
+    for frame in range(40):
+        pose = [p + Vector((0., .03 * math.sin(.2 * frame), 0.)) for p in rest]
+        for state, capsules in zip(states, (None, packed)):
+            state.advance(pose, cfg, Vector((0, 0, -9.81)), [], values=values,
+                          packed_capsules=capsules, repeats=1 + frame % 3)
+        assert max((a - b).length for a, b in zip(states[0].positions, states[1].positions)) < .0005
+        for p, kids in enumerate(states[1].children):
+            # A single rotation preserves distances between siblings as well as link lengths.
+            for j in kids:
+                for k in [p, *kids]:
+                    length = (states[1].positions[j] - states[1].positions[k]).length
+                    assert abs(length - (rest[j] - rest[k]).length) < 1e-6
+    print("PASS: native fork matches reference through moving anchors and catch-up steps")
+
+
 def verify(rig, hair):
     scene = bpy.context.scene
     frame = scene.frame_current
@@ -299,6 +327,7 @@ def verify(rig, hair):
     verify_chain_stability(rig.xbone_dynamics.chains[0])
     verify_short_chain_substeps(rig.xbone_dynamics.chains[0])
     verify_native_capsule_steps(rig.xbone_dynamics.chains[0])
+    verify_native_fork_steps(rig.xbone_dynamics.chains[0])
     initial = sample()
     assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
     preview = dynamics._session

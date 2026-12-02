@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Optional packed straight-chain kernel for XBone's capsule solver."""
+"""Optional packed kernels for XBone preview constraints."""
 
 import ctypes as ct
 from functools import lru_cache
@@ -33,6 +33,18 @@ def chain_kernel():
 
 def pack_capsules(colliders):
     return np.array([(*a, *b, r) for a, b, r in colliders], dtype=np.float64).reshape(-1, 7)
+
+
+@lru_cache(maxsize=1)
+def fork_kernel():
+    fn = getattr(_library(), 'xbone_fork_step_v1', None)
+    if fn:
+        array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
+        indices = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags='C_CONTIGUOUS')
+        fn.argtypes = [ct.c_int, indices, array, array, array, array, ct.c_double, ct.c_int, ct.c_int,
+                       ct.c_double, ct.c_double, ct.c_int]
+        fn.restype = ct.c_int
+    return fn
 
 
 @lru_cache(maxsize=1)
@@ -78,11 +90,17 @@ def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, fram
     p, x, prev, params = (np.ascontiguousarray(item, dtype=np.float64)
                           for item in (pose, state.positions, state.previous, values[1:]))
     count = len(p)
-    if (count < 2 or p.shape != (count, 3) or x.shape != p.shape or prev.shape != p.shape or
+    if (count < 2 or len(state.parents) != count or p.shape != (count, 3) or x.shape != p.shape or prev.shape != p.shape or
             params.shape != (count - 1, 5) or capsules.shape[1:] != (7,) or previous_capsules.shape != capsules.shape):
         raise ValueError("Invalid XBone chain buffers")
-    chain_kernel()(count, p, x, prev, params, previous_capsules, capsules, len(capsules), gravity_z, substeps, passes,
-                   dt, state.previous_dt, frames, *(elastic or (1., 1.)))
+    if state.is_linear:
+        chain_kernel()(count, p, x, prev, params, previous_capsules, capsules, len(capsules), gravity_z, substeps,
+                       passes, dt, state.previous_dt, frames, *(elastic or (1., 1.)))
+    else:
+        parents = np.asarray(state.parents, dtype=np.int32)
+        if not fork_kernel()(count, parents, p, x, prev, params, gravity_z, substeps, passes, dt,
+                             state.previous_dt, frames):
+            raise ValueError("Invalid XBone fork topology")
     state.positions = [Vector(row) for row in x]
     state.previous = [Vector(row) for row in prev]
     state.previous_dt = dt

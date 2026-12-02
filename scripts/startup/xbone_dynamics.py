@@ -596,7 +596,9 @@ class ChainState:
             elastic = axial_limits(cfg)
         # Spread the nominal step's constraint work and bend relaxation across substeps.
         passes = max(1, math.ceil(8 * frame_dt / (STEP * substeps)))
-        if packed_capsules is not None and self.is_linear and not meshes:
+        if (packed_capsules is not None and not meshes and
+                (self.is_linear or (not elastic and not len(packed_capsules) and not previous_colliders
+                                    and not gravity.x and not gravity.y and native.fork_kernel()))):
             if previous_packed is None and previous_colliders is not None:
                 previous_packed = native.pack_capsules(previous_colliders)
             native.advance(self, pose, values, packed_capsules, gravity.z, substeps, passes, dt, repeats,

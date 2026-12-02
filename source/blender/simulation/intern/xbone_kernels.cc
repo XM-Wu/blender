@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 /** \file
- * Straight-chain XBone preview solver. The Python adapter owns the numeric
- * buffers and chooses the reference solver for forks and scene-mesh contact.
+ * Packed XBone preview solvers. The Python adapter owns the numeric buffers.
  */
 
 #include <algorithm>
@@ -11,6 +10,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <Eigen/SVD>
 
 #ifdef _WIN32
 #  define XBONE_EXPORT extern "C" __declspec(dllexport)
@@ -81,39 +81,42 @@ Vec capsule_contact(Vec direction,
   return direction;
 }
 
-void project_lengths(std::vector<Vec> &x, std::vector<Link> &links)
+/* A run has a pinned first joint, including runs that start at a fork. */
+void project_lengths(std::vector<Vec> &x, std::vector<Link> &links, int size, const int *run)
 {
-  for (size_t j = 1; j < x.size(); j++) {
+  const auto index = [run](int i) { return run ? run[i] : i; };
+  for (int i = 1; i < size; i++) {
+    const int j = index(i), p = index(i - 1);
     Link &l = links[j];
-    const Vec edge = x[j] - x[j - 1];
+    const Vec edge = x[j] - x[p];
     const double distance = edge.norm();
     l.direction = distance > eps ? Vec(edge / distance) : l.axis;
-    l.diagonal = j == 1 ? 1. : 2.;
+    l.diagonal = i == 1 ? 1. : 2.;
     l.impulse = l.length - distance;
-    if (j > 1) {
-      const double coupling = -links[j - 1].direction.dot(l.direction);
-      const double factor = coupling / links[j - 1].diagonal;
+    if (i > 1) {
+      const double coupling = -links[p].direction.dot(l.direction);
+      const double factor = coupling / links[p].diagonal;
       l.diagonal -= factor * coupling;
-      l.impulse -= factor * links[j - 1].impulse;
+      l.impulse -= factor * links[p].impulse;
     }
   }
   double next = 0.;
-  for (int j = int(x.size()) - 1; j >= 1; j--) {
+  for (int i = size - 1; i >= 1; i--) {
+    const int j = index(i);
     const Link &l = links[j];
-    const double rhs = l.impulse + (j + 1 < int(x.size()) ?
-                                        l.direction.dot(links[j + 1].direction) * next :
-                                        0.);
+    const double rhs = l.impulse +
+                       (i + 1 < size ? l.direction.dot(links[index(i + 1)].direction) * next : 0.);
     next = rhs / l.diagonal;
     x[j] += next * l.direction;
-    if (j > 1) {
-      x[j - 1] -= next * l.direction;
+    if (i > 1) {
+      x[index(i - 1)] -= next * l.direction;
     }
   }
 }
 
-void project_bend(std::vector<Vec> &x, const int j, const Link &l)
+void project_bend(std::vector<Vec> &x, int g, int p, int j, const Link &l)
 {
-  Vec left = x[j - 1] - x[j - 2], right = x[j] - x[j - 1];
+  Vec left = x[p] - x[g], right = x[j] - x[p];
   const double a = left.norm(), b = right.norm();
   if (std::min(a, b) <= eps) {
     return;
@@ -129,11 +132,11 @@ void project_bend(std::vector<Vec> &x, const int j, const Link &l)
                         unit_or(l.bend_axis - left * l.bend_axis.dot(left), left.unitOrthogonal());
   const Vec g0 = normal.cross(left) / a, g2 = normal.cross(right) / b, g1 = -g0 - g2;
   const double amount = -l.relaxation * err /
-                        (g1.squaredNorm() + g2.squaredNorm() + (j > 2 ? g0.squaredNorm() : 0.));
-  if (j > 2) {
-    x[j - 2] += amount * g0;
+                        (g1.squaredNorm() + g2.squaredNorm() + (g ? g0.squaredNorm() : 0.));
+  if (g) {
+    x[g] += amount * g0;
   }
-  x[j - 1] += amount * g1;
+  x[p] += amount * g1;
   x[j] += amount * g2;
 }
 struct Strand {
@@ -143,6 +146,8 @@ struct Strand {
   double min_ratio, max_ratio;
   std::vector<Vec> x, old, prev;
   std::vector<Link> links;
+  const int *parents;
+  std::vector<std::vector<int>> children, runs;
   Vec anchor, displacement;
   Strand(int n,
          const double *pose,
@@ -154,7 +159,8 @@ struct Strand {
          double dt,
          double previous_dt,
          double min_ratio,
-         double max_ratio)
+         double max_ratio,
+         const int *parents = nullptr)
       : n(n),
         params(params),
         gravity_z(gravity_z),
@@ -165,7 +171,9 @@ struct Strand {
         x(n),
         old(n),
         prev(n),
-        links(n)
+        links(n),
+        parents(parents),
+        children(parents ? n : 0)
   {
     for (int j = 0; j < n; j++) {
       old[j] = ReadVec(current + 3 * j);
@@ -175,25 +183,50 @@ struct Strand {
       }
       Link &l = links[j];
       const double *v = params + 5 * (j - 1);
-      l.rest = ReadVec(pose + 3 * j) - ReadVec(pose + 3 * (j - 1));
+      const int p = parent(j);
+      l.rest = ReadVec(pose + 3 * j) - ReadVec(pose + 3 * p);
       l.rest_length = l.length = l.rest.norm();
       l.axis = unit_or(l.rest, Vec::Zero());
       l.decay = std::exp(-v[2] * dt);
       l.relaxation = 1. - std::pow(1. - v[1], dt * 60. / passes);
-      if (j > 1) {
-        l.bend_axis = links[j - 1].axis.cross(l.axis);
-        l.rest_angle = std::atan2(l.bend_axis.norm(), links[j - 1].axis.dot(l.axis));
+      if (p) {
+        l.bend_axis = links[p].axis.cross(l.axis);
+        l.rest_angle = std::atan2(l.bend_axis.norm(), links[p].axis.dot(l.axis));
+      }
+      if (parents) {
+        children[p].push_back(j);
+      }
+    }
+    if (parents) {
+      for (int p = 0; p < n; p++) {
+        if (p && children[p].size() == 1) {
+          continue;
+        }
+        for (int child : children[p]) {
+          std::vector<int> &run = runs.emplace_back();
+          run.push_back(p);
+          run.push_back(child);
+          while (children[child].size() == 1) {
+            child = children[child].front();
+            run.push_back(child);
+          }
+        }
       }
     }
     anchor = old[0];
     displacement = ReadVec(pose) - anchor;
+  }
+  int parent(int j) const
+  {
+    return parents ? parents[j] : j - 1;
   }
   void predict(double fraction, bool first)
   {
     x[0] = anchor + displacement * fraction;
     for (int j = 1; j < n; j++) {
       const Link &l = links[j];
-      Vec acceleration = params[5 * (j - 1)] * ((j == 1 ? x[0] : old[j - 1]) + l.rest - old[j]);
+      const int p = parent(j);
+      Vec acceleration = params[5 * (j - 1)] * ((p ? old[p] : x[0]) + l.rest - old[j]);
       acceleration.z() += gravity_z;
       x[j] = old[j] + (old[j] - prev[j]) * (l.decay * (first ? dt / previous_dt : 1.)) +
              acceleration * (dt * dt);
@@ -215,38 +248,151 @@ struct Strand {
   void sweep(int pass)
   {
     if (pass % 4 == 0) {
-      project_lengths(x, links);
+      if (parents) {
+        for (const auto &run : runs) {
+          project_lengths(x, links, int(run.size()), run.data());
+        }
+      }
+      else {
+        project_lengths(x, links, n, nullptr);
+      }
     }
     for (int i = 1; i < n; i++) {
       const int j = pass % 2 ? n - i : i;
       const Link &l = links[j];
-      Vec edge = x[j] - x[j - 1];
+      const int p = parent(j);
+      Vec edge = x[j] - x[p];
       Vec direction = unit_or(edge, l.axis);
       if (l.length > eps) {
         direction = clamp_swing(direction, l.axis, params[5 * (j - 1) + 3]);
       }
       Vec correction = edge - direction * l.length;
-      if (j > 1) {
+      if (p) {
         correction *= .5;
-        x[j - 1] += correction;
+        x[p] += correction;
       }
       x[j] -= correction;
-      if (j > 1 && l.relaxation && std::min(l.length, links[j - 1].length) > eps) {
-        project_bend(x, j, l);
+      if (p && l.relaxation && std::min(l.length, links[p].length) > eps) {
+        project_bend(x, parent(p), p, j, l);
       }
+    }
+  }
+  /* All outgoing bones share a rotation. Fit in world space only when the
+   * adapter has verified a similarity transform and no axial deformation. */
+  void fit_fork(int p, const std::vector<int> &kids)
+  {
+    for (int j : kids) {
+      Link &l = links[j];
+      const double limit = params[5 * (j - 1) + 3];
+      l.direction = unit_or(x[j] - x[p], l.axis);
+      if (l.length > eps) {
+        l.direction = clamp_swing(l.direction, l.axis, limit);
+      }
+    }
+    if (kids.size() == 1) {
+      const Link &l = links[kids.front()];
+      x[kids.front()] = x[p] + l.direction * l.length;
+      return;
+    }
+    Eigen::Quaterniond turn = Eigen::Quaterniond::Identity();
+    const Link &first = links[kids.front()];
+    if (kids.size() == 2 && first.rest == links[kids[1]].rest) {
+      /* Coincident control/deform siblings have a rank-one fit. */
+      const Vec target = first.length * (first.direction + links[kids[1]].direction);
+      if (first.length * target.norm() > eps * eps) {
+        turn = Eigen::Quaterniond::FromTwoVectors(first.rest, target);
+      }
+    }
+    else {
+      Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+      for (int j : kids) {
+        const Link &l = links[j];
+        covariance += l.rest * (l.length * l.direction).transpose();
+      }
+      Eigen::JacobiSVD<Eigen::Matrix3d> fit(covariance, Eigen::ComputeFullU | Eigen::ComputeFullV);
+      const auto &singular = fit.singularValues();
+      if (singular[0] > eps * eps) {
+        const Eigen::Matrix3d &u = fit.matrixU(), &v = fit.matrixV();
+        if (singular[1] <= singular[0] * 1e-7) {
+          turn = Eigen::Quaterniond::FromTwoVectors(u.col(0), v.col(0));
+        }
+        else {
+          Eigen::Matrix3d proper = v;
+          if ((v * u.transpose()).determinant() < 0.) {
+            proper.col(2) *= -1.;
+          }
+          turn = Eigen::Quaterniond(proper * u.transpose());
+        }
+      }
+    }
+    for (int pass = 0; pass < 4; pass++) {
+      bool changed = false;
+      for (int j : kids) {
+        const Link &l = links[j];
+        if (l.length <= eps) {
+          continue;
+        }
+        const Vec edge = turn * l.axis;
+        const Vec limited = clamp_swing(edge, l.axis, params[5 * (j - 1) + 3]);
+        if ((limited - edge).squaredNorm() > 1e-10) {
+          turn = Eigen::Quaterniond::FromTwoVectors(edge, limited) * turn;
+          changed = true;
+        }
+      }
+      if (!changed) {
+        break;
+      }
+    }
+    /* Later siblings can undo an earlier cone correction. Back off the shared
+     * rotation exactly as in the reference solver. */
+    const auto admissible = [&](const Eigen::Quaterniond &rotation) {
+      for (int j : kids) {
+        const Link &l = links[j];
+        const double angle = std::acos(std::clamp(l.axis.dot(rotation * l.axis), -1., 1.));
+        if (l.length > eps && angle > params[5 * (j - 1) + 3] + 1e-5) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!admissible(turn)) {
+      double lo = 0., hi = 1.;
+      const Eigen::Quaterniond identity = Eigen::Quaterniond::Identity();
+      for (int i = 0; i < 12; i++) {
+        const double mid = .5 * (lo + hi);
+        if (admissible(identity.slerp(mid, turn))) {
+          lo = mid;
+        }
+        else {
+          hi = mid;
+        }
+      }
+      turn = identity.slerp(lo, turn);
+    }
+    for (int j : kids) {
+      x[j] = x[p] + turn * links[j].rest;
     }
   }
   void fit(const double *contacts, int count)
   {
-    for (int j = 1; j < n; j++) {
-      const Link &l = links[j];
-      Vec direction = unit_or(x[j] - x[j - 1], l.axis);
-      if (l.length > eps) {
-        const double *v = params + 5 * (j - 1);
-        direction = capsule_contact(
-            clamp_swing(direction, l.axis, v[3]), x[j - 1], l, v, contacts, count);
+    if (parents) {
+      for (int p = 0; p < n; p++) {
+        if (!children[p].empty()) {
+          fit_fork(p, children[p]);
+        }
       }
-      x[j] = x[j - 1] + direction * l.length;
+    }
+    else {
+      for (int j = 1; j < n; j++) {
+        const Link &l = links[j];
+        Vec direction = unit_or(x[j] - x[j - 1], l.axis);
+        if (l.length > eps) {
+          const double *v = params + 5 * (j - 1);
+          direction = capsule_contact(
+              clamp_swing(direction, l.axis, v[3]), x[j - 1], l, v, contacts, count);
+        }
+        x[j] = x[j - 1] + direction * l.length;
+      }
     }
     prev.swap(old);
     old.swap(x);
@@ -344,6 +490,34 @@ XBONE_EXPORT void xbone_chain_step_v3(const int n,
                max_ratio);
   solve(&chain, 1, previous_capsules, capsules, count, substeps, passes, frames, {}, 0.);
   chain.write(current, previous);
+}
+
+XBONE_EXPORT int xbone_fork_step_v1(const int n,
+                                    const int *parents,
+                                    const double *pose,
+                                    double *current,
+                                    double *previous,
+                                    const double *params,
+                                    const double gravity_z,
+                                    const int substeps,
+                                    const int passes,
+                                    const double dt,
+                                    const double previous_dt,
+                                    const int frames)
+{
+  if (n < 2 || parents[0] != -1) {
+    return 0;
+  }
+  for (int j = 1; j < n; j++) {
+    if (parents[j] < 0 || parents[j] >= j) {
+      return 0;
+    }
+  }
+  Strand chain(
+      n, pose, current, previous, params, gravity_z, passes, dt, previous_dt, 1., 1., parents);
+  solve(&chain, 1, nullptr, nullptr, 0, substeps, passes, frames, {}, 0.);
+  chain.write(current, previous);
+  return 1;
 }
 
 XBONE_EXPORT int xbone_lateral_step_v2(int chains,

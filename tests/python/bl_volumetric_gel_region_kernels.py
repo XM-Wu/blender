@@ -75,14 +75,34 @@ def check_rejected_trial():
         np.testing.assert_array_equal(gel.v, velocity)
 
 
+def compare_grab_and_release():
+    ref, fast = patch(), patch()
+    fast.kernels = live_kernels(fast)
+    ids = np.array([0, 1, 3], dtype=np.int32)
+    weight = np.array([.4, 1., .15])
+    gravity = np.broadcast_to([.2, 0., -9.81], ref.x.shape)
+    for frame in range(12):
+        targets = ref.rest[ref.pinned] + [.0002 * frame, 0., 0.]
+        goal = ref.rest[ids] + [.001, .0001 * frame, .003]
+        grab = (ids, goal, weight) if frame < 7 else None
+        dt = (1 + frame % 3) / 60
+        accepted = [gel.advance_live_region(dt, gravity, targets, grab) for gel in (ref, fast)]
+        assert accepted == [1., 1.]
+        np.testing.assert_allclose(fast.x, ref.x, rtol=1e-9, atol=1e-11)
+        np.testing.assert_allclose(fast.v, ref.v, rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(fast.x[fast.pinned], targets, atol=1e-12)
+
+
 if __name__ == "__main__":
     kernels = live_kernels(patch())
     if kernels is not None:
         assert hasattr(kernels.lib, 'gel_region_steps_v1')
+        assert hasattr(kernels.lib, 'gel_region_steps_v2')
         assert hasattr(kernels.lib, 'gel_retain_surface_v1')
         compare_steps()
         compare_steps(damping=0., mixed_orientation=True)
         compare_steps(pinned_surface=True)
+        compare_grab_and_release()
         check_rejected_trial()
         compare_retention()
         print("PASS regional native integration")

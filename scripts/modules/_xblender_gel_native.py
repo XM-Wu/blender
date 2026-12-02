@@ -14,6 +14,11 @@ class _Mesh(ct.Structure):
         (name, ct.c_void_p) for name in ('tet', 'face', 'surface', 'inverse', 'volume', 'orientation', 'scratch')]
 
 
+class _RegionGrab(ct.Structure):
+    _fields_ = [('count', ct.c_int)] + [
+        (name, ct.c_void_p) for name in ('ids', 'goals', 'gain', 'denominator')]
+
+
 class _Contacts(ct.Structure):
     _fields_ = [(name, ct.c_double) for name in ('floor', 'radius', 'friction', 'altitude')] + [
         ('normal', ct.c_double * 3), ('offset', ct.c_double),
@@ -42,11 +47,12 @@ def _library():
         if func is None:
             return None
         func.restype, func.argtypes = result, args
-    advance = getattr(lib, 'gel_region_steps_v1', None)
-    if advance is not None:
-        advance.restype = ct.c_int
-        advance.argtypes = ([mesh] + [point] * 6 + [ct.c_int] + [point] * 3 +
-                            [ct.c_double] * 4 + [ct.c_int] * 4 + [point])
+    advance_args = ([mesh] + [point] * 6 + [ct.c_int] + [point] * 3 +
+                    [ct.c_double] * 4 + [ct.c_int] * 4 + [point])
+    for name, extra in (('gel_region_steps_v1', []), ('gel_region_steps_v2', [ct.POINTER(_RegionGrab)])):
+        advance = getattr(lib, name, None)
+        if advance is not None:
+            advance.restype, advance.argtypes = ct.c_int, advance_args + extra
     retain = getattr(lib, 'gel_retain_surface_v1', None)
     if retain is not None:
         retain.restype = ct.c_int
@@ -169,12 +175,29 @@ class _BoundMesh:
         return result
 
     def region_steps(self, gel, acceleration, pins, pin_start, pin_motion, pin_velocity,
-                     steps, dt, drag, damping_stride, interactive):
+                     steps, dt, drag, damping_stride, interactive, spring=None):
         """Advance runs between viscosity updates, yielding steps needing the full solver."""
-        advance = getattr(self.lib, 'gel_region_steps_v1', None)
+        advance = getattr(self.lib, 'gel_region_steps_v1' if spring is None else 'gel_region_steps_v2', None)
         if advance is None:
             yield from range(steps)
             return
+        extra = ()
+        if spring is not None:
+            indices, goals, gain, denominator = spring
+            indices = np.asarray(indices)
+            n = indices.size
+            # The ordinary NumPy path also supports masks and repeated indices.
+            if (indices.ndim != 1 or indices.dtype.kind not in 'iu' or n > self.mesh.nodes or
+                    np.any(indices < 0) or np.any(indices >= self.mesh.nodes) or
+                    len(np.unique(indices)) != n or np.shape(goals) != (n, 3) or
+                    np.shape(gain) != (n, 1) or np.shape(denominator) != (n, 1)):
+                yield from range(steps)
+                return
+            ids = np.require(indices, dtype=np.int32, requirements=['C', 'A'])
+            goals, gain, denominator = (np.require(a, dtype=np.float64, requirements=['C', 'A'])
+                                        for a in (goals, gain, denominator))
+            handle = _RegionGrab(n, ids.ctypes.data, goals.ctypes.data, gain.ctypes.data, denominator.ctypes.data)
+            extra = (ct.byref(handle),)
         pins = np.ascontiguousarray(pins, dtype=np.int32)
         shape = (len(pins), 3)
         acceleration = np.require(acceleration, dtype=np.float64, requirements=['C', 'A'])
@@ -192,7 +215,7 @@ class _BoundMesh:
                 # The reference solver also damps the final partial interval.
                 end = min(steps - 1, i + damping_stride - 1 - i % damping_stride)
             if i < end:
-                i = advance(*args, i, end, steps, interactive, self.step_trial.ctypes.data)
+                i = advance(*args, i, end, steps, interactive, self.step_trial.ctypes.data, *extra)
             if i < steps:
                 yield i
                 i += 1

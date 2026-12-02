@@ -309,12 +309,17 @@ bool region_forces(const Mesh &m,
   }
   return compressed;
 }
+struct RegionGrab {
+  int count;
+  const int32_t *ids;
+  const double *goals, *gain, *denominator;
+};
 }  // namespace
 
 /* Advance contact-free substeps between the Python solver's viscosity updates.
  * A trial that needs line search (or contains a non-finite value) leaves the
  * last accepted position and momentum intact for the ordinary solver to retry. */
-GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
+GEL_EXPORT int gel_region_steps_v2(const Mesh &m,
                                    double *x,
                                    double *v,
                                    const double * /*mass*/,
@@ -333,7 +338,8 @@ GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
                                    const int end,
                                    const int total,
                                    const int interactive,
-                                   double *trial)
+                                   double *trial,
+                                   const RegionGrab *grab)
 {
   const std::unique_ptr<TetForceBasis[]> basis(new (std::nothrow) TetForceBasis[m.tets]);
   if (!basis) {
@@ -368,6 +374,19 @@ GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
                  (ReadVec(accepted_v + 3 * i) +
                   dt * (ReadVec(m.scratch + 3 * i) * inv_mass[i] + ReadVec(acceleration + 3 * i)));
       WriteVec(next_x + 3 * i) = ReadVec(accepted_x + 3 * i) + dt * velocity;
+    }
+    if (grab) {
+      for (int j = 0; j < grab->count; j++) {
+        const int i = grab->ids[j];
+        if (inv_mass[i] == 0.) {
+          continue;
+        }
+        const ReadVec position(accepted_x + 3 * i);
+        WriteVec velocity(next_v + 3 * i);
+        velocity = (velocity + grab->gain[j] * (ReadVec(grab->goals + 3 * j) - position)) /
+                   grab->denominator[j];
+        WriteVec(next_x + 3 * i) = position + dt * velocity;
+      }
     }
     const double fraction = double(step + 1) / total;
     for (int i = 0; i < pin_count; i++) {
@@ -409,6 +428,50 @@ GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
     std::copy_n(accepted_v, 3 * m.nodes, v);
   }
   return step;
+}
+
+GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
+                                   double *x,
+                                   double *v,
+                                   const double *mass,
+                                   const double *inv_mass,
+                                   const double *acceleration,
+                                   const int32_t *pins,
+                                   const int pin_count,
+                                   const double *pin_start,
+                                   const double *pin_motion,
+                                   const double *pin_velocity,
+                                   const double shear,
+                                   const double bulk,
+                                   const double dt,
+                                   const double drag,
+                                   const int first,
+                                   const int end,
+                                   const int total,
+                                   const int interactive,
+                                   double *trial)
+{
+  return gel_region_steps_v2(m,
+                             x,
+                             v,
+                             mass,
+                             inv_mass,
+                             acceleration,
+                             pins,
+                             pin_count,
+                             pin_start,
+                             pin_motion,
+                             pin_velocity,
+                             shear,
+                             bulk,
+                             dt,
+                             drag,
+                             first,
+                             end,
+                             total,
+                             interactive,
+                             trial,
+                             nullptr);
 }
 
 /* The region has one attached apex per surface triangle. All incident face

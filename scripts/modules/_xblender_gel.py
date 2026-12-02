@@ -556,6 +556,7 @@ class Gel:
         tool_v = (current - previous) / seconds if current is not None else None
         has_contacts = meshes or current is not None or incline is not None or math.isfinite(floor)
         fixed_indices = np.flatnonzero(self.pinned)
+        spring = None
         if grab is not None:
             indices, goals, weight = grab
             # A small patch may support the entire body. Size the spring for that load
@@ -567,13 +568,14 @@ class Gel:
             omega_dt = dt * np.sqrt(stiffness * weight[:, None])
             spring_gain = omega_dt ** 2 / dt
             spring_denom = (1. + omega_dt) ** 2
+            spring = indices, goals, spring_gain, spring_denom
         substeps = range(steps)
-        if (self.kernels and not has_contacts and not self.volume_retention and grab is None
+        if (self.kernels and not has_contacts and not self.volume_retention
                 and pin_positions is not None and np.shape(gravity) == self.x.shape):
             # Regional contacts have already been converted into nodal accelerations.
             substeps = self.kernels.region_steps(self, gravity, fixed_indices, pin_start, pin_motion,
                                                  pin_velocity, steps, dt, drag,
-                                                 damping_stride if strain_damping else 0, interactive)
+                                                 damping_stride if strain_damping else 0, interactive, spring)
         for i in substeps:
             if interactive or meshes:
                 start = self.x.copy()

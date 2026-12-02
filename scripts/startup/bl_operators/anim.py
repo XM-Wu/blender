@@ -46,6 +46,142 @@ def _selected_bones_dfs(context):
             pending.extend(reversed(children.get(bone.name, ())))
 
 
+def _fit_bone_name(name, byte_limit=63):
+    return name.encode('utf-8')[:byte_limit].decode('utf-8', errors='ignore')
+
+
+def _unique_bone_name(requested, used):
+    # Match the bone RNA setter's BLI_uniquename_cb, including numbered input and UTF-8 truncation.
+    name = _fit_bone_name(requested or bpy.app.translations.pgettext_data("Bone"))
+    if name not in used:
+        return name
+    base, dot, digits = name.rpartition('.')
+    if dot and digits.isascii() and digits.isdecimal() and int(digits) <= 0x7fffffff:
+        number = int(digits)
+    else:
+        base, number = name, 0
+    while name in used:
+        number = number + 1 if number < 0x7fffffff else -0x80000000
+        suffix = f".{number:03d}"
+        name = _fit_bone_name(base, 63 - len(suffix)) + suffix
+    return name
+
+
+def batch_rename_bones(requests, *, auto_number):
+    """Validate the final skin bindings across all rigs before changing a bone."""
+    from collections import defaultdict
+    from uuid import uuid4
+
+    moves = defaultdict(dict)
+    changes = []
+    projected = {}
+    for bone, requested in requests:
+        arm, old = bone.id_data, bone.name
+        if old in moves.get(arm, {}):
+            continue  # Multiple pose objects can share one armature and bone.
+        if not arm.is_editable or bone.is_property_readonly("name"):
+            raise ValueError("Bone is read-only: " + old)
+        target = requested
+        if auto_number:
+            if _fit_bone_name(requested) == old:
+                continue
+            if arm not in projected:
+                projected[arm] = set((arm.edit_bones if arm.is_editmode else arm.bones).keys())
+            used = projected[arm]
+            target = _unique_bone_name(requested, used)
+            used.remove(old)
+            used.add(target)
+        elif len(target.encode('utf-8')) >= 64:
+            raise ValueError("Bone names including suffixes must fit in 63 UTF-8 bytes")
+        if old != target:
+            moves[arm][old] = target
+            changes.append((bone, old, target))
+    if not changes:
+        return 0
+
+    # Reserve names before modifying any rig. The native rename setter propagates names
+    # to actions, constraints, parenting and deform groups, and auto-suffixes collisions.
+    reserved = set()
+    for arm, renames in moves.items():
+        bones = arm.edit_bones if arm.is_editmode else arm.bones
+        reserved.update(bones.keys())
+        for target in renames.values():
+            if target in bones and target not in renames:
+                raise ValueError(f"{arm.name}: bone already named {target}")
+
+    # Linked mesh instances can have modifiers targeting different armatures but
+    # share one group list. Check the combined mapping for that data-block.
+    bindings = {}
+    for obj in bpy.data.objects:
+        if not obj.vertex_groups:
+            continue
+        rigs = {mod.object.data for mod in obj.modifiers
+                if mod.type in {'ARMATURE', 'GREASE_PENCIL_ARMATURE'} and mod.object}
+        if obj.parent_type == 'ARMATURE' and obj.parent and obj.parent.type == 'ARMATURE':
+            rigs.add(obj.parent.data)
+        if rigs:
+            _, owners = bindings.setdefault(obj.data, (obj, set()))
+            owners.update(rigs)
+    namespaces = {}
+    for obj, rigs in bindings.values():
+        if rigs.isdisjoint(moves):
+            continue
+        groups = set(obj.vertex_groups.keys())
+        reserved.update(groups)
+        group_moves = {}
+        for arm in rigs & moves.keys():
+            for old, target in moves[arm].items():
+                if old in groups and group_moves.setdefault(old, target) != target:
+                    raise ValueError(f"{obj.name}: shared vertex group {old} has conflicting targets")
+        if group_moves and not obj.data.is_editable:
+            raise ValueError(f"{obj.name}: vertex groups are read-only")
+        final_groups = {old: group_moves.get(old, old) for old in groups}
+        seen = set()
+        for target in final_groups.values():
+            if target in seen:
+                raise ValueError(f"{obj.name}: vertex group already named {target}, or two groups would share it")
+            seen.add(target)
+        # Compare the actual bone identities each group would bind to on *every* rig, including
+        # groups which currently have no matching bone and must stay unbound on that rig.
+        for arm in rigs:
+            if arm not in namespaces:
+                names = set((arm.edit_bones if arm.is_editmode else arm.bones).keys())
+                renames = moves.get(arm, {})
+                namespaces[arm] = names, {renames.get(name, name): name for name in names}
+            names, final_bones = namespaces[arm]
+            for old, target in final_groups.items():
+                if final_bones.get(target) != (old if old in names else None):
+                    if old == target and old not in names:
+                        raise ValueError(f"{obj.name}: vertex group already named {target}")
+                    raise ValueError(f"{obj.name}: shared vertex group {old} has conflicting targets")
+
+    temporary = []
+    for _ in changes:
+        name = uuid4().hex
+        while name in reserved:
+            name = uuid4().hex
+        reserved.add(name)
+        temporary.append(name)
+    try:
+        # Free names that are needed by other selected bones (including swaps).
+        occupied = {name for renames in moves.values() for name in renames.values()}
+        for (bone, old, _), temp in zip(changes, temporary):
+            if old in occupied:
+                bone.name = temp
+        for bone, _, target in changes:
+            bone.name = target
+            if bone.name != target:
+                raise RuntimeError("Could not assign the exact name " + target)
+    except (RuntimeError, TypeError):
+        changed = [(bone, old, temp) for (bone, old, _), temp in zip(changes, temporary) if bone.name != old]
+        for bone, _, temp in changed:
+            bone.name = temp
+        for bone, old, _ in changed:
+            bone.name = old
+        raise
+    return len(changes)
+
+
 class ARMATURE_OT_batch_rename_hierarchy(Operator):
     bl_idname = "armature.batch_rename_hierarchy"
     bl_label = "Batch Rename Bones"
@@ -78,89 +214,18 @@ class ARMATURE_OT_batch_rename_hierarchy(Operator):
             layout.label(text=self.bone_name(1), icon='BONE_DATA')
 
     def execute(self, context):
-        from collections import defaultdict
-        from uuid import uuid4
-
         if not self.base_name.strip():
             self.report({'ERROR'}, "Enter a base name")
             return {'CANCELLED'}
-        moves = defaultdict(dict)
-        changes = []
-        for i, (arm, bone) in enumerate(_selected_bones_dfs(context), 1):
-            name = self.bone_name(i)
-            if not arm.is_editable or bone.is_property_readonly("name"):
-                self.report({'ERROR'}, "Bone is read-only: " + bone.name)
-                return {'CANCELLED'}
-            if len(name.encode("utf8")) >= 64:
-                self.report({'ERROR'}, "Bone names including suffixes must fit in 63 UTF-8 bytes")
-                return {'CANCELLED'}
-            if name != bone.name:
-                moves[arm][bone.name] = name
-                changes.append((bone, bone.name, name))
-        if not changes:
-            return {'CANCELLED'}
-
-        # Reserve names before modifying any rig. The native rename setter propagates names
-        # to actions, constraints, parenting and deform groups, and auto-suffixes collisions.
-        reserved = set()
-        for arm, renames in moves.items():
-            bones = arm.edit_bones if context.mode == 'EDIT_ARMATURE' else arm.bones
-            reserved.update(bones.keys())
-            for target in renames.values():
-                if target in bones and target not in renames:
-                    self.report({'ERROR'}, f"{arm.name}: bone already named {target}")
-                    return {'CANCELLED'}
-
-        # Linked mesh instances can have modifiers targeting different armatures but
-        # share one group list. Check the combined mapping for that data-block.
-        owners = {}
-        for obj in bpy.data.objects:
-            if not obj.vertex_groups:
-                continue
-            rigs = {mod.object.data for mod in obj.modifiers
-                    if mod.type in {'ARMATURE', 'GREASE_PENCIL_ARMATURE'} and mod.object}
-            if obj.parent_type == 'ARMATURE' and obj.parent and obj.parent.type == 'ARMATURE':
-                rigs.add(obj.parent.data)
-            for arm in rigs & moves.keys():
-                groups = set(obj.vertex_groups.keys())
-                reserved.update(groups)
-                for old, target in moves[arm].items():
-                    if target in groups and target not in moves[arm]:
-                        self.report({'ERROR'}, f"{obj.name}: vertex group already named {target}")
-                        return {'CANCELLED'}
-                    if old in groups:
-                        key = (obj.data, old)
-                        if key in owners and owners[key] != target:
-                            self.report({'ERROR'}, f"{obj.name}: shared vertex group {old} has conflicting targets")
-                            return {'CANCELLED'}
-                        owners[key] = target
-
-        temporary = []
-        for _ in changes:
-            name = uuid4().hex
-            while name in reserved:
-                name = uuid4().hex
-            reserved.add(name)
-            temporary.append(name)
+        requests = ((bone, self.bone_name(i)) for i, (_, bone) in enumerate(_selected_bones_dfs(context), 1))
         try:
-            # Free names that are needed by other selected bones (including swaps).
-            occupied = {name for renames in moves.values() for name in renames.values()}
-            for (bone, old, _), temp in zip(changes, temporary):
-                if old in occupied:
-                    bone.name = temp
-            for bone, _, target in changes:
-                bone.name = target
-                if bone.name != target:
-                    raise RuntimeError("Could not assign the exact name " + target)
-        except (RuntimeError, TypeError) as exc:
-            changed = [(bone, old, temp) for (bone, old, _), temp in zip(changes, temporary) if bone.name != old]
-            for bone, _, temp in changed:
-                bone.name = temp
-            for bone, old, _ in changed:
-                bone.name = old
+            count = batch_rename_bones(requests, auto_number=False)
+        except (ValueError, RuntimeError, TypeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Renamed {len(changes)} bones")
+        if not count:
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Renamed {count} bones")
         return {'FINISHED'}
 
 

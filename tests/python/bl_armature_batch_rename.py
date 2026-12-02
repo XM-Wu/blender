@@ -3,11 +3,20 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import bpy
+from bl_operators import skin_layers
 
 
 def select_edit(arm, names):
     for bone in arm.edit_bones:
         bone.select = bone.select_head = bone.select_tail = bone.name in names
+
+
+def general_rename(name):
+    from bl_operators.wm import BatchRenameAction
+    action = {prop.identifier: prop.default_flag if prop.type == 'ENUM' and prop.is_enum_flag else prop.default
+              for prop in BatchRenameAction.bl_rna.properties if not prop.is_readonly}
+    action.update(type='SET', set_method='NEW', set_name=name)
+    return bpy.ops.wm.batch_rename(data_type='BONE', actions=[action])
 
 
 def test_armature():
@@ -31,6 +40,13 @@ def test_armature():
     group = mesh.vertex_groups.new(name="Branch")
     group.add([0], 0.75, 'REPLACE')
     group.skin_channel = 187
+    # Layer masks and influences are keyed by stable channels rather than joint names.
+    skin_layers.initialize(mesh, mesh.modifiers["Deform"])
+    mesh["_skin_source"] = mesh.skin_layers.prefix
+    skin_layers.composite(mesh)
+    base_attr = skin_layers.layer_key(mesh.skin_layers, mesh.skin_layers.layers[0]) + "_187"
+    final_attr = mesh.skin_layers.prefix + "_r187"
+    assert mesh.data.attributes[base_attr].data[0].value == .75
     # The same armature data may have several objects, each with its own dynamic setup.
     instance = bpy.data.objects.new("Shared pose", arm)
     bpy.context.collection.objects.link(instance)
@@ -74,6 +90,9 @@ def test_armature():
     assert bpy.ops.armature.batch_rename_hierarchy(base_name="Limb", side='NONE') == {'FINISHED'}
     assert constraint.subtarget == "Limb_002"
     assert mesh.vertex_groups["Limb_003"].weight(0) == 0.75
+    skin_layers.composite(mesh)
+    assert mesh.vertex_groups["Limb_003"] in skin_layers.channels(mesh)
+    assert mesh.data.attributes[final_attr].data[0].value == .75
     transform = rig.pose.bones["Untouched"].constraints[0]
     assert (transform.subtarget, transform.space_subtarget) == ("Limb_002", "Limb_003")
     assert instance.xbone_dynamics.chains[0].tip == "Limb_003"
@@ -119,6 +138,109 @@ def test_xbone():
     assert "Only_001_R" in arm.edit_bones and "Finger_001_L" in arm.edit_bones
 
 
+def test_shared_weight_conflict():
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.armature_add()
+    other = bpy.context.object
+    bpy.ops.object.armature_add()
+    rig = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.object
+    obj.modifiers.new("Deform", 'ARMATURE').object = rig
+    group = obj.vertex_groups.new(name="Bone")
+    group.add([0], .625, 'REPLACE')
+    duplicate = obj.copy()
+    bpy.context.collection.objects.link(duplicate)
+    duplicate.modifiers[0].object = other
+    bpy.context.view_layer.objects.active = rig
+    rig.select_set(True)
+    bpy.ops.object.mode_set(mode='POSE')
+    rig.pose.bones[0].select = True
+    for command in (lambda: bpy.ops.armature.batch_rename_hierarchy(base_name="Unsafe"),
+                    lambda: general_rename("Unsafe")):
+        try:
+            command()
+        except RuntimeError as exc:
+            assert "conflicting targets" in str(exc)
+        else:
+            raise AssertionError("A shared weight cannot independently follow two rigs")
+    assert rig.pose.bones[0].name == other.pose.bones[0].name == group.name == "Bone"
+    assert group.weight(0) == .625
+
+    # Different source bones can independently resolve to the same name on their rigs.
+    # A shared mesh cannot merge their channels, or start feeding the previously unweighted rig.
+    bpy.ops.object.mode_set(mode='OBJECT')
+    rig.data.bones[0].name = "SourceA"
+    other.data.bones[0].name = "SourceB"
+    second = obj.vertex_groups.new(name="SourceB")
+    second.add([0], .375, 'REPLACE')
+    bpy.ops.object.select_all(action='DESELECT')
+    for owner in (rig, other):
+        owner.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.armature.select_all(action='SELECT')
+    for two_groups in (True, False):
+        if not two_groups:
+            obj.vertex_groups.remove(second)
+        try:
+            general_rename("Common")
+        except RuntimeError as exc:
+            assert "vertex group" in str(exc)
+        else:
+            raise AssertionError("Independent rigs must preserve each group's bone identity")
+        assert rig.data.edit_bones[0].name == "SourceA" and other.data.edit_bones[0].name == "SourceB"
+        assert group.name == "SourceA" and group.weight(0) == .625
+
+
+def test_general_batch_autonumber():
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.mesh.primitive_cube_add()
+    mesh = bpy.context.object
+    bpy.ops.object.armature_add(enter_editmode=True)
+    rig = bpy.context.object
+    arm = rig.data
+    arm.edit_bones.active.name = "Joint.007"
+    for index, name in enumerate(("First", "Second"), 1):
+        b = arm.edit_bones.new(name)
+        b.head, b.tail = (index, 0, 0), (index, 1, 0)
+        mesh.vertex_groups.new(name=name).add([0], index * .25, 'REPLACE')
+    mesh.modifiers.new("Deform", 'ARMATURE').object = rig
+    cfg = rig.xbone_dynamics.chains.add()
+    cfg.root, cfg.tip = "First", "Second"
+    select_edit(arm, {"First", "Second"})
+    blocker = mesh.vertex_groups.new(name="Joint.009")
+    # The second resolved name would steal an unrelated group. Neither bone may change.
+    try:
+        general_rename("Joint.007")
+    except RuntimeError as exc:
+        assert "vertex group already named Joint.009" in str(exc)
+    else:
+        raise AssertionError("A generated suffix must be checked before any renames")
+    assert (cfg.root, cfg.tip) == ("First", "Second")
+    assert list(arm.edit_bones.keys()) == ["Joint.007", "First", "Second"]
+    mesh.vertex_groups.remove(blocker)
+    assert general_rename("Joint.007") == {'FINISHED'}
+    assert (cfg.root, cfg.tip) == ("Joint.008", "Joint.009")
+    assert mesh.vertex_groups[cfg.root].weight(0) == .25
+    assert mesh.vertex_groups[cfg.tip].weight(0) == .5
+    # Compare the generic operator to the native RNA setter for dot-only suffixes,
+    # numeric base names and truncated multibyte names.
+    for requested in (".007", "007", "权重骨" * 8):
+        blocker = arm.edit_bones.new(requested)
+        select_edit(arm, {cfg.root, cfg.tip})
+        selected = list(bpy.context.selected_editable_bones)
+        original = [bone.name for bone in selected]
+        for bone in selected:
+            bone.name = requested
+        expected = [bone.name for bone in selected]
+        for bone, name in zip(selected, original):
+            bone.name = name
+        assert general_rename(requested) == {'FINISHED'}
+        assert [bone.name for bone in selected] == expected
+        arm.edit_bones.remove(blocker)
+
+
 def test_multiple_armatures():
     bpy.ops.object.mode_set(mode='OBJECT')
     rigs = []
@@ -139,5 +261,7 @@ def test_multiple_armatures():
 if __name__ == "__main__":
     test_armature()
     test_xbone()
+    test_shared_weight_conflict()
+    test_general_batch_autonumber()
     test_multiple_armatures()
-    print("PASS hierarchy rename, skin references and XBone dynamics names on shared armatures")
+    print("PASS hierarchy rename, native and layered skin weights, shared rigs and dynamics")

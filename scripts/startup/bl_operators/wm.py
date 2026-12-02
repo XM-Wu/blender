@@ -3420,7 +3420,13 @@ class WM_OT_batch_rename(Operator):
     def execute(self, context):
         import re
 
-        seq, attr, descr = self._data
+        if self.data_type == 'BONE' and not hasattr(self, "_data"):
+            data = self._data_from_context(context, 'BONE', self.data_source == 'SELECT')
+            if data is None:
+                return {'CANCELLED'}
+        else:
+            data = self._data
+        seq, attr, descr = data
 
         actions = self.actions
 
@@ -3440,15 +3446,23 @@ class WM_OT_batch_rename(Operator):
                         self.report({'ERROR'}, rpt_("Invalid regular expression (replace): {:s}").format(str(ex)))
                         return {'CANCELLED'}
 
-        total_len = 0
-        change_len = 0
-        for item in seq:
-            name_src = getattr(item, attr)
-            name_dst = self._apply_actions(actions, name_src)
-            if name_src != name_dst:
-                setattr(item, attr, name_dst)
-                change_len += 1
-            total_len += 1
+        total_len = len(seq)
+        if self.data_type == 'BONE':
+            from .anim import batch_rename_bones
+            requests = ((bone, self._apply_actions(actions, bone.name)) for bone in seq)
+            try:
+                change_len = batch_rename_bones(requests, auto_number=True)
+            except (ValueError, RuntimeError, TypeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+        else:
+            change_len = 0
+            for item in seq:
+                name_src = getattr(item, attr)
+                name_dst = self._apply_actions(actions, name_src)
+                if name_src != name_dst:
+                    setattr(item, attr, name_dst)
+                    change_len += 1
 
         self.report({'INFO'}, rpt_("Renamed {:d} of {:d} {:s}").format(change_len, total_len, descr))
 

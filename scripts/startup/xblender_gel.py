@@ -917,8 +917,11 @@ class Simulation:
                 positions[fixed] = gel.x[:len(positions)][fixed]
                 if self.skin_previous is not None:
                     self.skin_previous[fixed] = positions[fixed]
-            delta[self.region.output_ids] = self.region.display_offsets(positions - self.world)
+            ids = self.region.output_ids
+            local = np.asarray(matrix.to_3x3().inverted()).T
+            offsets = self.region.display_offsets(positions - self.world)
             if retention and self.region.shells:
+                delta[ids] = offsets
                 def project(previous, points, mobile):
                     fixed = points[~mobile].copy()
                     project_skin_contacts(points, current, radius, floor, incline)
@@ -926,7 +929,8 @@ class Simulation:
                         self.contacts.project(previous, points, None, mobile, 1., 1., seconds, cfg.friction)
                     points[~mobile] = fixed
                 self.region.retain_shells(self.shell_rest, delta, retention, project)
-            delta = (delta / meters) @ np.asarray(matrix.to_3x3().inverted()).T
+                return (delta / meters) @ local
+            delta[ids] = (offsets / meters) @ local
             return delta
         if self.after_skin:
             if self.skin_pins:
@@ -1099,7 +1103,7 @@ def install_cache(obj, start, samples):
         discard_cache(old, old_cache)
 
 
-def live_group(group, points, count, *, offsets=False):
+def live_group(group, points, count, *, offsets=False, first_index=0):
     """Replace positions in the viewport only, after any baked displacements."""
     for io in ('INPUT', 'OUTPUT'):
         group.interface.new_socket(name="Geometry", in_out=io, socket_type='NodeSocketGeometry')
@@ -1111,7 +1115,16 @@ def live_group(group, points, count, *, offsets=False):
     sample.data_type = 'FLOAT_VECTOR'
     link(info.outputs['Geometry'], sample.inputs['Geometry'])
     link(nodes.new('GeometryNodeInputPosition').outputs[0], sample.inputs['Value'])
-    link(nodes.new('GeometryNodeInputIndex').outputs[0], sample.inputs['Index'])
+    index = nodes.new('GeometryNodeInputIndex').outputs[0]
+    if first_index:
+        subtract = nodes.new('FunctionNodeIntegerMath')
+        subtract.operation = 'SUBTRACT'
+        link(index, subtract.inputs[0])
+        subtract.inputs[1].default_value = first_index
+        index = subtract.outputs[0]
+    # Outside a regional sample buffer, Sample Index returns a zero offset.
+    sample.clamp = False
+    link(index, sample.inputs['Index'])
     size = nodes.new('GeometryNodeAttributeDomainSize')
     link(src.outputs[0], size.inputs['Geometry'])
     match = nodes.new('ShaderNodeMath')
@@ -1128,18 +1141,24 @@ def live_group(group, points, count, *, offsets=False):
 class LiveGel:
     STEP = 1 / 60
 
-    def __init__(self, context, obj):
+    def __init__(self, context, obj, *, compact_region=True):
         self.obj, self.layer = obj, context.view_layer
         self.source_obj = simulation_input(context, obj)
         self.sim = Simulation(context, obj, obj.volumetric_gel, self.source_obj)
         self.binding = self.signature()
         self.grip = None
         count = len(self.sim.source)
+        self.preview_slice = slice(0, count)
+        if compact_region and self.sim.region and not self.sim.region.shells:
+            ids = self.sim.region.output_ids
+            self.preview_slice = slice(int(ids[0]), int(ids[-1]) + 1)
+        initial = self.sim.preview_base[self.preview_slice]
+        self.last_published = None
         mesh = bpy.data.meshes.new("Soft Body Preview Positions")
         self.points = self.group = None
         try:
-            mesh.vertices.add(count)
-            mesh.vertices.foreach_set("co", np.asarray(self.sim.preview_base, dtype=np.float32).ravel())
+            mesh.vertices.add(len(initial))
+            mesh.vertices.foreach_set("co", np.asarray(initial, dtype=np.float32).ravel())
             mesh.update()
             self.points = bpy.data.objects.new("Soft Body Preview Positions", mesh)
             self.points[LIVE_TAG] = True
@@ -1147,7 +1166,8 @@ class LiveGel:
             # Unlinked: the Geometry Nodes dependency evaluates these private positions.
             self.group = bpy.data.node_groups.new("Live Volumetric Soft Body", 'GeometryNodeTree')
             self.group[LIVE_TAG] = True
-            live_group(self.group, self.points, count, offsets=self.sim.after_skin)
+            live_group(self.group, self.points, count, offsets=self.sim.after_skin,
+                       first_index=self.preview_slice.start)
             baked = cache_modifier(obj)
             slot = region_slot(obj, include_cache=True) if self.sim.after_skin else 0
             if baked and baked.show_viewport:
@@ -1199,7 +1219,7 @@ class LiveGel:
                 self.mod.node_group != self.group or not self.obj.volumetric_gel.enabled):
             raise ValueError("Soft body preview setup changed")
 
-    def step(self, context, seconds):
+    def step(self, context, seconds, *, defer_output=False):
         self.check_setup(context)
         sim = self.sim
         if not self.obj.volumetric_gel.use_grab:
@@ -1221,18 +1241,26 @@ class LiveGel:
             self.handle += motion * min(1., 4 * extent * seconds / max(np.linalg.norm(motion), 1e-12))
             spring = ids, offsets + self.handle, weights
         with np.errstate(over='raise', invalid='raise', divide='raise'):
-            positions = sim.preview_base + sim.step(context, seconds, spring, interactive=True)
-        self.publish(positions)
+            positions = sim.step(context, seconds, spring, interactive=True)
+            if not sim.after_skin:
+                positions += sim.preview_base
+        self.publish(positions, defer_output=defer_output)
 
-    def publish(self, positions):
+    def publish(self, positions, *, defer_output=False):
+        sample = np.array(positions[self.preview_slice], dtype=np.float32, order='C', copy=True)
+        if self.last_published is not None and np.array_equal(self.last_published, sample):
+            if not defer_output:
+                self.layer.update()
+            return
         mesh = self.points.data
-        mesh.vertices.foreach_set("co", np.ascontiguousarray(positions, dtype=np.float32).ravel())
-        publish_sample(mesh, self.layer)
+        mesh.vertices.foreach_set("co", sample.ravel())
+        publish_sample(mesh, self.layer, evaluate=not defer_output)
+        self.last_published = sample
 
     def tick(self):
         _, steps, delay = self.clock.poll()
         if steps:
-            self.step(bpy.context, steps * self.STEP)
+            self.step(bpy.context, steps * self.STEP, defer_output=not bpy.app.background)
         return delay
 
 
@@ -1254,7 +1282,8 @@ class TimelineGel(LiveGel):
         self.first = scene.frame_start - obj.volumetric_gel.settle_frames
         try:
             scene.frame_set(self.first)
-            super().__init__(context, obj)
+            # A rewind can rebuild the simulation at a different pose and patch.
+            super().__init__(context, obj, compact_region=False)
         finally:
             scene.frame_set(frame, subframe=sub)
         self.sample_index = 0

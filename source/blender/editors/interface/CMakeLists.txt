@@ -99,6 +99,7 @@ set(SRC
   templates/interface_template_shader_fx.cc
   templates/interface_template_status.cc
   templates/interface_template_strip_modifiers.cc
+  templates/interface_template_xbone_dynamics_tree.cc
   templates/interface_templates.cc
   interface_undo.cc
   interface_utils.cc

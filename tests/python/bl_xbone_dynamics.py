@@ -1058,6 +1058,57 @@ def verify_dynamics_groups():
     print("PASS: selected roots, nested groups, live inheritance, batch overrides and group round trip")
 
 
+def verify_chain_tree_assignment():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add()
+    rig = bpy.context.object
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    # Old files store group membership, the two indices and no active row type.
+    for root in ("Left", "Right"):
+        chain = cfg.chains.add()
+        chain.root, chain.tip = root, root + "Tip"
+    dynamics.new_group(cfg)
+    dynamics.new_group(cfg)
+    first, second = cfg.groups
+    first.damping, second.damping = 8, 4
+    chain = cfg.chains[1]
+    chain.group_id, chain.overrides, chain.damping = first.name, {'damping'}, 19
+    chain.terminal_joints.add().bone = "RightEnd"
+    cfg.chain_index = 1
+    cfg.property_unset("active_item_type")
+    assert cfg.active_item_type == 'CHAIN' and dynamics.current_chain(bpy.context) == chain
+
+    cfg.group_index = 1
+    assert dynamics.selected_group(cfg) == second and dynamics.current_chain(bpy.context) is None
+    assert not dynamics.XBD_PT_joint_overrides.poll(bpy.context)
+    second.expanded = False
+    cfg.chain_index = 0
+    assert cfg.active_item_type == 'CHAIN' and dynamics.current_chain(bpy.context) == cfg.chains[0]
+
+    edit = bpy.ops.xbone.dynamics_edit
+    assert edit(action='ASSIGN_GROUP', index=-1, group_id=second.name) == {'CANCELLED'}
+    assert edit(action='ASSIGN_GROUP', index=1, group_id="missing") == {'CANCELLED'}
+    assert edit(action='ASSIGN_GROUP', index=1, group_id=first.name) == {'CANCELLED'}
+    assert chain.group_id == first.name and chain.overrides == {'damping'}
+    # Dragging an unselected chain affects the payload, irrespective of the active row.
+    assert edit(action='ASSIGN_GROUP', index=1, group_id=second.name) == {'FINISHED'}
+    assert cfg.active_item_type == 'CHAIN' and cfg.chain_index == 1 and second.expanded
+    assert chain.group_id == second.name and not chain.overrides and not cfg.chains[0].group_id
+    assert (chain.root, chain.tip, chain.terminal_joints[0].bone) == ("Right", "RightTip", "RightEnd")
+    second.damping = 13
+    assert dynamics.inherited_values(chain, [0])[0][2] == 13
+
+    # Unparenting keeps both local overrides and the effective inherited settings.
+    assert bpy.ops.xbone.dynamics_chain_override(parameter='radius') == {'FINISHED'}
+    chain.radius = .125
+    assert edit(action='ASSIGN_GROUP', index=1, group_id="") == {'FINISHED'}
+    second.damping = 21
+    assert not chain.group_id and not chain.overrides
+    assert dynamics.inherited_values(chain, [0])[0][2:] == (13, chain.root_angle, .125)
+    print("PASS: chain tree selection, reassignment, live group parameters and detaching")
+
+
 def verify_scene_and_capsule_collision():
     import numpy as np
     from _xblender_mesh_collision import MeshContact
@@ -1337,6 +1388,7 @@ if __name__ == "__main__":
             verify_subtree()
             verify_nested_chains()
             verify_dynamics_groups()
+            verify_chain_tree_assignment()
             verify_scene_and_capsule_collision()
             verify_isolated_fk_publication()
             verify_lateral_constraints()

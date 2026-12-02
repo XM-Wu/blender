@@ -18,6 +18,7 @@
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 #include "UI_skin_layer_tree.hh"
+#include "UI_xbone_dynamics_tree.hh"
 
 #include "rna_internal.hh"
 
@@ -2768,6 +2769,12 @@ void RNA_api_ui_layout(StructRNA *srna)
   func = RNA_def_function(srna, "template_skin_layer_tree", "template_skin_layer_tree");
   RNA_def_function_ui_description(func, "Draggable tree of skin weight layers");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+
+  func = RNA_def_function(srna, "template_xbone_dynamics_tree", "template_xbone_dynamics_tree");
+  RNA_def_function_ui_description(func, "Show XBone dynamics groups and their bone chains");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  parm = RNA_def_pointer(func, "settings", "PropertyGroup", "", "XBone dynamics settings");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
 
   func = RNA_def_function(
       srna, "template_project_asset_libraries_tree", "template_project_asset_libraries_tree");

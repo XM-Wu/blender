@@ -101,6 +101,7 @@ def redraw_colliders(_self, _context):
 class XBD_ChainGroup(_ChainParameters, bpy.types.PropertyGroup):
     # 'name' is a stable collection key, independent of the editable display name.
     label: StringProperty(name="Group Name")
+    expanded: BoolProperty(name="Show Chains", default=True, options=set())
     lateral_mode: EnumProperty(name="Horizontal Connections", items=(
         ('NONE', "Off", "Simulate the chains independently"),
         ('AUTO', "Automatic Neighbors", "Connect nearby strands using their rest positions"),
@@ -138,16 +139,26 @@ class XBD_Collider(bpy.types.PropertyGroup):
                           update=redraw_colliders)
 
 
+def select_group(settings, _context):
+    settings.active_item_type = 'GROUP'
+
+
+def select_chain(settings, _context):
+    settings.active_item_type = 'CHAIN'
+
+
 class XBD_Settings(bpy.types.PropertyGroup):
     enabled: BoolProperty(default=False)
     chains: CollectionProperty(type=XBD_Chain)
     groups: CollectionProperty(type=XBD_ChainGroup)
-    group_index: IntProperty(min=0, options=set())
+    active_item_type: EnumProperty(items=(('CHAIN', "Bone Chain", "", 0), ('GROUP', "Group", "", 1)),
+                                   default='CHAIN', options={'HIDDEN'})
+    group_index: IntProperty(min=0, options=set(), update=select_group)
     colliders: CollectionProperty(type=XBD_Collider)
     use_scene_collision: BoolProperty(name="Scene Collision Meshes", default=True)
     show_bone_colliders: BoolProperty(name="Show Bone Colliders", default=True, update=redraw_colliders)
     show_colliders: BoolProperty(name="Show Attached Colliders", default=True, update=redraw_colliders)
-    chain_index: IntProperty(min=0, options=set())
+    chain_index: IntProperty(min=0, options=set(), update=select_chain)
     collider_index: IntProperty(min=0, options=set())
     gravity: FloatProperty(name="Gravity Strength", default=9.81, min=0, max=100)
 
@@ -162,6 +173,21 @@ def active_group(cfg):
 
 def chain_group(chain):
     return chain.id_data.xbone_dynamics.groups.get(chain.group_id) if chain.group_id else None
+
+
+def selected_item_type(cfg):
+    # Older files have both indices but no row type. Prefer their active chain when available.
+    if not cfg.chains:
+        return 'GROUP' if cfg.groups else 'CHAIN'
+    return cfg.active_item_type if cfg.groups else 'CHAIN'
+
+
+def selected_group(cfg):
+    if selected_item_type(cfg) == 'GROUP':
+        return active_group(cfg)
+    if cfg.chain_index < len(cfg.chains):
+        return chain_group(cfg.chains[cfg.chain_index])
+    return None
 
 
 def parameter_owner(chain, field):
@@ -198,6 +224,17 @@ def detach_chain(chain):
                 copy_parameter(group, chain, field)
     chain.group_id = ""
     chain.overrides = set()
+
+
+def assign_chain_group(chain, group):
+    if group is None:
+        if chain.group_id:
+            detach_chain(chain)
+    else:
+        group.expanded = True
+        if chain.group_id != group.name:
+            chain.group_id = group.name
+            chain.overrides = set()
 
 
 def new_group(cfg, source=None):
@@ -245,7 +282,7 @@ def add_selected_roots(rig, roots, *, ensure_group):
         return 0
     active = bones.active
     primary = active if active and active in valid else valid[0]
-    group = active_group(cfg)
+    group = selected_group(cfg)
     if not group and ensure_group:
         source = cfg.chains[by_root[primary.name]] if primary.name in by_root else None
         group = new_group(cfg, source)
@@ -262,7 +299,7 @@ def add_selected_roots(rig, roots, *, ensure_group):
                 tip = tip.children[0]
             chain.tip = tip.name
         if group:
-            cfg.chains[index].group_id = group.name
+            assign_chain_group(cfg.chains[index], group)
         by_root[bone.name] = index
     cfg.chain_index = by_root[primary.name]
     return len(valid)
@@ -1362,6 +1399,16 @@ def after_undo(*_):
         return
 
 
+def adjacent_chain_index(cfg, direction):
+    index = cfg.chain_index
+    if index >= len(cfg.chains):
+        return None
+    group = chain_group(cfg.chains[index])
+    end = len(cfg.chains) if direction > 0 else -1
+    return next((i for i in range(index + direction, end, direction)
+                 if chain_group(cfg.chains[i]) == group), None)
+
+
 class XBD_OT_edit(bpy.types.Operator):
     bl_idname = "xbone.dynamics_edit"
     bl_label = "Edit XBone Dynamics"
@@ -1375,8 +1422,10 @@ class XBD_OT_edit(bpy.types.Operator):
         ('TERMINAL', "Add Terminal Joint", ""), ('REMOVE_TERMINAL', "Remove Terminal Joint", ""),
         ('COLLIDER', "Add Capsule from Active Joint", ""), ('REMOVE_COLLIDER', "Remove Collider", ""),
         ('AUTO_HEIGHT', "Follow Joint Distance", ""),
+        ('ASSIGN_GROUP', "Move Chain to Group", ""),
     ])
     index: IntProperty()
+    group_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
@@ -1405,10 +1454,11 @@ class XBD_OT_edit(bpy.types.Operator):
                 if not count and self.action != 'ENABLE':
                     return {'CANCELLED'}
             else:
+                group = selected_group(cfg)
                 chain = cfg.chains.add()
                 chain.all_descendants = True
-                group = active_group(cfg)
-                chain.group_id = group.name if group else ""
+                if group:
+                    assign_chain_group(chain, group)
                 cfg.chain_index = len(cfg.chains) - 1
                 bone = rig.data.bones.active
                 if bone:
@@ -1430,6 +1480,17 @@ class XBD_OT_edit(bpy.types.Operator):
             if tree and not tree.users and tree.is_editable and tree.get(PROFILE_TAG):
                 bpy.data.node_groups.remove(tree)
             cfg.group_index = max(0, min(self.index, len(cfg.groups) - 1))
+        elif self.action == 'ASSIGN_GROUP':
+            if not 0 <= self.index < len(cfg.chains):
+                return {'CANCELLED'}
+            group = cfg.groups.get(self.group_id) if self.group_id else None
+            chain = cfg.chains[self.index]
+            if (self.group_id and group is None) or chain.group_id == self.group_id:
+                return {'CANCELLED'}
+            assign_chain_group(chain, group)
+            if group:
+                cfg.group_index = cfg.groups.find(self.group_id)
+            cfg.chain_index = self.index
         elif self.action == 'DETACH':
             chain = current_chain(context)
             if not chain or not chain.group_id:
@@ -1470,19 +1531,32 @@ class XBD_OT_edit(bpy.types.Operator):
             cfg.collider_index = len(cfg.colliders) - 1
         elif self.action in {'CHAIN_UP', 'CHAIN_DOWN'}:
             i = cfg.chain_index
-            j = i + (-1 if self.action == 'CHAIN_UP' else 1)
-            if not (0 <= i < len(cfg.chains) and 0 <= j < len(cfg.chains)):
+            j = adjacent_chain_index(cfg, -1 if self.action == 'CHAIN_UP' else 1)
+            if current_chain(context) is None or j is None:
                 return {'CANCELLED'}
             cfg.chains.move(i, j)
             cfg.chain_index = j
         elif self.action == 'REMOVE_CHAIN':
             if not 0 <= self.index < len(cfg.chains):
                 return {'CANCELLED'}
-            curves = cfg.chains[self.index].depth_curves
+            chain = cfg.chains[self.index]
+            group = chain_group(chain)
+            curves = chain.depth_curves
+            # Stay among the visible siblings, or select their group when its last child goes.
+            neighbor = None
+            if cfg.chain_index == self.index:
+                neighbor = adjacent_chain_index(cfg, 1)
+                if neighbor is None:
+                    neighbor = adjacent_chain_index(cfg, -1)
             cfg.chains.remove(self.index)
             if curves and curves.is_editable and not curves.users and curves.get(PROFILE_TAG):
                 bpy.data.node_groups.remove(curves)
-            cfg.chain_index = max(0, min(self.index, len(cfg.chains) - 1))
+            if neighbor is not None:
+                cfg.chain_index = neighbor - (neighbor > self.index)
+            elif group:
+                cfg.group_index = cfg.groups.find(group.name)
+            else:
+                cfg.chain_index = max(0, min(self.index, len(cfg.chains) - 1))
         elif self.action == 'REMOVE_COLLIDER':
             if not 0 <= self.index < len(cfg.colliders):
                 return {'CANCELLED'}
@@ -1760,19 +1834,13 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         layout.prop(rig.xbone_dynamics, "gravity")
 
 
-class XBD_UL_chains(bpy.types.UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        label = item.root if item.all_descendants else " → ".join(n for n in (item.root, item.tip) if n)
-        layout.label(text=label or iface_("Chain {index}").format(index=index + 1),
-                     icon='BONE_DATA', translate=False)
-        group = chain_group(item)
-        if group:
-            layout.label(text=group.label, translate=False)
+class XBD_MT_add(bpy.types.Menu):
+    bl_label = "Add"
 
-
-class XBD_UL_groups(bpy.types.UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        layout.prop(item, "label", text="", emboss=False, icon='GROUP_BONE')
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("xbone.dynamics_edit", text="Add Bone Chain", icon='BONE_DATA').action = 'CHAIN'
+        layout.operator("xbone.dynamics_edit", text="New Dynamics Group", icon='GROUP_BONE').action = 'GROUP'
 
 
 class XBD_UL_colliders(bpy.types.UIList):
@@ -1780,26 +1848,6 @@ class XBD_UL_colliders(bpy.types.UIList):
         label = item.bone or iface_("Collider {index}").format(index=index + 1)
         layout.label(text=label, icon='MESH_UVSPHERE' if item.shape == 'SPHERE' else 'MESH_CAPSULE',
                      translate=False)
-
-
-def dynamics_list(layout, cfg, prop, index_prop, list_type, add, remove):
-    items = getattr(cfg, prop)
-    index = getattr(cfg, index_prop)
-    row = layout.row()
-    row.template_list(list_type, "", cfg, prop, cfg, index_prop, rows=2)
-    buttons = row.column(align=True)
-    buttons.operator("xbone.dynamics_edit", text="", icon='ADD').action = add
-    sub = buttons.row(align=True)
-    sub.enabled = index < len(items)
-    op = sub.operator("xbone.dynamics_edit", text="", icon='REMOVE')
-    op.action, op.index = remove, index
-    if prop == 'chains':
-        for action, icon, valid in (('CHAIN_UP', 'TRIA_UP', index > 0),
-                                    ('CHAIN_DOWN', 'TRIA_DOWN', index + 1 < len(items))):
-            sub = buttons.row(align=True)
-            sub.enabled = valid
-            sub.operator("xbone.dynamics_edit", text="", icon=icon).action = action
-    return items[index] if index < len(items) else None
 
 
 def draw_parameters(layout, owner, group=None):
@@ -1827,47 +1875,55 @@ def draw_parameters(layout, owner, group=None):
             row.prop(target, field)
 
 
-class XBD_PT_groups(DynamicsPanel, bpy.types.Panel):
-    bl_idname = "PHYSICS_PT_xbone_dynamics_groups"
-    bl_label = "Dynamics Groups"
-    bl_parent_id = "PHYSICS_PT_xbone_dynamics"
-
-    def draw(self, context):
-        layout = self.layout
-        cfg = context.object.xbone_dynamics
-        group = dynamics_list(layout, cfg, "groups", "group_index", "XBD_UL_groups", 'GROUP', 'REMOVE_GROUP')
-        row = layout.row()
-        row.enabled = context.object.mode in {'POSE', 'EDIT'}
-        row.operator("xbone.dynamics_edit", text="Add Selected Roots to Group", icon='ADD').action = 'ADD_ROOTS'
-        if group is None:
-            return
-        layout.operator_menu_enum("xbone.dynamics_chain_preset", "preset", text="Group Presets",
-                                  icon='PRESET').for_group = True
-        layout.use_property_split = True
-        layout.prop(group, "lateral_mode")
-        if group.lateral_mode != 'NONE':
-            layout.prop(group, "lateral_stiffness")
-            layout.prop(group, "show_lateral")
-        draw_parameters(layout, group)
-        header, body = layout.panel("xbone_group_depth_curves", default_closed=True)
-        header.label(text="Depth Curves")
-        if body:
-            draw_depth_curves(body, group, for_group=True)
+def draw_group_settings(layout, context, group):
+    row = layout.row()
+    row.enabled = context.object.mode in {'POSE', 'EDIT'}
+    row.operator("xbone.dynamics_edit", text="Add Selected Roots to Group", icon='ADD').action = 'ADD_ROOTS'
+    layout.operator_menu_enum("xbone.dynamics_chain_preset", "preset", text="Group Presets",
+                              icon='PRESET').for_group = True
+    layout.use_property_split = True
+    layout.prop(group, "label")
+    layout.prop(group, "lateral_mode")
+    if group.lateral_mode != 'NONE':
+        layout.prop(group, "lateral_stiffness")
+    draw_parameters(layout, group)
+    header, body = layout.panel("xbone_group_depth_curves", default_closed=True)
+    header.label(text="Depth Curves")
+    if body:
+        draw_depth_curves(body, group, for_group=True)
 
 
 class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
     bl_idname = "PHYSICS_PT_xbone_chains"
-    bl_label = "Bone Chains"
+    bl_label = "Groups and Bone Chains"
     bl_parent_id = "PHYSICS_PT_xbone_dynamics"
 
     def draw(self, context):
         layout = self.layout
         rig = context.object
-        chain = dynamics_list(layout, rig.xbone_dynamics, "chains", "chain_index",
-                              "XBD_UL_chains", 'CHAIN', 'REMOVE_CHAIN')
+        cfg = rig.xbone_dynamics
+        row = layout.row()
+        row.template_xbone_dynamics_tree(cfg)
+        buttons = row.column(align=True)
+        buttons.menu("XBD_MT_add", text="", icon='ADD')
+        is_group = selected_item_type(cfg) == 'GROUP'
+        group = active_group(cfg) if is_group else None
+        chain = current_chain(context)
+        remove = buttons.row(align=True)
+        remove.enabled = group is not None or chain is not None
+        op = remove.operator("xbone.dynamics_edit", text="", icon='REMOVE')
+        op.action, op.index = ('REMOVE_GROUP', cfg.group_index) if is_group else ('REMOVE_CHAIN', cfg.chain_index)
+        if group:
+            draw_group_settings(layout, context, group)
+            return
         if chain is None:
             return
-        layout.operator_menu_enum(XBD_OT_chain_preset.bl_idname, "preset", text="Presets", icon='PRESET')
+        buttons.separator()
+        for direction, action, icon in ((-1, 'CHAIN_UP', 'TRIA_UP'), (1, 'CHAIN_DOWN', 'TRIA_DOWN')):
+            move = buttons.row(align=True)
+            move.enabled = adjacent_chain_index(cfg, direction) is not None
+            move.operator("xbone.dynamics_edit", text="", icon=icon).action = action
+        layout.operator_menu_enum(XBD_OT_chain_preset.bl_idname, "preset", text="Chain Presets", icon='PRESET')
         layout.operator_menu_enum("xbone.dynamics_copy_to_roots", "parameter", text="Apply to Selected Roots")
         layout.operator(XBD_OT_mirror_chain.bl_idname, icon='MOD_MIRROR')
         layout.use_property_split = True
@@ -1898,7 +1954,7 @@ def current_chain(context):
     rig = context.object
     if is_xbone(rig):
         cfg = rig.xbone_dynamics
-        if 0 <= cfg.chain_index < len(cfg.chains):
+        if selected_item_type(cfg) == 'CHAIN' and 0 <= cfg.chain_index < len(cfg.chains):
             return cfg.chains[cfg.chain_index]
     return None
 
@@ -2091,8 +2147,6 @@ class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
         rig = context.object
         cfg = rig.xbone_dynamics
         layout.prop(cfg, "use_scene_collision")
-        layout.prop(cfg, "show_bone_colliders")
-        layout.prop(cfg, "show_colliders")
         editor = collision_view.editing()
         if editor and editor.rig == rig:
             draft = context.window_manager.xbone_capsule_draft
@@ -2100,10 +2154,17 @@ class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
             layout.prop(draft, "radius")
             layout.label(text="Right-click to confirm, Esc to cancel")
             return
-        collider = dynamics_list(layout, cfg, "colliders", "collider_index",
-                                 "XBD_UL_colliders", 'COLLIDER', 'REMOVE_COLLIDER')
-        if collider is None:
+        row = layout.row()
+        row.template_list("XBD_UL_colliders", "", cfg, "colliders", cfg, "collider_index", rows=2)
+        buttons = row.column(align=True)
+        buttons.operator("xbone.dynamics_edit", text="", icon='ADD').action = 'COLLIDER'
+        remove = buttons.row(align=True)
+        remove.enabled = cfg.collider_index < len(cfg.colliders)
+        op = remove.operator("xbone.dynamics_edit", text="", icon='REMOVE')
+        op.action, op.index = 'REMOVE_COLLIDER', cfg.collider_index
+        if cfg.collider_index >= len(cfg.colliders):
             return
+        collider = cfg.colliders[cfg.collider_index]
         layout.use_property_split = True
         anchors = layout.column()
         anchors.enabled = _session is None
@@ -2119,16 +2180,37 @@ class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
             layout.operator("xbone.dynamics_adjust_capsule", icon='GIZMO')
 
 
+class XBD_PT_debug(DynamicsPanel, bpy.types.Panel):
+    bl_idname = "PHYSICS_PT_xbone_debug"
+    bl_label = "Debug"
+    bl_parent_id = "PHYSICS_PT_xbone_dynamics"
+    bl_order = 10
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.object.xbone_dynamics
+        layout.prop(cfg, "show_bone_colliders")
+        layout.prop(cfg, "show_colliders")
+        if cfg.groups:
+            column = layout.column(align=True)
+            column.label(text="Show Horizontal Links")
+            for group in cfg.groups:
+                row = column.row()
+                row.enabled = group.lateral_mode != 'NONE'
+                row.prop(group, "show_lateral", text=group.label, translate=False)
+
+
 def header_stop(self, context):
     if _session and context.scene == _session.scene:
         self.layout.operator("xbone.dynamics_stop", icon='PAUSE')
 
 
 classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ChainGroup, XBD_Chain, XBD_Collider, XBD_Settings,
-           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_OT_start, XBD_OT_stop,
-           XBD_UL_groups, XBD_UL_chains, XBD_UL_colliders,
-           XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_groups, XBD_PT_chains,
-           XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders, *collision_view.classes)
+           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots,
+           XBD_OT_start, XBD_OT_stop,
+           XBD_MT_add, XBD_UL_colliders,
+           XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
+           XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders, XBD_PT_debug, *collision_view.classes)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))

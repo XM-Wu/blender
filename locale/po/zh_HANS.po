@@ -169465,6 +169465,33 @@ msgstr "当前动骨链计算到此关节为止，其子骨段不参与本链模
 msgid "Dynamics Groups"
 msgstr "动骨分组"
 
+msgid "Groups and Bone Chains"
+msgstr "分组与骨链"
+
+msgid "Override Gravity"
+msgstr "覆盖重力"
+
+msgctxt "Operator"
+msgid "Chain Presets"
+msgstr "骨链预设"
+
+msgctxt "Operator"
+msgid "Add Bone Chain"
+msgstr "添加骨链"
+
+msgctxt "Operator"
+msgid "New Dynamics Group"
+msgstr "新建动骨组"
+
+msgid "Move Chain to Group"
+msgstr "将骨链移入组"
+
+msgid "Move chain into group"
+msgstr "将骨链移入组"
+
+msgid "Unlink chain from group"
+msgstr "将骨链移出组"
+
 msgid "Group Name"
 msgstr "组名"
 

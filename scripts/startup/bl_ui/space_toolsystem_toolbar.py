@@ -3706,6 +3706,7 @@ def _retopology_tools():
             layout.prop(context.scene, "retopology_radius")
             if tool.idname == "builtin.retopo_relax":
                 layout.prop(context.scene, "retopology_strength")
+                layout.prop(context.scene, "retopology_relax_curvature", slider=True)
             if tool.idname in {"builtin.retopo_relax", "builtin.retopo_tweak"}:
                 from bl_operators.retopology import draw_brush_pins
                 draw_brush_pins(layout.row(align=True), compact=True)
@@ -3727,7 +3728,13 @@ def _retopology_tools():
         icon="ops.generic.select_paint", cursor='CROSSHAIR', draw_settings=draw_settings,
         keymap="3D View Tool: Retopology",
     ))
-    return [tools.pop("Select"), tools.pop("Tweak"), paint, *tools.values()]
+    box = ToolDef.from_dict(dict(
+        idname="builtin.retopo_select_box", label="Box Select",
+        description="Drag to box select. Shift-drag adds to the selection",
+        icon="ops.generic.select_box", cursor='CROSSHAIR',
+        keymap="3D View Tool: Retopology",
+    ))
+    return [(tools.pop("Select"), box), tools.pop("Tweak"), paint, *tools.values()]
 
 
 _sdf_brush = ToolDef.from_dict(dict(

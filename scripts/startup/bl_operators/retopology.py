@@ -644,10 +644,61 @@ class TweakStroke:
                 mesh.vertices[index].co = mirror.clip_movement(surface, co, self.original[index])
 
 
+class RelaxCurvature:
+    """Measure normal variation along each touched cage edge on the target, in world units."""
+    def __init__(self, surface, amount):
+        self.surface = surface
+        self.amount = amount
+        self.samples = {}
+        self.edges = {}
+        self.linear = surface.matrix.to_3x3()
+
+    def sample(self, co):
+        hit = self.surface.nearest(co)
+        if hit is None:
+            return None
+        target, (point, normal) = hit
+        if normal.length_squared == 0:
+            return None
+        return target.obj.original.session_uid, point, normal.normalized()
+
+    def vertex(self, vert):
+        if vert.index not in self.samples:
+            self.samples[vert.index] = self.sample(vert.co)
+        return self.samples[vert.index]
+
+    def edge(self, edge):
+        if edge.index not in self.edges:
+            a, b = edge.verts
+            length = (self.linear @ (b.co-a.co)).length
+            start, end = self.vertex(a), self.vertex(b)
+            curvature = 0.0
+            if length > 1e-12 and start and end and start[0] == end[0]:
+                mid = self.sample((a.co+b.co)*.5)
+                if mid and mid[0] == start[0]:
+                    distance = (start[1]-mid[1]).length + (mid[1]-end[1]).length
+                    if distance > 1e-12:
+                        turn = (start[2]-mid[2]).length + (mid[2]-end[2]).length
+                        curvature = turn / distance
+            self.edges[edge.index] = length, curvature
+        return self.edges[edge.index]
+
+    def average(self, vert, edges):
+        metrics = [self.edge(edge) for edge in edges]
+        spacing = sum(length for length, _ in metrics) / len(metrics)
+        # Chord approximation error scales with curvature * edge_length^2.
+        # Balance spacing in that metric, with a bounded bias at sharp folds.
+        weights = [(1 + 16*self.amount*min(2., spacing*k))**.5 for _, k in metrics]
+        return sum((e.other_vert(vert).co*w for e,w in zip(edges,weights)), Vector()) / sum(weights)
+
+
 class RelaxStroke:
     """Keep connectivity for the stroke and only write coordinates inside each dab."""
-    def __init__(self, mesh, surface):
+    def __init__(self, mesh, surface, curvature=0.0):
+        self.curvature = curvature
         self.bm = topology.from_mesh(mesh)
+        if curvature:
+            self.bm.edges.index_update()
         self.bm.verts.ensure_lookup_table()
         self.bm.verts.index_update()
         self.pins = self.bm.verts.layers.bool.get(_BRUSH_PIN)
@@ -657,6 +708,7 @@ class RelaxStroke:
         delta = self.screen - xy[:]
         distances = np.einsum("ij,ij->i", delta, delta)
         changes = {}
+        metric = RelaxCurvature(surface, self.curvature) if self.curvature else None
         for index in np.flatnonzero(distances < radius * radius):
             v = self.bm.verts[int(index)]
             if v.hide or (self.pins is not None and v[self.pins]) or not surface.visible(v.co):
@@ -664,10 +716,11 @@ class RelaxStroke:
             boundary = [e for e in v.link_edges if len(e.link_faces) < 2]
             if boundary and len(boundary) != 2:
                 continue  # Keep open ends and branching boundaries in place.
-            neighbors = [e.other_vert(v).co for e in (boundary or v.link_edges)]
-            if not neighbors:
+            edges = boundary or v.link_edges
+            if not edges:
                 continue
-            avg = sum(neighbors, Vector()) / len(neighbors)
+            neighbors = [e.other_vert(v).co for e in edges]
+            avg = metric.average(v, edges) if metric else sum(neighbors, Vector()) / len(neighbors)
             if boundary:
                 # Slide along the existing outline instead of cutting corners.
                 axis = max((co-v.co for co in neighbors),
@@ -868,7 +921,7 @@ def draw_stroke_cursor(context, xy, first=None):
 def draw_tool_cursor(context, tool, xy):
     if context.window.shift_held and tool.idname == 'builtin.retopo_patches':
         patch_tool.draw_smooth_cursor(context, xy)
-    elif context.window.shift_held or tool.idname == 'builtin.retopo_relax':
+    elif (context.window.shift_held and tool.idname != 'builtin.retopo_select_box') or tool.idname == 'builtin.retopo_relax':
         draw_brush_cursor(context, xy)
     elif tool.idname == 'builtin.retopo_select_paint':
         from gpu_extras.presets import draw_circle_2d
@@ -1043,7 +1096,7 @@ class RETOPOLOGY_OT_select_mode(Operator):
         # A domain shortcut must leave plain click available for element selection.
         # In particular, a subsequent click in Knife would otherwise make another cut.
         tool = context.workspace.tools.from_space_view3d_mode('RETOPOLOGY')
-        if tool and tool.idname not in {'builtin.retopo_select', 'builtin.retopo_polypen', 'builtin.retopo_strokes', 'builtin.retopo_polystrips', 'builtin.retopo_select_paint'}:
+        if tool and tool.idname not in {'builtin.retopo_select', 'builtin.retopo_polypen', 'builtin.retopo_strokes', 'builtin.retopo_polystrips', 'builtin.retopo_select_paint', 'builtin.retopo_select_box'}:
             bpy.ops.wm.tool_set_by_id(name="builtin.retopo_select", space_type='VIEW_3D')
         context.scene.retopology_select_mode = modes
         mesh = context.object.data
@@ -1078,7 +1131,7 @@ class RETOPOLOGY_OT_stroke(Operator):
         global _PREVIEW
         current = context.workspace.tools.from_space_view3d_mode('RETOPOLOGY')
         if not self.properties.is_property_set("tool"):
-            self.tool = ('Select' if current.idname == 'builtin.retopo_select_paint' else
+            self.tool = ('Select' if current.idname in {'builtin.retopo_select_paint', 'builtin.retopo_select_box'} else
                          next(name for name, _, _ in TOOLS if current.idname == "builtin.retopo_" + name.lower()))
         self.path = [Vector((event.mouse_region_x, event.mouse_region_y))]
         self.stroke_handles = self.tool == 'Strokes' and context.scene.retopology_stroke_handles
@@ -1087,7 +1140,8 @@ class RETOPOLOGY_OT_stroke(Operator):
             return {'CANCELLED'}  # Drawing and handle edits have dedicated operators.
         if self.tool in {'Strokes','PolyStrips'}:
             self.tool = 'PolyPen'
-        self.quick_relax = event.shift and not event.ctrl
+        self.box_tool = current.idname == 'builtin.retopo_select_box'
+        self.quick_relax = event.shift and not event.ctrl and not self.box_tool
         self.initial_tool = self.tool
         if self.quick_relax:
             self.tool = 'Relax'
@@ -1176,7 +1230,7 @@ class RETOPOLOGY_OT_stroke(Operator):
     def classify_drag(self, context, surface):
         start = self.path[0]
         if self.tool == 'Select' or not self.ctrl:
-            hit = pen.element_at(context, surface, start) if surface.targets else None
+            hit = pen.element_at(context, surface, start) if surface.targets and not self.box_tool else None
             if hit is None:
                 self.gesture = 'BOX'
                 if self.stroke_handles:
@@ -1269,7 +1323,7 @@ class RETOPOLOGY_OT_stroke(Operator):
         radius = context.scene.retopology_radius
         spacing = max(3.0, radius * 0.20)
         if self.relax_stroke is None:
-            self.relax_stroke = RelaxStroke(self.mesh, surface)
+            self.relax_stroke = RelaxStroke(self.mesh, surface, context.scene.retopology_relax_curvature)
             self.last_dab = self.path[0]
             self.relax_stroke.dab(self.mesh, surface, self.last_dab, radius,
                                   context.scene.retopology_strength, self.original_coords)
@@ -1323,7 +1377,7 @@ class RETOPOLOGY_OT_stroke(Operator):
                         _CACHE.clear()
                         return
             pen.select(context, surface, self.path, self.shift, force_box=self.gesture == 'BOX',
-                       track_double=self.tool == 'Select')
+                       track_double=self.tool == 'Select' and not self.box_tool, add_only=self.box_tool)
             _CACHE.clear()
             return
         if self.tool == 'PolyPen':
@@ -2015,6 +2069,9 @@ def register():
         ('VERTEX', "Vertex Only", "Insert individual vertices"),
     ))
     bpy.types.Scene.retopology_bridge_rows = IntProperty(name="Bridge Rows", default=1, min=1, max=64)
+    bpy.types.Scene.retopology_relax_curvature = FloatProperty(
+        name="Curvature Adaptivity", description="Concentrate existing vertices where the target surface bends; zero uses uniform relaxation",
+        default=0., min=0., max=1., subtype='FACTOR')
     bpy.types.Scene.retopology_strength = FloatProperty(name="Strength", min=0, max=1, default=.45,
                                                        subtype='FACTOR')
     bpy.types.Scene.retopology_stroke_handles = BoolProperty(name="Curve Handles", default=True)
@@ -2061,6 +2118,7 @@ def unregister():
     del bpy.types.Scene.retopology_spans
     del bpy.types.Scene.retopology_pen_mode
     del bpy.types.Scene.retopology_bridge_rows
+    del bpy.types.Scene.retopology_relax_curvature
     del bpy.types.Scene.retopology_strength
     for name in ("method","count","length","adapt","smoothing","spacing","circle","handles"):
         delattr(bpy.types.Scene, "retopology_stroke_"+name)

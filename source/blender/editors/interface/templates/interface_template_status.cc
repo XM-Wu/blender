@@ -424,7 +424,16 @@ void uiTemplateInputStatus(Layout *layout, bContext *C)
       hint(ICON_NONE, ICON_MOUSE_RMB, IFACE_("Finish Cut / Enter"));
       row.label(IFACE_("Esc  Cancel Cut"), ICON_NONE);
     }
-    hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+    if (STREQ(tool->idname, "builtin.retopo_select_box")) {
+      hint(ICON_NONE, ICON_MOUSE_LMB_DRAG, IFACE_("Box Select"));
+      hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB, IFACE_("Add to Selection"));
+      hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Add Box Selection"));
+      row.label(IFACE_("Q  Select"), ICON_NONE);
+      return;
+    }
+    else {
+      hint(ICON_EVENT_SHIFT, ICON_MOUSE_LMB_DRAG, IFACE_("Relax Brush"));
+    }
     if (STR_ELEM(tool->idname, "builtin.retopo_select", "builtin.retopo_polypen", "builtin.retopo_loops", "builtin.retopo_knife")) {
       row.label(IFACE_("Q  Select    W  Tweak    Del  Delete / Dissolve    Ctrl+R  Loop Cut    K  Knife"), ICON_NONE);
       if (STREQ(tool->idname, "builtin.retopo_polypen")) {

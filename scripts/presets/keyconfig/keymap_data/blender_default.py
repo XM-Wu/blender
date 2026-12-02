@@ -9166,6 +9166,8 @@ def generate_keymaps(params=None):
         km_window(params),
         ("Retopology", {"space_type": 'EMPTY', "region_type": 'WINDOW'},
          {"items": [
+             ("wm.tool_set_by_id", {"type": 'B', "value": 'PRESS'},
+              {"properties": [("name", "builtin.retopo_select_box")]}),
              ("wm.tool_set_by_id", {"type": 'C', "value": 'PRESS'},
               {"properties": [("name", "builtin.retopo_select_paint")]}),
              *[("retopology.select_linked_pick", {"type": 'L', "value": 'PRESS', "shift": subtract},
@@ -9403,8 +9405,9 @@ def generate_keymaps(params=None):
          {"items": [
              ("retopology.refresh_cursor", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
              *[("retopology.refresh_cursor", {"type": key, "value": 'PRESS', "any": True}, None)
-               for key in ('LEFT_SHIFT', 'RIGHT_SHIFT')],
+               for key in ('LEFT_SHIFT', 'RIGHT_SHIFT', 'LEFT_CTRL', 'RIGHT_CTRL')],
              ("retopology.patch_smooth", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, None),
+             ("retopology.patch_curve", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": True}, None),
              *[("retopology.patch_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": ctrl}, None)
                for ctrl in (False, True)],
              ("retopology.patch_select", {"type": 'RIGHTMOUSE', "value": 'PRESS'}, None),

@@ -69,7 +69,7 @@ def coordinates(obj):
 
 
 from bl_ui.space_toolsystem_toolbar import VIEW3D_PT_tools_active
-assert VIEW3D_PT_tools_active._tools['RETOPOLOGY'][0].idname == 'builtin.retopo_select'
+assert VIEW3D_PT_tools_active._tools['RETOPOLOGY'][0][0].idname == 'builtin.retopo_select'
 
 first = bpy.context.active_object
 first.name = "Back Target"

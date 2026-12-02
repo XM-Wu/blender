@@ -170447,3 +170447,88 @@ msgstr "拖动偏移"
 
 msgid "Ctrl Wheel  Number of Cuts"
 msgstr "Ctrl 滚轮　环切条数"
+
+msgid "Patch Action"
+msgstr "补片操作"
+
+msgid "Draw Boundaries"
+msgstr "绘制边界"
+
+msgid "Edit Curves"
+msgstr "编辑曲线"
+
+msgid "Divide Patch"
+msgstr "补片内分区"
+
+msgid "Draw patch boundaries"
+msgstr "绘制补片边界"
+
+msgid "Select a free guide, then drag a knot or tangent handle"
+msgstr "选中自由草线，然后拖动控制点或切线手柄"
+
+msgid "Draw inside one patch from one boundary point to another"
+msgstr "从补片的一个边界点画到另一边界点"
+
+msgid "Drag a knot or tangent handle on a selected guide"
+msgstr "拖动所选草线的控制点或切线手柄"
+
+msgid "Draw from boundary to boundary inside one patch"
+msgstr "在一个补片内从边界画到另一处边界"
+
+msgid "Bound endpoints follow their mesh vertices"
+msgstr "此端点已绑定网格顶点"
+
+msgid "The curve would open or cross an existing patch"
+msgstr "曲线会打开现有补片或造成交叉"
+
+msgid "Bring the curve into view"
+msgstr "请将曲线移入视野"
+
+msgid "Start and end on the boundary of one patch and keep the divider inside it"
+msgstr "请将起点和终点吸附到同一补片的边界，并保持分界线位于补片内部"
+
+msgid "The divider does not form two valid patch regions"
+msgstr "分界线未能形成两个有效的补片区域"
+
+msgid "This division would create a patch with more than six sides"
+msgstr "此次分区会产生超过六条边的补片"
+
+msgid "Draw a divider on the target surface"
+msgstr "请在目标表面绘制分界线"
+
+msgctxt "Operator"
+msgid "Edit Patch Curve"
+msgstr "调整补片曲线"
+
+msgid "Ctrl-drag a guide or handle to edit its fitted curve"
+msgstr "按住 Ctrl 拖动草线或手柄，调整拟合曲线"
+
+msgid "The fitted divider leaves this patch"
+msgstr "拟合后的分界线超出了补片边界"
+
+msgid "Ctrl-click to add a knot; Ctrl-drag an endpoint to weld"
+msgstr "Ctrl 单击曲线增加控制点，Ctrl 拖端点可焊接"
+
+msgid "Drag between two sides inside a patch to divide it"
+msgstr "在补片内从一条边界拖向另一条边界即可分区"
+
+msgid "Add Box Selection"
+msgstr "框选加选"
+
+msgid "Add to Selection"
+msgstr "加选"
+
+msgid "Cannot weld a side to its own opposite endpoint"
+msgstr "不能焊接到同一条草线的另一端"
+
+msgid "This junction would create a patch with more than six sides"
+msgstr "此连接会产生超过六条边的补片"
+
+msgid "Drag to box select. Shift-drag adds to the selection"
+msgstr "拖动框选，按住 Shift 拖动可加选"
+
+msgid "Curvature Adaptivity"
+msgstr "曲率自适应"
+
+msgid "Concentrate existing vertices where the target surface bends; zero uses uniform relaxation"
+msgstr "将已有顶点向目标表面的弯曲处集中，设为零时均匀松弛"

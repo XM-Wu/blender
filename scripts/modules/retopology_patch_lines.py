@@ -46,6 +46,10 @@ def _split(draft, key, pos, co, node):
     new_key = _allocate(draft, 'next_line')
     draft['lines'][key] = _part((a, node), left, count, anchors, vi[:int(pos) + 1] if vi is not None else None)
     draft['lines'][new_key] = _part((node, b), right, total - count, anchors, vi[int(pos):] if vi is not None else None)
+    for part in (draft['lines'][key], draft['lines'][new_key]):
+        if 'division_nodes' in line:
+            part['division_nodes'] = [n for n in line['division_nodes'] if n in part['nodes']]
+    return new_key
 
 
 def split_line(draft, key, u, node=None):
@@ -151,3 +155,85 @@ def intersect_lines(draft, first, second, surface):
     _split(draft, first, p, co, node)
     _split(draft, second, q, co, node)
     return node
+
+
+def replace_split_side(draft, key, new_key):
+    for patch in draft['patches']:
+        expanded = []
+        for side, rev in patch['sides']:
+            parts = (new_key,key) if rev else (key,new_key)
+            expanded.extend((part,rev) for part in (parts if side == key else (side,)))
+        patch['sides'] = expanded
+
+
+def divide_patch(draft, parent, endpoints, points, divisions):
+    """Split shared sides globally and replace the parent by two loops sharing one guide.
+
+    The caller edits a private draft and only publishes it after validation.
+    Endpoints give the original side key and normalized sample index.
+    """
+    lines = draft['lines']
+    nodes = [None, None]
+    junctions = []
+    for key in dict.fromkeys(k for k, u in endpoints):
+        line = lines[key]
+        length = len(line['points']) - 1
+        # Cut from the end so the original sample indices before each cut survive.
+        limit = float(length)
+        for pos, slot in sorted(((u*length, j) for j, (k, u) in enumerate(endpoints) if k == key), reverse=True):
+            if abs(pos) < 1e-6 or abs(pos-limit) < 1e-6:
+                nodes[slot] = lines[key]['nodes'][0 if pos < 1e-6 else 1]
+                continue
+            idx = int(pos)
+            pts = lines[key]['points']
+            # A previous fractional cut shortened the remaining last segment.
+            fraction = (pos-idx)/min(1., limit-idx)
+            co = Vector(pts[idx]).lerp(Vector(pts[idx+1]), fraction)
+            node = _allocate(draft, 'next_node')
+            junctions.append(node)
+            new_key = _split(draft, key, idx+fraction, co, node)
+            replace_split_side(draft, key, new_key)
+            limit = pos
+            nodes[slot] = node
+    if nodes[0] == nodes[1]:
+        raise ValueError("Choose two distinct boundary points")
+    sides = parent['sides']
+    starts = [lines[k]['nodes'][int(rev)] for k, rev in sides]
+    a, b = (starts.index(n) for n in nodes)
+    ordered = sides[a:]+sides[:a]
+    middle = (b-a) % len(sides)
+    divider = _allocate(draft, 'next_line')
+    lines[divider] = _part(nodes, points, divisions, {})
+    lines[divider]['division_nodes'] = junctions
+    children = [ordered[:middle]+[(divider, True)], ordered[middle:]+[(divider, False)]]
+    draft['patches'].remove(parent)
+    draft['patches'].extend(dict(parent, sides=child) for child in children)
+    if any(len(p['sides']) > 6 for p in draft['patches']):
+        raise ValueError("This division would create a patch with more than six sides")
+    draft.update(line=divider, previous=None, patch=None, position=.5, extend=False)
+    return divider
+
+
+def remove_line(draft, key):
+    """Rejoin boundary segments that were split solely to attach this divider."""
+    lines = draft['lines']
+    removed = lines.pop(key)
+    for node in removed.get('division_nodes', ()):
+        around = [k for k, line in lines.items() if node in line['nodes']]
+        if len(around) != 2:
+            continue
+        a, b = around
+        inherited = {n for k in around for n in lines[k].get('division_nodes', ()) if n != node}
+        try:
+            join_lines(draft, a, b)
+        except ValueError:
+            continue  # Keep independently edited or newly bound segments intact.
+        if inherited:
+            lines[a]['division_nodes'] = sorted(inherited)
+        for patch in draft['patches']:
+            if key not in dict(patch['sides']) and a in dict(patch['sides']):
+                patch['sides'] = [(line, rev) for line, rev in patch['sides'] if line != b]
+        if draft.get('line') == b:
+            draft['line'] = a
+        if draft.get('previous') == b:
+            draft['previous'] = a

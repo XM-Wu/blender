@@ -16,6 +16,26 @@ def found(lines):
 coords = [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1), (.8, .5)]
 grid = curves(coords, [(0, 1), (1, 4), (4, 3), (3, 0), (1, 2), (2, 5), (5, 4)])
 assert found(grid) == {(0, 1, 2, 3), (1, 4, 5, 6)}
+# A tightly folded fitted divider doubles back near each end. Its endpoint
+# tangents make the dense graph choose only the outer cycle, although the
+# generated six-segment guide bounds two clear quad regions.
+from retopology_patch_graph import refine_regions
+creased = {k:dict(line, divisions=6) for k,line in grid.items()}
+creased[1] = dict(creased[1], points=[(1,0,0),(1,-.03,0),(1,.5,0),(1,1.03,0),(1,1,0)])
+outer = discover(creased, normal=lambda _: Vector((0,0,1)))
+assert len(outer) == 1 and 1 not in dict(outer[0])
+legacy = [dict(sides=outer[0], pattern=2, enabled=False)]
+fixed = refine_regions(creased, legacy)
+assert {patch_key(p['sides']) for p in fixed} == found(grid)
+assert all(p['pattern']==2 and not p['enabled'] for p in fixed)
+assert dict(fixed[0]['sides'])[1] != dict(fixed[1]['sides'])[1]
+assert refine_regions(creased,fixed) == fixed
+# A path outside the parent joins its corners but cannot subdivide its interior.
+outside = {k:dict(line) for k,line in grid.items() if k in (0,1,2,3)}
+outside[8] = dict(nodes=(0,3),points=[(0,0,0),(-1,.5,0),(0,1,0)],divisions=4)
+square = [dict(sides=[(k,False) for k in range(4)],enabled=True,pattern=0)]
+assert refine_regions(outside,square)==square
+
 # An unfinished stroke inside a patch must not erase the patch.
 grid[7] = {"nodes": (4, 6), "points": [(1, 1, 0), (.8, .5, 0)]}
 assert found(grid) == {(0, 1, 2, 3), (1, 4, 5, 6)}

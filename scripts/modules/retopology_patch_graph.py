@@ -193,3 +193,79 @@ def discover(lines, project_2d=None, *, normal=None):
             if n is not None and len(outline) >= 3 and _valid_outline(outline, n.normalized()):
                 result.append(cycle)
     return sorted(result, key=patch_key)
+
+
+def refine_regions(lines, patches, project_2d=None, *, normal=None):
+    """Recover subdivisions when local curve tangents classified the outer circuit as a face.
+
+    Only consider unclaimed guides connecting distinct nodes of a recognized
+    region. Accept a replacement only if its perimeter is *exactly* the old
+    circuit and its internal sides are shared in opposite directions.
+    """
+    from retopology_geometry import sample
+    used = {k for patch in patches for k, rev in patch['sides']}
+    unused = set(lines) - used
+    if not unused or not patches:
+        return patches
+    adjacency = {}
+    for key in unused:
+        for node in lines[key]['nodes']:
+            adjacency.setdefault(node, []).append(key)
+
+    result = []
+    for patch in patches:
+        border = set(patch_key(patch['sides']))
+        nodes = {n for k in border for n in lines[k]['nodes']}
+        seen = set()
+        chords = set()
+        for node in nodes.intersection(adjacency):
+            for start in adjacency[node]:
+                if start in seen:
+                    continue
+                stack = [start]
+                component = set()
+                ends = set()
+                while stack:
+                    k = stack.pop()
+                    if k in component:
+                        continue
+                    component.add(k)
+                    for n in lines[k]['nodes']:
+                        if n in nodes:
+                            ends.add(n)
+                        else:
+                            stack.extend(other for other in adjacency[n] if other not in component)
+                seen.update(component)
+                if len(ends) >= 2:
+                    chords.update(component)
+        if not chords:
+            result.append(patch)
+            continue
+
+        # Use the actual subdivision spacing instead of a single tiny segment
+        # of a fitted curve at a sharp turn. Keep every bound mesh vertex.
+        sampled = {}
+        for k in sorted(border | chords):
+            line = lines[k]
+            pts = [Vector(co) for co in line['points']]
+            if not line.get('verts') and len(pts) > 2 and line.get('divisions'):
+                if sum((b-a).length for a,b in zip(pts,pts[1:])) > 1e-8:
+                    pts = sample(pts,line['divisions']+1)
+            sampled[k] = dict(line, points=pts)
+        children = []
+        for field in ((normal, None) if normal is not None else (None,)):
+            cycles = discover(sampled, project_2d, normal=field)
+            inner = [cycle for cycle in cycles if any(k in chords for k,_ in cycle)]
+            uses = {}
+            for cycle in inner:
+                for k,reverse in cycle:
+                    uses.setdefault(k,[]).append(reverse)
+            if (len(inner) >= 2 and all(len(uses.get(k,())) == 1 for k in border)
+                    and all(len(sides)==2 and sides[0]!=sides[1] for k,sides in uses.items() if k not in border)):
+                children = inner
+                break
+        if children:
+            result.extend(dict(patch, sides=child) for child in children)
+        else:
+            result.append(patch)
+    return result

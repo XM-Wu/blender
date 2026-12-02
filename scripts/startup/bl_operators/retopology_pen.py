@@ -116,7 +116,7 @@ def clear_preceding_click():
     _preceding_click = None
 
 
-def select(context, s, path, extend, *, force_box=False, track_double=False):
+def select(context, s, path, extend, *, force_box=False, track_double=False, add_only=False):
     global _preceding_click
     mesh = context.object.data
     modes = context.scene.retopology_select_mode
@@ -142,7 +142,7 @@ def select(context, s, path, extend, *, force_box=False, track_double=False):
             hits[domain].add(index)
     before = selection(mesh)
     if extend:
-        hits = toggle_selection(mesh, before, hits, toggle=not box)
+        hits = toggle_selection(mesh, before, hits, toggle=not box and not add_only)
     after = connected_selection(mesh, hits)
     # The first physical click runs the normal pick before WM recognizes a
     # double-click. Retain its selection delta for native extend/deselect and

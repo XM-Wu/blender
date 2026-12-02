@@ -370,12 +370,14 @@ foreach(test_name IN ITEMS
   quick_lattice
   retopology
   retopology_brush_pins
+  retopology_relax_curvature
   retopology_cleanup
   retopology_mirror
   retopology_offset
   retopology_uv
   retopology_polystrips
   retopology_patch_boundary
+  retopology_patch_curves
   retopology_patch_smooth
   retopology_patch_symmetry
   retopology_patch_graph

@@ -21,7 +21,10 @@ for toolmap in ("3D View Tool: Retopology", "3D View Tool: Retopology Patch"):
 for mode in ("Object Mode", "Mesh"):
     assert ('W', False, False, False) in tool_keys(mode, "builtin.move")
 from bl_ui.space_toolsystem_toolbar import _retopology_tools
-assert [tool.idname for tool in _retopology_tools()[:2]] == ["builtin.retopo_select", "builtin.retopo_tweak"]
+select_group, tweak = _retopology_tools()[:2]
+assert tuple(tool.idname for tool in select_group) == ("builtin.retopo_select", "builtin.retopo_select_box")
+assert tweak.idname == "builtin.retopo_tweak"
+assert tool_keys("Retopology", "builtin.retopo_select_box") == [('B', False, False, False)]
 retopo = configs.active.keymaps["Retopology"].keymap_items
 assert tool_keys("Retopology", "builtin.retopo_select_paint") == [('C', False, False, False)]
 assert {(k.type, k.shift, k.properties.deselect) for k in retopo if k.active and k.idname == 'retopology.select_linked_pick'} == {

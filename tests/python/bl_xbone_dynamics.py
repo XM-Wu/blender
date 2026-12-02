@@ -1167,6 +1167,7 @@ def verify_scene_and_capsule_collision():
 
 
 def verify_isolated_fk_publication():
+    from unittest.mock import patch
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.object.xbone_add(enter_editmode=True)
     rig = bpy.context.object
@@ -1199,6 +1200,19 @@ def verify_isolated_fk_publication():
         p.install()
         try:
             p.tick(0)
+            if fast:
+                with patch.object(dynamics, 'publish_sample', wraps=dynamics.publish_sample) as publish:
+                    p.tick(0)
+                    assert not publish.called
+                    # Fallback temporarily publishes the authored input. It must
+                    # restore the output even when the computed sample is unchanged.
+                    p.fk_input = False
+                    p.tick(0)
+                    assert publish.call_count == 2
+                    p.fk_input = True
+                    publish.reset_mock()
+                    p.tick(0)
+                    assert publish.call_count == 1
             for i in range(30):
                 if i < 10:
                     rig.location.x = .03 * math.sin(i * .1)

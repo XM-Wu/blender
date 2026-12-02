@@ -789,6 +789,8 @@ class Preview:
     def __init__(self, rig, scene, layer):
         self.rig = rig
         self.state = None
+        self.published_pose = None
+        self.published_links = []
         self.wake_timer = None
         self.had_animation_data = rig.animation_data is not None
         self.layer = layer
@@ -1141,7 +1143,19 @@ class Preview:
                 pending.clear()
         if index_in_batch + 1 == batch_size:
             self.state["_xbone_enabled_depth"] = depth
-            publish_sample(self.state, self.layer, evaluate=not defer_output, transform_only=True)
+            # Only these paths have left the last published graph sample active
+            # throughout this batch. Other paths temporarily disable the output
+            # or publish an intermediate depth, and must always restore it.
+            signature = None
+            if local is not None or fk:
+                signature = (depth, self.state["_xbone_fk_rig_uid"],
+                             tuple((name, tuple(value)) for name, value in samples.items()))
+            if signature is None or signature != self.published_pose:
+                publish_sample(self.state, self.layer, evaluate=not defer_output, transform_only=True)
+            elif self.overlay_links != self.published_links and not bpy.app.background:
+                redraw_preview_controls()
+            self.published_pose = signature
+            self.published_links = self.overlay_links
 
     def _solve_stage(self, inputs, space, meshes, phase, frame_dt, steps, cfg, depth, samples, check_rest):
         changed = not check_rest

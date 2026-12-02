@@ -140,19 +140,24 @@ def weld_patch_seams(points, rest, faces, pin_class, deformation, poses):
     return np.array([root(i) for i in range(len(points))])
 
 
-def simplify_patch(points, faces, pin_class, ratio, support, shape_poses):
+def simplify_patch(points, faces, pin_class, weights, ratio, support, shape_poses):
     """Collapse short edges of thin triangles without crossing seams or pin boundaries."""
     remap = np.arange(len(points))
     lengths = np.linalg.norm(points[faces] - points[np.roll(faces, 1, axis=1)], axis=2)
-    threshold = np.median(lengths) * ratio
+    # Preserve finer detail where the simulated displacement contributes most.
+    # Uniformly weighted regions keep the selected proxy's original tolerance.
+    midpoint = (weights.min() + weights.max()) * .5
+    tolerance = np.median(lengths) * ratio * (1. + (midpoint - weights) / weights.max())
     while True:
         tri = points[faces]
         area = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         edges = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2)
         height = np.linalg.norm(area, axis=1) / np.maximum(edges.max(axis=1), 1e-30)
-        thin = np.flatnonzero(height < threshold)
+        thin = np.flatnonzero(height < tolerance[faces].min(axis=1))
         if not len(thin):
             break
+        shortest = edges.argmin(axis=1)
+        thin = thin[np.argsort(edges[thin, shortest[thin]])]
         incident = [[] for _ in points]
         for j, face in enumerate(faces):
             for vertex in face:
@@ -160,13 +165,15 @@ def simplify_patch(points, faces, pin_class, ratio, support, shape_poses):
         changed = set()
         remove = np.zeros(len(faces), dtype=bool)
         # Disjoint one-rings can be simplified in the same pass.
-        for i in thin[np.argsort(height[thin])]:
-            side = edges[i].argmin()
-            a, b = faces[i, side], faces[i, (side + 1) % 3]
+        short_edges = np.column_stack((faces[thin, shortest[thin]], faces[thin, (shortest[thin] + 1) % 3]))
+        short_edges = short_edges[edges[thin, shortest[thin]] <= 2 * tolerance[short_edges].min(axis=1)]
+        # Try both directions. Only one endpoint may be removable on an open
+        # boundary or in a particular shape-key pose; success marks both as changed.
+        directed = np.stack((short_edges, short_edges[:, ::-1]), axis=1)
+        for a, b in directed.reshape(-1, 2):
             # Explicit pins carry their own skinned or externally driven target.
             # Interpolating a removed pin from its one-ring mixes in free nodes.
-            if (a in changed or b in changed or edges[i, side] > 2 * threshold
-                    or pin_class[a] != pin_class[b] or pin_class[b] >= 2):
+            if a in changed or b in changed or pin_class[a] != pin_class[b] or pin_class[b] >= 2:
                 continue
             fa, fb = set(incident[a]), set(incident[b])
             shared = sorted(fa & fb)
@@ -189,8 +196,20 @@ def simplify_patch(points, faces, pin_class, ratio, support, shape_poses):
             # Preserve boundary topology and reject flips, duplicate faces
             # and collapses that introduce a thinner triangle elsewhere.
             remaining = sorted(fb - fa)
-            if not remaining or not fa - fb:
+            if not fa - fb:
                 continue
+            if not remaining:
+                # Removing a boundary ear is legal only if its opposite edge
+                # stays on the same triangle fan. Never remove the last face.
+                if len(fb) != 1 or len(set(faces[shared[0]])) != 3:
+                    continue
+                c = next(node for node in faces[shared[0]] if node != a and node != b)
+                if not (fa - fb).intersection(incident[c]):
+                    continue
+                if any(np.linalg.norm(p[a] - p[b]) > min(np.linalg.norm(p[c] - p[a]),
+                                                          np.linalg.norm(p[c] - p[b])) / 1.5
+                       for p in (points, *shape_poses)):
+                    continue
             local = faces[remaining].copy()
             local[local == b] = a
             if support:
@@ -279,8 +298,8 @@ class SurfaceRegion:
             can_weld, deformation, support, poses = proxy_deformation(obj, self.output_ids)
             seam = (weld_patch_seams(points, rest[self.output_ids], faces, pin_class, deformation, poses)
                     if can_weld else np.arange(len(points)))
-            faces, remap = simplify_patch(points, seam[faces], pin_class, .8 if proxy == 'FAST' else .35,
-                                          support, poses)
+            faces, remap = simplify_patch(points, seam[faces], pin_class, weights[self.output_ids],
+                                          .8 if proxy == 'FAST' else .35, support, poses)
         retained, indices = np.unique(faces, return_inverse=True)
         self.faces = indices.reshape(-1, 3)
         self.ids = self.output_ids[retained]

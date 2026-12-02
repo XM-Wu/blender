@@ -1114,7 +1114,36 @@ def proxy_pin_test():
     print("PASS proxy edge compatibility across bone motion, gradual weights and shape keys")
 
 
+def proxy_boundary_ear_test():
+    # The two patches have identical geometry, but only the weakly painted
+    # cap is small enough to simplify at its local tolerance.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    panel = np.array([(0., 0., 0.), (1., 0., 0.), (0., 1., 0.), (-.30, 0., 0.)])
+    rest = np.concatenate((panel, panel + (3., 0., 0.)))
+    mesh = bpy.data.meshes.new("Boundary caps")
+    mesh.from_pydata(rest.tolist(), [], [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7)])
+    obj = bpy.data.objects.new("Boundary caps", mesh)
+    bpy.context.collection.objects.link(obj)
+    weights = np.repeat((.05, 1.), 4)
+    patch = gel_ui.SurfaceRegion(obj, weights, None, rest)
+    np.testing.assert_array_equal(patch.ids, [0, 1, 2, 4, 5, 6, 7])
+    # Reversing a collapse must still bind the ear to its own connected patch.
+    offsets = np.broadcast_to([0., 1., 0.], (len(patch.ids), 3)).copy()
+    offsets[patch.ids >= 4] *= -1
+    np.testing.assert_allclose(patch.display_offsets(offsets)[:, 1], np.r_[[.05] * 4, [-1.] * 4])
+    half = gel_ui.SurfaceRegion(obj, weights * .5, None, rest)
+    np.testing.assert_array_equal(half.ids, patch.ids)
+    np.testing.assert_array_equal(half.faces, patch.faces)
+    np.testing.assert_allclose(half.display_offsets(offsets), .5 * patch.display_offsets(offsets))
+    obj.shape_key_add(name="Basis")
+    key = obj.shape_key_add(name="Extend cap")
+    key.data[3].co.x = -2.
+    assert 3 in gel_ui.SurfaceRegion(obj, weights, None, rest).ids
+    print("PASS weighted proxy detail and shape-compatible open boundary collapse")
+
+
 if __name__ == "__main__":
+    proxy_boundary_ear_test()
     proxy_skin_binding_test()
     proxy_pin_test()
     material_test()

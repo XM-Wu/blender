@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -261,6 +263,152 @@ GEL_EXPORT int gel_compression_v1(const Mesh &m,
     apply(m, x, v);
   }
   return changed;
+}
+
+namespace {
+/* For D = current edge basis and B = inverse rest basis, F = DB.
+ * The nodal shear term F B^T = D (B B^T) is linear in D. The pressure term
+ * cof(F) B^T = det(B) cof(D) holds even when the current element is singular.
+ * Store the six distinct entries of -volume * shear * B B^T once for the batch. */
+struct TetForceBasis {
+  double xx, xy, xz, yy, yz, zz;
+  double inverse_six_volume;
+};
+
+bool region_forces(const Mesh &m,
+                   const TetForceBasis *basis,
+                   const double *x,
+                   const double *inv_mass,
+                   const double shear,
+                   const double bulk,
+                   double *out)
+{
+  bool compressed = false;
+  std::fill_n(out, 3 * m.nodes, 0.);
+  for (int i = 0; i < m.tets; i++) {
+    const int32_t *ids = m.tet + 4 * i;
+    const Vec origin = ReadVec(x + 3 * ids[0]);
+    const Vec a = ReadVec(x + 3 * ids[1]) - origin;
+    const Vec b = ReadVec(x + 3 * ids[2]) - origin;
+    const Vec c = ReadVec(x + 3 * ids[3]) - origin;
+    const Vec bc = b.cross(c);
+    const TetForceBasis &k = basis[i];
+    const double signed_six = a.dot(bc) * m.orientation[i];
+    const double ratio = signed_six * k.inverse_six_volume;
+    compressed |= signed_six < .15 * 6. * m.volume[i];
+    const double p = (shear + (bulk + shear / 3.) * (1. - ratio)) * (m.orientation[i] / 6.);
+    const Vec f1 = k.xx * a + k.xy * b + k.xz * c + p * bc;
+    const Vec f2 = k.xy * a + k.yy * b + k.yz * c + p * c.cross(a);
+    const Vec f3 = k.xz * a + k.yz * b + k.zz * c + p * a.cross(b);
+    if (inv_mass[ids[0]] != 0.) {
+      WriteVec(out + 3 * ids[0]) -= f1 + f2 + f3;
+    }
+    WriteVec(out + 3 * ids[1]) += f1;
+    WriteVec(out + 3 * ids[2]) += f2;
+    WriteVec(out + 3 * ids[3]) += f3;
+  }
+  return compressed;
+}
+}  // namespace
+
+/* Advance contact-free substeps between the Python solver's viscosity updates.
+ * A trial that needs line search (or contains a non-finite value) leaves the
+ * last accepted position and momentum intact for the ordinary solver to retry. */
+GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
+                                   double *x,
+                                   double *v,
+                                   const double * /*mass*/,
+                                   const double *inv_mass,
+                                   const double *acceleration,
+                                   const int32_t *pins,
+                                   const int pin_count,
+                                   const double *pin_start,
+                                   const double *pin_motion,
+                                   const double *pin_velocity,
+                                   const double shear,
+                                   const double bulk,
+                                   const double dt,
+                                   const double drag,
+                                   const int first,
+                                   const int end,
+                                   const int total,
+                                   const int interactive,
+                                   double *trial)
+{
+  const std::unique_ptr<TetForceBasis[]> basis(new (std::nothrow) TetForceBasis[m.tets]);
+  if (!basis) {
+    return first;
+  }
+  for (int i = 0; i < m.tets; i++) {
+    const Eigen::Map<const Mat> inv(m.inverse + 9 * i);
+    const double scale = -m.volume[i] * shear;
+    basis[i] = {scale * inv.row(0).squaredNorm(),
+                scale * inv.row(0).dot(inv.row(1)),
+                scale * inv.row(0).dot(inv.row(2)),
+                scale * inv.row(1).squaredNorm(),
+                scale * inv.row(1).dot(inv.row(2)),
+                scale * inv.row(2).squaredNorm(),
+                1. / (6. * m.volume[i])};
+  }
+  double *accepted_x = x;
+  double *accepted_v = v;
+  double *next_x = trial;
+  double *next_v = trial + 3 * m.nodes;
+  Contacts contacts{};
+  contacts.floor = -std::numeric_limits<double>::infinity();
+  region_forces(m, basis.get(), x, inv_mass, shear, bulk, m.scratch);
+  int step = first;
+  for (; step < end; step++) {
+    for (int i = 0; i < m.nodes; i++) {
+      if (inv_mass[i] == 0.) {
+        continue; /* The target sample below sets both components of a pinned node's state. */
+      }
+      WriteVec velocity(next_v + 3 * i);
+      velocity = drag *
+                 (ReadVec(accepted_v + 3 * i) +
+                  dt * (ReadVec(m.scratch + 3 * i) * inv_mass[i] + ReadVec(acceleration + 3 * i)));
+      WriteVec(next_x + 3 * i) = ReadVec(accepted_x + 3 * i) + dt * velocity;
+    }
+    const double fraction = double(step + 1) / total;
+    for (int i = 0; i < pin_count; i++) {
+      WriteVec(next_x + 3 * pins[i]) = ReadVec(pin_start + 3 * i) +
+                                       fraction * ReadVec(pin_motion + 3 * i);
+      WriteVec(next_v + 3 * pins[i]) = ReadVec(pin_velocity + 3 * i);
+    }
+    /* The next elastic evaluation already computes every signed volume. Only
+     * run the projection sweep if one falls below its compression threshold. */
+    const bool more = step + 1 < end;
+    const bool needs_check = !more ||
+                             region_forces(
+                                 m, basis.get(), next_x, inv_mass, shear, bulk, m.scratch);
+    if (needs_check && gel_compression_v1(m, next_x, next_v, inv_mass, contacts, .15)) {
+      if (interactive) {
+        int retry = 0;
+        while (retry < 6 && gel_compression_v1(m, next_x, next_v, inv_mass, contacts, .08)) {
+          retry++;
+        }
+        if (retry == 6) {
+          break;
+        }
+      }
+      if (more) {
+        region_forces(m, basis.get(), next_x, inv_mass, shear, bulk, m.scratch);
+      }
+    }
+    const auto finite = [](double value) { return std::isfinite(value); };
+    if (!std::all_of(next_x, next_x + 3 * m.nodes, finite) ||
+        !std::all_of(next_v, next_v + 3 * m.nodes, finite))
+    {
+      break;
+    }
+    std::swap(accepted_x, next_x);
+    std::swap(accepted_v, next_v);
+  }
+  if (accepted_x != x) {
+    std::copy_n(accepted_x, 3 * m.nodes, x);
+    std::copy_n(accepted_v, 3 * m.nodes, v);
+  }
+  return step;
 }
 
 /* A single broad/narrow phase serves both projection and the line-search residual. */

@@ -567,7 +567,14 @@ class Gel:
             omega_dt = dt * np.sqrt(stiffness * weight[:, None])
             spring_gain = omega_dt ** 2 / dt
             spring_denom = (1. + omega_dt) ** 2
-        for i in range(steps):
+        substeps = range(steps)
+        if (self.kernels and not has_contacts and not self.volume_retention and grab is None
+                and pin_positions is not None and np.shape(gravity) == self.x.shape):
+            # Regional contacts have already been converted into nodal accelerations.
+            substeps = self.kernels.region_steps(self, gravity, fixed_indices, pin_start, pin_motion,
+                                                 pin_velocity, steps, dt, drag,
+                                                 damping_stride if strain_damping else 0, interactive)
+        for i in substeps:
             if interactive or meshes:
                 start = self.x.copy()
             self.mesh_phase = (start, i / steps, (i + 1) / steps, seconds) if meshes else None

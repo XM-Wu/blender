@@ -925,7 +925,11 @@ add_blender_test(
   bl_volumetric_gel
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_volumetric_gel.py
 )
-set_tests_properties(bl_xbone_dynamics bl_volumetric_gel PROPERTIES LABELS "xblender")
+add_blender_test(
+  bl_volumetric_gel_region_kernels
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_volumetric_gel_region_kernels.py
+)
+set_tests_properties(bl_xbone_dynamics bl_volumetric_gel bl_volumetric_gel_region_kernels PROPERTIES LABELS "xblender")
 
 add_blender_test(
   bl_animation_bake

@@ -42,6 +42,11 @@ def _library():
         if func is None:
             return None
         func.restype, func.argtypes = result, args
+    advance = getattr(lib, 'gel_region_steps_v1', None)
+    if advance is not None:
+        advance.restype = ct.c_int
+        advance.argtypes = ([mesh] + [point] * 6 + [ct.c_int] + [point] * 3 +
+                            [ct.c_double] * 4 + [ct.c_int] * 4 + [point])
     relax = getattr(lib, 'gel_relax_skin_v1', None)
     if relax is not None:
         array = np.ctypeslib.ndpointer
@@ -158,6 +163,35 @@ class _BoundMesh:
         result = np.empty((self.mesh.nodes, 3))
         self.lib.gel_forces_v1(ct.byref(self.mesh), self.positions, shear, bulk, result.ctypes.data)
         return result
+
+    def region_steps(self, gel, acceleration, pins, pin_start, pin_motion, pin_velocity,
+                     steps, dt, drag, damping_stride, interactive):
+        """Advance runs between viscosity updates, yielding steps needing the full solver."""
+        advance = getattr(self.lib, 'gel_region_steps_v1', None)
+        if advance is None:
+            yield from range(steps)
+            return
+        pins = np.ascontiguousarray(pins, dtype=np.int32)
+        shape = (len(pins), 3)
+        acceleration = np.require(acceleration, dtype=np.float64, requirements=['C', 'A'])
+        args = (ct.byref(self.mesh), self.positions, self.velocities,
+                self.buffer(gel.mass, (self.mesh.nodes,)), self.inv_mass,
+                acceleration.ctypes.data, pins.ctypes.data, len(pins),
+                self.buffer(pin_start, shape), self.buffer(pin_motion, shape),
+                self.buffer(pin_velocity, shape), gel.shear, gel.bulk, dt, drag)
+        if not hasattr(self, 'step_trial'):
+            self.step_trial = np.empty((2, self.mesh.nodes, 3), dtype=np.float64)
+        i = 0
+        while i < steps:
+            end = steps
+            if damping_stride:
+                # The reference solver also damps the final partial interval.
+                end = min(steps - 1, i + damping_stride - 1 - i % damping_stride)
+            if i < end:
+                i = advance(*args, i, end, steps, interactive, self.step_trial.ctypes.data)
+            if i < steps:
+                yield i
+                i += 1
 
     def volume_ratios(self):
         result = np.empty(self.mesh.tets)

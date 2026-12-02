@@ -116,6 +116,8 @@ def test_armature():
 
 
 def test_xbone():
+    import xbone_dynamics as dynamics
+
     bpy.ops.object.xbone_add(enter_editmode=True)
     arm = bpy.context.edit_object.data
     arm.edit_bones.active.name = "Root"
@@ -136,6 +138,29 @@ def test_xbone():
     select_edit(arm, {"Finger_001_R"})
     assert bpy.ops.armature.batch_rename_hierarchy(base_name="Only", side='RIGHT') == {'FINISHED'}
     assert "Only_001_R" in arm.edit_bones and "Finger_001_L" in arm.edit_bones
+
+    # The preview can keep running while its driven joint and its pose override are renamed.
+    bpy.ops.object.mode_set(mode='POSE')
+    rig = bpy.context.object
+    cfg = rig.xbone_dynamics
+    chain = cfg.chains.add()
+    chain.root, chain.tip = "Only_001_R", "Finger_003_R"
+    cfg.enabled = True
+    for pb in rig.pose.bones:
+        pb.select = pb.name == "Only_001_R"
+    rig.pose.bones["Only_001_R"].xbone_dynamics_override.use_radius = True
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        dynamics._session.tick(3)
+        particles = [p.copy() for p in dynamics._session.chains[0].positions]
+        assert bpy.ops.armature.batch_rename_hierarchy(base_name="Live") == {'FINISHED'}
+        assert chain.root == dynamics._session.chains[0].names[0] == "Live_001"
+        assert rig.pose.bones["Live_001"].xbone_dynamics_override.use_radius
+        assert max((a - b).length for a, b in zip(particles, dynamics._session.chains[0].positions)) < 1e-5
+        dynamics._session.tick(2)
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    assert all(not pb.constraints for pb in rig.pose.bones)
 
 
 def test_shared_weight_conflict():
@@ -264,4 +289,4 @@ if __name__ == "__main__":
     test_shared_weight_conflict()
     test_general_batch_autonumber()
     test_multiple_armatures()
-    print("PASS hierarchy rename, native and layered skin weights, shared rigs and dynamics")
+    print("PASS hierarchy rename, native and layered skin weights, shared rigs, dynamics and live preview")

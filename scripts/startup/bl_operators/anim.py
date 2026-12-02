@@ -71,6 +71,7 @@ def batch_rename_bones(requests, *, auto_number):
     """Validate the final skin bindings across all rigs before changing a bone."""
     from collections import defaultdict
     from uuid import uuid4
+    from xbone_dynamics import pause_for_bone_rename
 
     moves = defaultdict(dict)
     changes = []
@@ -162,23 +163,24 @@ def batch_rename_bones(requests, *, auto_number):
             name = uuid4().hex
         reserved.add(name)
         temporary.append(name)
-    try:
-        # Free names that are needed by other selected bones (including swaps).
-        occupied = {name for renames in moves.values() for name in renames.values()}
-        for (bone, old, _), temp in zip(changes, temporary):
-            if old in occupied:
+    with pause_for_bone_rename(moves):
+        try:
+            # Free names that are needed by other selected bones (including swaps).
+            occupied = {name for renames in moves.values() for name in renames.values()}
+            for (bone, old, _), temp in zip(changes, temporary):
+                if old in occupied:
+                    bone.name = temp
+            for bone, _, target in changes:
+                bone.name = target
+                if bone.name != target:
+                    raise RuntimeError("Could not assign the exact name " + target)
+        except (RuntimeError, TypeError):
+            changed = [(bone, old, temp) for (bone, old, _), temp in zip(changes, temporary) if bone.name != old]
+            for bone, _, temp in changed:
                 bone.name = temp
-        for bone, _, target in changes:
-            bone.name = target
-            if bone.name != target:
-                raise RuntimeError("Could not assign the exact name " + target)
-    except (RuntimeError, TypeError):
-        changed = [(bone, old, temp) for (bone, old, _), temp in zip(changes, temporary) if bone.name != old]
-        for bone, _, temp in changed:
-            bone.name = temp
-        for bone, old, _ in changed:
-            bone.name = old
-        raise
+            for bone, old, _ in changed:
+                bone.name = old
+            raise
     return len(changes)
 
 

@@ -4,6 +4,7 @@
 import math
 import traceback
 import uuid
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import bpy
@@ -1255,6 +1256,25 @@ def start_preview(preview):
         stop_preview()
         raise
     redraw_preview_controls()
+
+
+@contextmanager
+def pause_for_bone_rename(armatures):
+    """Rebind the live constraint outputs and particle caches to the final joint names."""
+    old = _session
+    if old is None or old.rig.data not in armatures:
+        yield
+        return
+    stop_preview()
+    try:
+        yield
+    finally:
+        preview = Preview(old.rig, old.scene, old.layer)
+        for chain, previous in zip(preview.chains, old.chains, strict=True):
+            # Renaming preserves the topology and the rig's chain collection order.
+            chain.positions, chain.previous = previous.positions, previous.previous
+            chain.anchor, chain.previous_dt = previous.anchor, previous.previous_dt
+        start_preview(preview)
 
 
 @persistent

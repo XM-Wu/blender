@@ -155,6 +155,14 @@ class _BoundMesh:
         self.inv_mass = self.buffer(gel.inverse_mass, (self.mesh.nodes,))
         self.params.friction = gel.friction
 
+    def rest_geometry(self, gel):
+        # Preserve the addresses bound in _Mesh, including its topology and scratch.
+        inverse, volume, orientation = self.storage[3:6]
+        inverse[:] = gel.inverse
+        volume[:] = gel.volume
+        orientation[:] = gel.orientation
+        self.params.altitude = gel.min_altitude
+
     def set_contacts(self, floor, incline, ends, tool_v, radius):
         p = self.params
         p.floor = -float('inf') if floor is None else floor

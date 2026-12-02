@@ -93,6 +93,32 @@ def compare_grab_and_release():
         np.testing.assert_allclose(fast.x[fast.pinned], targets, atol=1e-12)
 
 
+def compare_rest_update():
+    reused = patch()
+    reused.kernels = live_kernels(reused)
+    buffers = tuple(array.ctypes.data for array in reused.kernels.storage)
+    rest = reused.rest.copy()
+    rest[2] += [-.001, .002, .004]
+    rest[4:] += [.001, -.0005, .0015]
+    material = (970., 2400., 30000., .8, .4)
+    reused.set_rest_geometry(rest, *material)
+    assert tuple(array.ctypes.data for array in reused.kernels.storage) == buffers
+    fresh = Gel(rest, reused.tets, reused.pinned, *material, reused.contact_faces)
+    for field in ('inverse', 'orientation', 'volume', 'mass', 'inverse_mass', 'stable_dt'):
+        np.testing.assert_allclose(getattr(reused, field), getattr(fresh, field))
+    for gel in (reused, fresh):
+        gel.x[:] = rest
+        gel.x[1] += [.0006, -.002, .0004]
+        gel.v[3] = [.02, .01, -.03]
+    acceleration = np.broadcast_to([0., 0., -9.81], rest.shape)
+    for i in range(5):
+        target = rest[fresh.pinned] + [0, -.0002 * i, .0004 * i]
+        for gel in (reused, fresh):
+            gel.advance(1 / 60, acceleration, -np.inf, None, None, 0., target)
+        np.testing.assert_allclose(reused.x, fresh.x, rtol=1e-10, atol=1e-11)
+        np.testing.assert_allclose(reused.v, fresh.v, rtol=1e-9, atol=1e-10)
+
+
 if __name__ == "__main__":
     kernels = live_kernels(patch())
     if kernels is not None:
@@ -105,4 +131,5 @@ if __name__ == "__main__":
         compare_grab_and_release()
         check_rejected_trial()
         compare_retention()
-        print("PASS regional native integration")
+        compare_rest_update()
+        print("PASS regional native integration, pin motion, retry, volume recovery and rest update")

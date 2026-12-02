@@ -100,37 +100,50 @@ class Gel:
         self.mesh_phase = None
         self.tets = tets
         self.pinned = np.array(pinned, dtype=bool)
-        q = self.x[tets]
-        basis = (q[:, 1:] - q[:, :1]).transpose(0, 2, 1)
-        determinant = np.linalg.det(basis)
-        self.volume = np.abs(determinant) / 6
-        if self.volume.min() < self.volume.sum() * 1e-12:
-            raise ValueError("Degenerate tetrahedron in the simulation mesh")
-        self.inverse = np.linalg.inv(basis)
-        self.grad = np.concatenate((-self.inverse.sum(axis=1, keepdims=True), self.inverse), axis=1)
-        self.orientation = np.sign(determinant)
         self.indices = tets.ravel()
-        self.nodal_volume = np.bincount(self.indices, np.repeat(self.volume / 4, 4))
         self.damping_edges = None
+        self.damping_topology = None
         if np.any(self.pinned):
             # Mass-lumped edge viscosity. Each tet contributes equally to its
             # six pairs, so the exchange is symmetric and local to the material.
             pairs = self.tets[:, ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))].reshape(-1, 2)
             edges, inverse = np.unique(np.sort(pairs, axis=1), axis=0, return_inverse=True)
-            volume = np.bincount(inverse.ravel(), np.repeat(self.volume, 6))
-            a, b = edges.T
-            self.damping_edges = a, b, volume / 12., np.where(self.pinned, 0., 1. / self.nodal_volume)
+            self.damping_topology = (*edges.T, inverse.ravel())
         self.surface = np.unique(surface) if surface is not None else np.arange(len(rest))
         self.surface_mask = np.zeros(len(rest), dtype=bool)
         self.surface_mask[self.surface] = True
         self.contact_faces = np.empty((0, 3), dtype=np.int32) if surface is None else surface
-        self.rest = self.x.copy()
         self.volume_retention = 0.
+        self.set_rest_geometry(self.x, density, shear, bulk, damping, friction)
+
+    def set_rest_geometry(self, rest, density, shear, bulk, damping, friction):
+        """Refresh the material reference after skin deformation on the same topology."""
+        rest = np.asarray(rest, dtype=np.float64)
+        if rest.shape != self.x.shape:
+            raise ValueError("Rest positions must match the simulation nodes")
+        q = rest[self.tets]
+        basis = (q[:, 1:] - q[:, :1]).transpose(0, 2, 1)
+        determinant = np.linalg.det(basis)
+        volume = np.abs(determinant) / 6
+        if not np.isfinite(volume).all() or volume.min() <= volume.sum() * 1e-12:
+            raise ValueError("Degenerate tetrahedron in the simulation mesh")
+        self.inverse = np.linalg.inv(basis)
+        self.volume = volume
+        self.grad = np.concatenate((-self.inverse.sum(axis=1, keepdims=True), self.inverse), axis=1)
+        self.orientation = np.sign(determinant)
+        self.nodal_volume = np.bincount(self.indices, np.repeat(volume / 4, 4))
+        if self.damping_topology is not None:
+            a, b, edge_map = self.damping_topology
+            weights = np.bincount(edge_map, np.repeat(volume, 6)) / 12.
+            self.damping_edges = a, b, weights, np.where(self.pinned, 0., 1. / self.nodal_volume)
+        self.rest = rest.copy()
         self.volume_shell = None
 
         # The altitude opposite vertex i is 1 / |grad N_i|. Bound the explicit
         # timestep by the smallest altitude and the longitudinal wave speed.
         self.min_altitude = 1.0 / np.linalg.norm(self.grad, axis=2).max()
+        if self.kernels:
+            self.kernels.rest_geometry(self)
         self.set_material(density, shear, bulk, damping, friction)
 
     def set_material(self, density, shear, bulk, damping, friction):

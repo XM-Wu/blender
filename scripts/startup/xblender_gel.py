@@ -648,14 +648,7 @@ class Simulation:
             rest = region.nodes(surface, self.signed_depth(self.cfg, self.meters, matrix))
             # Integrate relative to the moving skin. Transport the previous strain,
             # and convert world velocity into the new pose frame for this step.
-            nxt = Gel(rest, region.tets, region.pinned, *self.material, region.faces)
             base_velocity = (rest - gel.rest) / seconds
-            if interactive:
-                # A mouse jump is a change of reference pose, not an unlimited
-                # impact. Bound the velocity imparted both on motion and on stop.
-                speed = np.linalg.norm(base_velocity, axis=1, keepdims=True)
-                limit = min(.4 * nxt.contact_speed, .45 * nxt.min_altitude / seconds)
-                base_velocity *= np.minimum(1., limit / np.maximum(speed, 1e-15))
             strain = gel.x - gel.rest
             velocity = gel.v
             if interactive:
@@ -664,16 +657,21 @@ class Simulation:
                     strain = np.einsum('nij,nj->ni', rotations, strain)
                     previous = self.region_base_velocity if self.region_base_velocity is not None else 0.
                     velocity = previous + np.einsum('nij,nj->ni', rotations, velocity - previous)
-            nxt.x += strain
-            nxt.v[:] = velocity - base_velocity
-            nxt.kernels = live_kernels(nxt)
+            gel.set_rest_geometry(rest, *self.material)
             if interactive:
-                bad = nxt._volume_ratios() < .15
+                # Bound the impulse from a discontinuous edit in the new skin pose.
+                speed = np.linalg.norm(base_velocity, axis=1, keepdims=True)
+                limit = min(.4 * gel.contact_speed, .45 * gel.min_altitude / seconds)
+                base_velocity *= np.minimum(1., limit / np.maximum(speed, 1e-15))
+            gel.x[:] = rest + strain
+            gel.v[:] = velocity - base_velocity
+            if interactive:
+                bad = gel._volume_ratios() < .15
                 if bad.any():
                     affected = np.zeros(len(rest), dtype=bool)
-                    affected[nxt.tets[bad].ravel()] = True
-                    nxt.relax_region(affected)
-            self.gel, self.world = nxt, surface
+                    affected[gel.tets[bad].ravel()] = True
+                    gel.relax_region(affected)
+            self.world = surface
         self.region_base_velocity = base_velocity
         return self.gel.rest[self.gel.pinned].copy(), base_velocity
 

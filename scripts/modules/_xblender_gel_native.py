@@ -47,6 +47,10 @@ def _library():
         advance.restype = ct.c_int
         advance.argtypes = ([mesh] + [point] * 6 + [ct.c_int] + [point] * 3 +
                             [ct.c_double] * 4 + [ct.c_int] * 4 + [point])
+    retain = getattr(lib, 'gel_retain_surface_v1', None)
+    if retain is not None:
+        retain.restype = ct.c_int
+        retain.argtypes = [mesh, point, point, ct.c_int, point, ct.c_double, point]
     relax = getattr(lib, 'gel_relax_skin_v1', None)
     if relax is not None:
         array = np.ctypeslib.ndpointer
@@ -192,6 +196,20 @@ class _BoundMesh:
             if i < steps:
                 yield i
                 i += 1
+
+    def retain_surface(self, positions, open_faces, fraction):
+        retain = getattr(self.lib, 'gel_retain_surface_v1', None)
+        if retain is None or positions.dtype != np.float64 or not positions.flags.carray:
+            return None
+        nodes = self.mesh.nodes - self.mesh.faces
+        mask = np.ascontiguousarray(open_faces, dtype=np.uint8)
+        if mask.shape != (self.mesh.faces,):
+            raise ValueError("Invalid soft tissue face mask")
+        result = retain(ct.byref(self.mesh), self.positions, self.inv_mass, nodes,
+                        mask.ctypes.data, fraction, self.buffer(positions, (nodes, 3)))
+        if result < 0:
+            raise ValueError("Invalid soft tissue surface topology")
+        return bool(result)
 
     def volume_ratios(self):
         result = np.empty(self.mesh.tets)

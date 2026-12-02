@@ -392,6 +392,10 @@ class SurfaceRegion:
 
     def retain_surface(self, positions, gel, fraction):
         """Correct compressed tissue on the smoothed, contact-projected surface."""
+        if gel.kernels:
+            moved = gel.kernels.retain_surface(positions, self.open_faces, fraction)
+            if moved is not None:
+                return moved
         n = len(self.ids)
         apex = gel.x[n:]
         mobility = gel.inverse_mass[:n]

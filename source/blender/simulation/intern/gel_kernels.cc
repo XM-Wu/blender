@@ -411,6 +411,84 @@ GEL_EXPORT int gel_region_steps_v1(const Mesh &m,
   return step;
 }
 
+/* The region has one attached apex per surface triangle. All incident face
+ * corrections use the positions at the start of the Jacobi pass. */
+GEL_EXPORT int gel_retain_surface_v1(const Mesh &m,
+                                     const double *x,
+                                     const double *inv_mass,
+                                     const int surface_nodes,
+                                     const uint8_t *open_faces,
+                                     const double fraction,
+                                     double *positions)
+{
+  if (m.faces != m.tets || surface_nodes != m.nodes - m.faces) {
+    return -1;
+  }
+  for (int i = 0; i < 3 * m.faces; i++) {
+    if (m.face[i] < 0 || m.face[i] >= surface_nodes) {
+      return -1;
+    }
+  }
+  bool moved = false;
+  for (int pass = 0; pass < 32; pass++) {
+    bool active = false;
+    for (int f = 0; f < m.faces; f++) {
+      if (!open_faces[f]) {
+        continue;
+      }
+      const int32_t *ids = m.face + 3 * f;
+      const Vec apex = ReadVec(x + 3 * (surface_nodes + f));
+      const Vec u = ReadVec(positions + 3 * ids[0]) - apex;
+      const Vec v = ReadVec(positions + 3 * ids[1]) - apex;
+      const Vec w = ReadVec(positions + 3 * ids[2]) - apex;
+      const Vec vw = v.cross(w);
+      const double deficit = 6 * fraction * m.volume[f] - m.orientation[f] * u.dot(vw);
+      if (deficit <= 6e-5 * m.volume[f]) {
+        continue;
+      }
+      if (!active) {
+        for (int i = 0; i < surface_nodes; i++) {
+          double *s = m.scratch + 5 * i;
+          std::fill_n(s, 4, 0.);
+          s[4] = std::numeric_limits<double>::infinity();
+        }
+        active = true;
+      }
+      const Vec gradient[] = {vw, w.cross(u), u.cross(v)};
+      double denom = 0.;
+      for (int j = 0; j < 3; j++) {
+        denom += inv_mass[ids[j]] * gradient[j].squaredNorm();
+      }
+      const double gain = denom > 1e-24 ? m.orientation[f] * deficit / denom : 0.;
+      const double bound = 2 * m.volume[f] / std::max((v - u).cross(w - u).norm(), 1e-24);
+      for (int j = 0; j < 3; j++) {
+        double *s = m.scratch + 5 * ids[j];
+        WriteVec(s + 0) += (gain * inv_mass[ids[j]]) * gradient[j];
+        s[3]++;
+        s[4] = std::min(s[4], bound);
+      }
+    }
+    if (!active) {
+      break;
+    }
+    bool changed = false;
+    for (int i = 0; i < surface_nodes; i++) {
+      const double *s = m.scratch + 5 * i;
+      if (s[3] > 0.) {
+        Vec delta = ReadVec(s) / s[3];
+        delta *= std::min(1., s[4] / std::max(delta.norm(), 1e-24));
+        WriteVec(positions + 3 * i) += delta;
+        changed |= (delta.array() != 0.).any();
+      }
+    }
+    if (!changed) {
+      break;
+    }
+    moved = true;
+  }
+  return moved;
+}
+
 /* A single broad/narrow phase serves both projection and the line-search residual. */
 static double surface_contacts(const Mesh &m,
                                const double *x,

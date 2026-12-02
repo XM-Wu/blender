@@ -5,6 +5,7 @@ import numpy as np
 
 from _xblender_gel import Gel
 from _xblender_gel_native import live_kernels
+from _xblender_soft_body_region import SurfaceRegion
 
 
 def patch(pinned_surface=False, damping=2.0, mixed_orientation=False):
@@ -40,6 +41,21 @@ def compare_steps(*, pinned_surface=False, damping=2.0, mixed_orientation=False)
         assert accepted[0] < 1
 
 
+def compare_retention():
+    ref, fast = patch(), patch()
+    fast.kernels = live_kernels(fast)
+    region = SurfaceRegion.__new__(SurfaceRegion)
+    region.faces, region.ids = ref.contact_faces, np.arange(4)
+    for mask in ([True, True], [False, True], [False, False]):
+        region.open_faces = np.array(mask)
+        positions = ref.rest[:4].copy()
+        positions[1:, 2] -= [.004, .002, .006]
+        actual = positions.copy()
+        assert region.retain_surface(positions, ref, .98) == region.retain_surface(actual, fast, .98)
+        np.testing.assert_allclose(actual, positions, rtol=1e-10, atol=1e-12)
+        np.testing.assert_array_equal(actual[0], ref.rest[0])
+
+
 def check_rejected_trial():
     # All-prescribed nodes cannot escape a collapsing target. Arrange the first
     # rejected step on either side of the native double-buffer swap, and inspect
@@ -63,8 +79,10 @@ if __name__ == "__main__":
     kernels = live_kernels(patch())
     if kernels is not None:
         assert hasattr(kernels.lib, 'gel_region_steps_v1')
+        assert hasattr(kernels.lib, 'gel_retain_surface_v1')
         compare_steps()
         compare_steps(damping=0., mixed_orientation=True)
         compare_steps(pinned_surface=True)
         check_rejected_trial()
+        compare_retention()
         print("PASS regional native integration")

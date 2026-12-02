@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tetrahedral soft tissue attached to a weighted patch of a deforming mesh."""
 
+from functools import cache
+
 import numpy as np
 from mathutils import Vector
 from mathutils.geometry import closest_point_on_tri
@@ -21,7 +23,7 @@ def region_slot(obj, *, include_cache=False):
             if include_cache:
                 count += 1
             continue
-        if mod.type not in DEFORM_TYPES:
+        if mod.type != 'COLLISION' and mod.type not in DEFORM_TYPES:
             break
         count += 1
     return count
@@ -35,7 +37,76 @@ def group_weights(obj, name, missing):
                      for v in obj.data.vertices])
 
 
-def weld_patch_seams(points, rest, faces, pin_class):
+def proxy_deformation(obj, ids):
+    """Inputs used to preserve deforming seams and validate new proxy edges."""
+    prefix = list(obj.modifiers)[:region_slot(obj, include_cache=True)]
+    # A Hook can target individual vertex indices; smoothing, bound cages and
+    # normal-based displacement can distinguish the two sides of a split seam.
+    can_weld = all(m.type in {'ARMATURE', 'COLLISION', 'NODES'} for m in prefix)
+    mesh = obj.data
+    shapes = mesh.shape_keys.key_blocks if mesh.shape_keys else ()
+    group_names = {key.vertex_group for key in shapes}
+    layer_names = set()
+    bone_groups = []
+    skin_prefix = obj.get("_skin_source")
+    for mod in prefix:
+        if mod.type != 'ARMATURE' or not mod.object:
+            continue
+        group_names.add(mod.vertex_group)
+        if mod.use_vertex_groups:
+            bones = {b.name for b in mod.object.data.bones if b.use_deform}
+            group_names.update(bones)
+            bone_groups.append({g.index for g in obj.vertex_groups if g.name in bones})
+            if isinstance(skin_prefix, str) and skin_prefix and obj.get("_skin_armature") == mod.object:
+                layer_names.update(f"{skin_prefix}_r{g.skin_channel}" for g in obj.vertex_groups
+                                   if g.name in bones and g.skin_channel)
+    group_ids = {g.index for g in obj.vertex_groups if g.name in group_names}
+    channels = [a for a in mesh.attributes if a.name in layer_names
+                and a.domain == 'POINT' and a.data_type == 'FLOAT']
+    @cache
+    def deformation(vertex):
+        source = int(ids[vertex])
+        groups = tuple(sorted((g.group, g.weight) for g in mesh.vertices[source].groups
+                              if g.group in group_ids))
+        return groups, tuple(a.data[source].value for a in channels)
+
+    @cache
+    def support(vertex):
+        groups, layer_weights = deformation(vertex)
+        active = {g for g, w in groups if w > 0.}
+        sets = [active & bones for bones in bone_groups]
+        if channels:
+            sets.append({i for i, weight in enumerate(layer_weights) if weight > 0.})
+        # Empty sets designate vertices that ride the object instead of a bone.
+        return tuple(s or {-1} for s in sets)
+
+    poses = []
+    if shapes:
+        coords = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+
+        def coordinates(key):
+            key.data.foreach_get("co", coords.ravel())
+            return coords[ids].astype(float)
+
+        basis = coordinates(shapes[0])
+        poses.append(basis)
+        for shape in list(shapes)[1:]:
+            points = coordinates(shape)
+            if mesh.shape_keys.use_relative:
+                reference = basis if shape.relative_key == shapes[0] else coordinates(shape.relative_key)
+                delta = points - reference
+                group = obj.vertex_groups.get(shape.vertex_group)
+                if group:
+                    delta *= np.array([dict(deformation(v)[0]).get(group.index, 0.)
+                                       for v in range(len(ids))])[:, None]
+                if np.any(delta):
+                    poses.extend(basis + delta * value for value in (shape.slider_min, shape.slider_max) if value)
+            else:
+                poses.append(points)
+    return can_weld, deformation, support if bone_groups or channels else None, poses
+
+
+def weld_patch_seams(points, rest, faces, pin_class, deformation, poses):
     """Join matching, oppositely wound open edges on the simulation copy only."""
     directed = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
     _, first, counts = np.unique(np.sort(directed, axis=1), axis=0, return_index=True, return_counts=True)
@@ -61,13 +132,15 @@ def weld_patch_seams(points, rest, faces, pin_class):
             normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
             if normals[0] @ normals[1] <= 0:
                 continue
-            if location[a] == location[d] and location[b] == location[c] and location[a] != location[b]:
+            if (location[a] == location[d] and location[b] == location[c] and location[a] != location[b]
+                    and deformation(a) == deformation(d) and deformation(b) == deformation(c)
+                    and all(np.array_equal(p[a], p[d]) and np.array_equal(p[b], p[c]) for p in poses)):
                 parent[root(d)] = root(a)
                 parent[root(c)] = root(b)
     return np.array([root(i) for i in range(len(points))])
 
 
-def simplify_patch(points, faces, pin_class, ratio):
+def simplify_patch(points, faces, pin_class, ratio, support, shape_poses):
     """Collapse short edges of thin triangles without crossing seams or pin boundaries."""
     remap = np.arange(len(points))
     lengths = np.linalg.norm(points[faces] - points[np.roll(faces, 1, axis=1)], axis=2)
@@ -90,7 +163,10 @@ def simplify_patch(points, faces, pin_class, ratio):
         for i in thin[np.argsort(height[thin])]:
             side = edges[i].argmin()
             a, b = faces[i, side], faces[i, (side + 1) % 3]
-            if a in changed or b in changed or edges[i, side] > 2 * threshold or pin_class[a] != pin_class[b]:
+            # Explicit pins carry their own skinned or externally driven target.
+            # Interpolating a removed pin from its one-ring mixes in free nodes.
+            if (a in changed or b in changed or edges[i, side] > 2 * threshold
+                    or pin_class[a] != pin_class[b] or pin_class[b] >= 2):
                 continue
             fa, fb = set(incident[a]), set(incident[b])
             shared = sorted(fa & fb)
@@ -117,6 +193,14 @@ def simplify_patch(points, faces, pin_class, ratio):
                 continue
             local = faces[remaining].copy()
             local[local == b] = a
+            if support:
+                # A newly introduced edge between individually rigid patches
+                # can collapse under a pose that leaves every authored face valid.
+                # Keep gradual blends eligible when the endpoints share a bone.
+                added = set(np.unique(local)) - set(around_a.ravel())
+                if any(sa.isdisjoint(sc) for c in added | {b}
+                       for sa, sc in zip(support(a), support(c))):
+                    continue
             if set(map(tuple, np.sort(local, axis=1))) & set(map(tuple, np.sort(around_a, axis=1))):
                 continue
             p = points[local]
@@ -125,6 +209,8 @@ def simplify_patch(points, faces, pin_class, ratio):
                 continue
             new_edges = np.linalg.norm(p - np.roll(p, -1, axis=1), axis=2)
             if np.any(np.linalg.norm(new_area, axis=1) < new_edges.max(axis=1) * height[sorted(fb)].min()):
+                continue
+            if any(not preserves_shape_faces(pose, faces[remaining], local) for pose in shape_poses):
                 continue
             changed.update(around_a.ravel())
             changed.update(neighbors)
@@ -135,6 +221,14 @@ def simplify_patch(points, faces, pin_class, ratio):
             break
         faces = faces[~remove]
     return faces, remap
+
+
+def preserves_shape_faces(pose, old_faces, new_faces):
+    a, b, c = pose[old_faces].transpose(1, 0, 2)
+    old_normals = np.cross(b - a, c - a)
+    a, b, c = pose[new_faces].transpose(1, 0, 2)
+    new_normals = np.cross(b - a, c - a)
+    return np.all(np.einsum('ij,ij->i', new_normals, old_normals) > 0.)
 
 
 class SurfaceRegion:
@@ -182,8 +276,11 @@ class SurfaceRegion:
         else:
             rest = np.empty((len(mesh.vertices), 3), dtype=np.float32)
             mesh.vertices.foreach_get("co", rest.ravel())
-            seam = weld_patch_seams(points, rest[self.output_ids], faces, pin_class)
-            faces, remap = simplify_patch(points, seam[faces], pin_class, .8 if proxy == 'FAST' else .35)
+            can_weld, deformation, support, poses = proxy_deformation(obj, self.output_ids)
+            seam = (weld_patch_seams(points, rest[self.output_ids], faces, pin_class, deformation, poses)
+                    if can_weld else np.arange(len(points)))
+            faces, remap = simplify_patch(points, seam[faces], pin_class, .8 if proxy == 'FAST' else .35,
+                                          support, poses)
         retained, indices = np.unique(faces, return_inverse=True)
         self.faces = indices.reshape(-1, 3)
         self.ids = self.output_ids[retained]

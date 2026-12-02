@@ -119,8 +119,9 @@ def follows_skin(obj):
 def simulation_input(context, obj):
     if not follows_skin(obj):
         return None
-    count = region_slot(obj)
-    if not count and not obj.data.shape_keys:
+    prefix = list(obj.modifiers)[:region_slot(obj, include_cache=True)]
+    deformers = {m.name for m in prefix if m.type not in {'NODES', 'COLLISION'}}
+    if not deformers and not obj.data.shape_keys:
         return None
     # Sample the deform-only input, excluding the preview/cache itself and downstream
     # topology changes. Share the original mesh, shape keys, rig and animation.
@@ -129,10 +130,8 @@ def simulation_input(context, obj):
         source.name = "Soft Body Input"
         source[LIVE_TAG] = True
         for mod in list(source.modifiers):
-            if mod.type == 'NODES' and mod.node_group and mod.node_group.get(CACHE_TAG):
+            if mod.name not in deformers:
                 source.modifiers.remove(mod)
-        for mod in list(source.modifiers)[count:]:
-            source.modifiers.remove(mod)
         follow = source.constraints.new('COPY_TRANSFORMS')
         follow.target = obj
         source.hide_render = source.hide_select = True
@@ -591,7 +590,8 @@ class Simulation:
             explicit = pinned.copy()
             self.core_weights = None
             if self.after_skin and pin_matrix is None:
-                if pinning is None:
+                bone_parent = obj.parent is not None and obj.parent_type == 'BONE'
+                if pinning is None or (solid is not None and bone_parent and not explicit.any()):
                     # Carry the interior with the skeleton and leave the shell dynamic.
                     shell = nodes[-len(self.skin_triangles):]
                     pinned[:-len(shell)] = True
@@ -912,6 +912,13 @@ class Simulation:
                     project_skin_contacts(positions, current, radius, floor, incline)
                     if gel.mesh_contacts:
                         self.contacts.project(before, positions, None, ~gel.pinned[:len(positions)], 0., 1., seconds, cfg.friction)
+            if cfg.pin_group:
+                # Display smoothing and contact projection must respect the
+                # same kinematic targets as the material, including moving pins.
+                fixed = self.region.pin_weights > .5
+                positions[fixed] = gel.x[:len(positions)][fixed]
+                if self.skin_previous is not None:
+                    self.skin_previous[fixed] = positions[fixed]
             delta[self.region.output_ids] = self.region.display_offsets(positions - self.world)
             if retention and self.region.shells:
                 def project(previous, points, mobile):

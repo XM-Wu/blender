@@ -963,7 +963,160 @@ def pose_mode_skin_test():
     print("PASS paused Pose Mode, skinned volume pins, moving core, region and timeline bake")
 
 
+def proxy_skin_binding_test():
+    from mathutils import Matrix
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = bpy.context
+    ctx.scene.use_gravity = False
+    bpy.ops.object.armature_add()
+    rig = ctx.object
+    bone = rig.pose.bones[0]
+    verts = [(-1, 0, 0), (0, 0, 0), (0, 1, 0), (-1, 1, 0),
+             (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+    mesh = bpy.data.meshes.new("Split seam")
+    mesh.from_pydata(verts, [], [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7)])
+    obj = bpy.data.objects.new("Split seam", mesh)
+    ctx.collection.objects.link(obj)
+    collision = obj.modifiers.new("Collision", 'COLLISION')
+    skin = obj.modifiers.new("Skin", 'ARMATURE')
+    skin.object = rig
+    influence = obj.vertex_groups.new(name=bone.name)
+    influence.add(list(range(4, 8)), 1., 'REPLACE')
+    assert gel_ui.follows_skin(obj)
+    src = gel_ui.simulation_input(ctx, obj)
+    try:
+        assert [m.type for m in src.modifiers] == ['ARMATURE']
+        bone.matrix = Matrix.Translation((.03, 0., 0.)) @ bone.matrix
+        np.testing.assert_allclose(coordinates(src), coordinates(obj), atol=1e-7)
+        np.testing.assert_allclose(coordinates(src)[4:, 0], np.array(verts)[4:, 0] + .03, atol=1e-6)
+    finally:
+        bpy.data.objects.remove(src, do_unlink=True)
+    bone.matrix_basis = Matrix.Identity(4)
+    region = obj.vertex_groups.new(name="Region")
+    region.add(list(range(8)), 1., 'REPLACE')
+    cfg = obj.volumetric_gel
+    cfg.enabled, cfg.region_group, cfg.ground_mode = True, region.name, 'OFF'
+    for proxy in ('BALANCED', 'FAST'):
+        cfg.region_proxy = proxy
+        ctx.view_layer.update()
+        live = gel_ui.LiveGel(ctx, obj)
+        try:
+            assert list(obj.modifiers) == [collision, skin, live.mod]
+            assert len(live.sim.region.ids) == 8
+            bone.matrix = Matrix.Translation((-1., 0., 0.)) @ bone.matrix
+            ctx.view_layer.update()
+            live.step(ctx, 1 / 60)
+            after_skin = coordinates(live.source_obj)
+            np.testing.assert_allclose(live.sim.world, after_skin[live.sim.region.ids], atol=1e-6)
+        finally:
+            gel_ui.clean_live_data()
+            bone.matrix_basis = Matrix.Identity(4)
+            ctx.view_layer.update()
+    # Identical skinning may be welded unless a shape key can open the seam.
+    influence.add(list(range(4)), 1., 'REPLACE')
+    weights = np.ones(len(verts))
+    rest = np.asarray(verts, dtype=float)
+    assert len(gel_ui.SurfaceRegion(obj, weights, None, rest).ids) == 6
+    obj.shape_key_add(name="Basis")
+    shape = obj.shape_key_add(name="Split")
+    for i in range(4, 8):
+        shape.data[i].co.x += .1
+    assert len(gel_ui.SurfaceRegion(obj, weights, None, rest).ids) == 8
+    print("PASS regional proxy seams, armature after Collision, and shape-key influences")
+
+
+def proxy_pin_test():
+    from mathutils import Matrix
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = bpy.context
+    ctx.scene.use_gravity = False
+    bpy.ops.object.armature_add()
+    rig = ctx.object
+    bone = rig.pose.bones[0]
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=.4)
+    obj = ctx.object
+    obj.parent, obj.parent_type, obj.parent_bone = rig, 'BONE', bone.name
+    group = obj.vertex_groups.new(name="All")
+    group.add(list(range(len(obj.data.vertices))), 1., 'REPLACE')
+    cfg = obj.volumetric_gel
+    cfg.region_group, cfg.ground_mode = group.name, 'OFF'
+    for proxy in ('BALANCED', 'FAST'):
+        cfg.region_proxy = proxy
+        ctx.view_layer.update()
+        sim = gel_ui.Simulation(ctx, obj, cfg)
+        before = sim.world.mean(0)
+        bone.matrix = Matrix.Translation((.1, 0., 0.)) @ bone.matrix
+        ctx.view_layer.update()
+        for _ in range(9):
+            delta = sim.step(ctx, 1 / 60, interactive=True)
+        visible = gel_ui.transform(sim.source + delta, obj.matrix_world)
+        assert (visible.mean(0) - before)[0] > .05
+    obj.parent = None
+    ctx.view_layer.update()
+    free = gel_ui.Simulation(ctx, obj, cfg)
+    assert free.region is None and not free.gel.pinned.any()
+
+    # The short edges straddle thin triangles, so a mixed pinned/free strip
+    # exercises both proxy simplification and display-space interpolation.
+    xs = [0., .02, .4, .42, .8, .82, 1.2, 1.22]
+    verts = [(x, y * .45, .003 * math.sin(x * 7 + y)) for y in range(4) for x in xs]
+    faces = []
+    cols = len(xs)
+    for y in range(3):
+        for x in range(cols - 1):
+            i = cols * y + x
+            faces.extend(((i, i + 1, i + cols + 1), (i, i + cols + 1, i + cols)))
+    mesh = bpy.data.meshes.new("Pinned strip")
+    mesh.from_pydata(verts, [], faces)
+    strip = bpy.data.objects.new("Pinned strip", mesh)
+    ctx.collection.objects.link(strip)
+    pins = np.repeat(np.arange(4) == 1, cols)
+    rest = np.asarray(verts)
+    patch = gel_ui.SurfaceRegion(strip, np.ones(len(verts)), pins, rest, 'FAST')
+    assert len(patch.ids) < len(verts)
+    offsets = np.ones((len(patch.ids), 3))
+    # Each pinned vertex has its own prescribed target, as on a rotating rig.
+    fixed = patch.ids[pins[patch.ids]]
+    offsets[pins[patch.ids]] = rest[fixed] * .25
+    delta = patch.display_offsets(offsets)
+    output_pins = pins[patch.output_ids]
+    np.testing.assert_allclose(delta[output_pins], rest[patch.output_ids[output_pins]] * .25)
+    print("PASS bone-parented solid core and exact nodal targets on simplified pin boundaries")
+
+    def proxy():
+        return gel_ui.SurfaceRegion(strip, np.ones(len(verts)), None, rest, 'FAST')
+
+    def added_edges(patch):
+        authored = {tuple(sorted(e.vertices[:])) for e in mesh.edges}
+        return {tuple(sorted(pair)) for pair in patch.ids[patch.edges]} - authored
+
+    unskinned = proxy()
+    a, b = min(added_edges(unskinned))
+    strip.modifiers.new("Skin", 'ARMATURE').object = rig
+    moving = strip.vertex_groups.new(name=bone.name)
+    moving.add([int(a)], 1., 'REPLACE')
+    # Moving a to b collapses the proposed edge while leaving every source
+    # triangle nondegenerate. Never create this cross-joint edge.
+    assert (a, b) not in added_edges(proxy())
+    for i in range(len(verts)):
+        moving.add([i], .25 + .5 * i / len(verts), 'REPLACE')
+    assert len(proxy().ids) == len(unskinned.ids)
+
+    strip.shape_key_add(name="Basis")
+    shape = strip.shape_key_add(name="Fold")
+    shape.data[int(a)].co = shape.data[int(b)].co
+    posed = np.array([v.co[:] for v in shape.data])
+    tri = posed[np.array(faces)]
+    assert np.min(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)) > 1e-6
+    assert (a, b) not in added_edges(proxy())
+    print("PASS proxy edge compatibility across bone motion, gradual weights and shape keys")
+
+
 if __name__ == "__main__":
+    proxy_skin_binding_test()
+    proxy_pin_test()
     material_test()
     regional_soft_body_test()
     live_motion_continuity_test()

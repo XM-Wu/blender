@@ -1143,6 +1143,8 @@ class LiveGel:
 
     def __init__(self, context, obj, *, compact_region=True):
         self.obj, self.layer = obj, context.view_layer
+        self.wake_timer = None
+        self.wake_window = None
         self.source_obj = simulation_input(context, obj)
         self.sim = Simulation(context, obj, obj.volumetric_gel, self.source_obj)
         self.binding = self.signature()
@@ -1262,6 +1264,18 @@ class LiveGel:
         if steps:
             self.step(bpy.context, steps * self.STEP, defer_output=not bpy.app.background)
         return delay
+
+    def remove_wake_timer(self):
+        if self.wake_timer is not None:
+            try:
+                wm = bpy.context.window_manager
+                # Closing a window frees its timers on the native side.
+                if wm and any(window == self.wake_window for window in wm.windows):
+                    wm.event_timer_remove(self.wake_timer)
+            except (ReferenceError, RuntimeError):
+                pass
+            self.wake_timer = None
+            self.wake_window = None
 
 
 def pause_playback(scene, *, restore):
@@ -1513,6 +1527,7 @@ def stop_live(from_timer=False):
     if _live is not None:
         previous = _live
         _live = None
+        previous.remove_wake_timer()
         if isinstance(previous, GelBake) and previous.persisted_index:
             cached = cache_modifier(previous.obj)
             if cached:
@@ -1546,10 +1561,18 @@ def start_live(context, obj):
         else:
             pause_playback(context.scene, restore=False)
             _live = LiveGel(context, obj)
+        bpy.app.timers.register(live_tick, first_interval=_live.STEP)
+        if obj.volumetric_gel.simulation_mode == 'LIVE' and not bpy.app.background and context.window:
+            # The window manager can otherwise sleep through an application timer's
+            # deadline before the next draw. Only live_tick advances the simulation.
+            _live.wake_timer = context.window_manager.event_timer_add(_live.STEP, window=context.window)
+            _live.wake_window = context.window
     except Exception:
-        clean_live_data()
+        if _live is None:
+            clean_live_data()
+        else:
+            stop_live()
         raise
-    bpy.app.timers.register(live_tick, first_interval=_live.STEP)
     redraw_preview_controls()
 
 
@@ -1902,6 +1925,8 @@ def unregister():
     else:
         if bpy.app.timers.is_registered(live_tick):
             bpy.app.timers.unregister(live_tick)
+        if _live is not None:
+            _live.remove_wake_timer()
         _live = None
     for km, item in _keymaps:
         km.keymap_items.remove(item)

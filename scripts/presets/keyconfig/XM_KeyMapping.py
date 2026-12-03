@@ -80,6 +80,11 @@ def _keymap_items(keyconfig_data, km_name):
 
 
 def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
+    for operator, event, _options in _keymap_items(keyconfig_data, "Node Editor"):
+        if operator == "node.join" and event == {"type": 'J', "value": 'PRESS', "ctrl": True}:
+            event["type"] = 'C'
+            del event["ctrl"]
+
     for mode in ("Weight Paint", "Sculpt", "Retopology"):
         _append_item(keyconfig_data, mode, ("wm.call_panel", {"type": 'SPACE', "value": 'PRESS'},
                      {"properties": [("name", "VIEW3D_PT_held_brush_settings"), ("close_on_release", True)]}))

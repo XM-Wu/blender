@@ -976,7 +976,9 @@ bool WeightPaintStroke::test_start(wmOperator *op, const float2 mouse)
   defbase_tot = mesh.vertex_group_names.count();
   defbase_sel = BKE_object_defgroup_selected_get(&ob, defbase_tot, &defbase_tot_sel);
 
-  if (ts.multipaint && defbase_tot_sel > 1) {
+  const bool multipaint = ts.multipaint && defbase_tot_sel > 1 &&
+                          !IDP_GetPropertyFromGroup_null(ob.id.properties, "_paint_other_groups");
+  if (multipaint) {
     int i;
     bDeformGroup *dg;
 
@@ -1009,7 +1011,7 @@ bool WeightPaintStroke::test_start(wmOperator *op, const float2 mouse)
   wpd->defbase_tot = defbase_tot;
   wpd->defbase_sel = defbase_sel;
   wpd->defbase_tot_sel = defbase_tot_sel > 1 ? defbase_tot_sel : 1;
-  wpd->do_multipaint = (ts.multipaint && defbase_tot_sel > 1);
+  wpd->do_multipaint = multipaint;
 
   /* set up auto-normalize, and generate map for detecting which
    * vgroups affect deform bones */
@@ -1809,9 +1811,10 @@ void WeightPaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &strok
   wpi.vgroup_unlocked = wpd->vgroup_unlocked;
   wpi.do_flip = ss.cache->toggle_settings.invert;
   wpi.do_multipaint = wpd->do_multipaint;
-  wpi.do_auto_normalize = ((ts.auto_normalize != 0) && (wpi.vgroup_validmap != nullptr) &&
+  const bool other_groups = IDP_GetPropertyFromGroup_null(ob->id.properties, "_paint_other_groups");
+  wpi.do_auto_normalize = (!other_groups && (ts.auto_normalize != 0) && (wpi.vgroup_validmap != nullptr) &&
                            (wpi.do_multipaint || wpi.vgroup_validmap[wpi.active.index]));
-  wpi.do_lock_relative = wpd->do_lock_relative;
+  wpi.do_lock_relative = !other_groups && wpd->do_lock_relative;
   wpi.is_normalized = wpi.do_auto_normalize || wpi.do_lock_relative;
   wpi.brush_alpha_value = brush_alpha_value;
 

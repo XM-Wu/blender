@@ -418,7 +418,8 @@ def check_weight_edge_filters():
     channel = prefix + str(state.influence)
     other = prefix + str(obj.vertex_groups["Arm.L"].skin_channel)
     start = [0, 1, 1, 0, .25, .25, .375]
-    for mode, expected in (('BLUR', [.5, .75, .75, .5]), ('GROW', [1, 1, 1, 1]), ('SHRINK', [0, 0, 0, 0])):
+    cases = (('BLUR', [.5, .75, .75, .5]), ('GROW', [1, 1, 1, 1]), ('SHRINK', [0, 0, 0, 0]))
+    for mode, expected in cases:
         skin.write_values(obj.data, channel, start)
         skin.write_values(obj.data, other, [.6, 0, 0, .6, 0, 0, 0])
         skin.composite(obj)
@@ -433,6 +434,25 @@ def check_weight_edge_filters():
         v.select = v.index in (1, 2)
     assert bpy.ops.paint.skin_weight_edge(mode='GROW', steps=3) == {'FINISHED'}
     np.testing.assert_array_equal(skin.read_values(obj.data, prefix + "mask"), [1, 1, 1, 0, 0, 0, 0])
+    saved_layer = skin.read_values(obj.data, channel).copy()
+    assert bpy.ops.paint.skin_source(layered=False) == {'FINISHED'}
+    group = obj.vertex_groups["Arm.R"]
+    obj.vertex_groups.active_index = group.index
+    for index, weight in enumerate(start):
+        group.add([index], weight, 'REPLACE')
+    assert bpy.ops.paint.skin_weight_edge(mode='BLUR') == {'FINISHED'}
+    weights = skin.native_weights(obj, {group.index: group.name})
+    np.testing.assert_allclose(weights[group.name], [0, .75, .75, 0] + start[4:])
+    obj.data.use_paint_mask_vertex = False
+    for mode, expected in cases:
+        for index, weight in enumerate(start):
+            group.add([index], weight, 'REPLACE')
+        assert bpy.ops.paint.skin_weight_edge(mode=mode) == {'FINISHED'}
+        weights = skin.native_weights(obj, {group.index: group.name})
+        np.testing.assert_allclose(weights[group.name], expected + start[4:])
+    np.testing.assert_array_equal(skin.read_values(obj.data, channel), saved_layer)
+    group.lock_weight = True
+    assert not bpy.ops.paint.skin_weight_edge.poll()
 
 
 def check_cross_seam_mirroring():

@@ -15,16 +15,27 @@
 #ifdef RNA_RUNTIME
 
 #  include "BLI_listbase.hh"
+#  include "BLI_rect.hh"
+
+#  include "DNA_action_types.h"
+#  include "DNA_armature_types.h"
+#  include "DNA_scene_types.h"
 
 #  include "BKE_context.hh"
 #  include "BKE_global.hh"
+#  include "BKE_layer.hh"
+#  include "BKE_object.hh"
 #  include "BKE_scene.hh"
 #  include "BKE_screen.hh"
 
+#  include "ED_armature.hh"
 #  include "ED_fileselect.hh"
 #  include "ED_screen.hh"
 #  include "ED_text.hh"
 #  include "ED_view3d.hh"
+#  include "GPU_select.hh"
+#  include "RNA_access.hh"
+#  include "RNA_prototypes.hh"
 
 #  include "WM_api.hh"
 
@@ -48,6 +59,55 @@ int rna_object_type_visibility_icon_get_common(int object_type_exclude_viewport,
 static float rna_RegionView3D_retopology_depth_bias(RegionView3D *rv3d, Object *object)
 {
   return ED_view3d_retopology_depth_bias(*rv3d, *object);
+}
+
+static void rna_RegionView3D_pick_deform_bone(RegionView3D *rv3d,
+                                               bContext *C,
+                                               Object *rig,
+                                               const int location[2],
+                                               PointerRNA *r_bone)
+{
+  *r_bone = {};
+  if (G.background || rig->type != OB_ARMATURE || rig->mode == OB_MODE_EDIT ||
+      CTX_wm_region_view3d(C) != rv3d)
+  {
+    return;
+  }
+  ViewContext vc = ED_view3d_viewcontext_init(C, CTX_data_ensure_evaluated_depsgraph(C));
+  BKE_view_layer_synced_ensure(*vc.bmain, vc.scene, vc.view_layer);
+  Base *base = BKE_view_layer_base_find(vc.view_layer, rig);
+  if (!base || !BASE_SELECTABLE(vc.v3d, base)) {
+    return;
+  }
+
+  view3d_operator_needs_gpu(C);
+  BKE_object_update_select_id(vc.bmain);
+  rcti rect;
+  BLI_rcti_init_pt_radius(&rect, location, int(4 * U.pixelsize));
+  GPUSelectBuffer buffer;
+  const int hits = view3d_gpu_select_with_id_filter(
+      &vc, &buffer, &rect, VIEW3D_SELECT_PICK_ALL, VIEW3D_SELECT_FILTER_NOP, uint(-1));
+  if (hits <= 0) {
+    return;
+  }
+  bArmature *armature = id_cast<bArmature *>(rig->data);
+  Bone *nearest = nullptr;
+  uint nearest_depth = 0;
+  for (const GPUSelectResult &hit : buffer.storage.as_span().take_front(hits)) {
+    if (!ED_armature_selectresult_is_bone(hit) || (nearest && hit.depth >= nearest_depth)) {
+      continue;
+    }
+    bPoseChannel *pchan = nullptr;
+    ED_armature_base_and_pchan_from_select_buffer({base}, hit.id, &pchan);
+    Bone *bone = pchan ? pchan->bone_get(*armature) : nullptr;
+    if (bone && !(bone->flag & (BONE_NO_DEFORM | BONE_UNSELECTABLE))) {
+      nearest = bone;
+      nearest_depth = hit.depth;
+    }
+  }
+  if (nearest) {
+    *r_bone = RNA_pointer_create_discrete(&armature->id, RNA_Bone, nearest);
+  }
 }
 
 static void rna_RegionView3D_update(ID *id, RegionView3D *rv3d, bContext *C)
@@ -121,6 +181,18 @@ void RNA_api_region_view3d(StructRNA *srna)
   PropertyRNA *object = RNA_def_pointer(func, "object", "Object", "Object", "Retopology cage");
   RNA_def_parameter_flags(object, PROP_NEVER_NULL, PARM_REQUIRED);
   RNA_def_function_return(func, RNA_def_float(func, "bias", 0.0f, 0.0f, FLT_MAX, "Bias", "", 0.0f, 1.0f));
+
+  func = RNA_def_function(srna, "pick_deform_bone", "rna_RegionView3D_pick_deform_bone");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  RNA_def_function_ui_description(
+      func, "Find a drawn deform bone of the given armature at a region pixel");
+  PropertyRNA *parm = RNA_def_pointer(func, "armature", "Object", "", "Armature to pick from");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+  parm = RNA_def_int_vector(
+      func, "location", 2, nullptr, INT_MIN, INT_MAX, "", "Region pixel coordinates", INT_MIN, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "bone", "Bone", "", "Hit bone, or None");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_RNAPTR | PARM_OUTPUT);
 }
 
 void RNA_api_space_node(StructRNA *srna)

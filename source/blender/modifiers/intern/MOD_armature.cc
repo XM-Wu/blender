@@ -129,7 +129,10 @@ static StringRefNull layer_source(const Object &ob, const ArmatureModifierData &
     const IDProperty *rig = IDP_GetPropertyTypeFromGroup(
         ob.id.properties, "_skin_armature", IDP_ID);
     if (rig && IDP_ID_get(rig) == &armature.object->id) {
-      return IDP_group_lookup_string(*ob.id.properties, "_skin_source").value_or("");
+      if (auto source = IDP_group_lookup_string(*ob.id.properties, "_skin_source")) {
+        return *source;
+      }
+      return IDP_group_lookup_string(*ob.id.properties, "_skin_deform_source").value_or("");
     }
   }
   return "";

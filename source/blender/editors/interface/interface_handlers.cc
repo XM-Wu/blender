@@ -10789,6 +10789,69 @@ static int uilist_get_increment(const uiList *list, const int type)
   return increment;
 }
 
+static void vertex_group_list_select(bContext *C, uiList *list, Button *but, const wmEvent *event)
+{
+  PointerRNA object = RNA_id_pointer_create(but->rnapoin.owner_id);
+  const int active = RNA_property_int_get(&but->rnapoin, but->rnaprop);
+  const int clicked = int(but->hardmax);
+  Vector<PointerRNA> groups;
+  Vector<int> visible;
+  RNA_BEGIN (&object, group, "vertex_groups") {
+    const int index = groups.size();
+    groups.append(group);
+    if (uilist_item_index_is_filtered_visible(list, index)) {
+      visible.append(index);
+    }
+  }
+  RNA_END;
+  if (const int *order = list->dyn_data->items_filter_neworder) {
+    const Vector<int> original = visible;
+    for (const int i : original.index_range()) {
+      visible[order[i]] = original[i];
+    }
+  }
+  const bool extend = event->modifier & KM_CTRL;
+  const bool range = event->modifier & KM_SHIFT;
+  int next_active = clicked;
+  if (extend && !range) {
+    if (groups.index_range().contains(active)) {
+      RNA_boolean_set(&groups[active], "select", true);
+    }
+    const bool select = !RNA_boolean_get(&groups[clicked], "select");
+    RNA_boolean_set(&groups[clicked], "select", select);
+    if (!select) {
+      next_active = active;
+      for (const int index : visible) {
+        if (next_active == clicked && RNA_boolean_get(&groups[index], "select")) {
+          next_active = index;
+          break;
+        }
+      }
+      if (next_active == clicked) {
+        RNA_boolean_set(&groups[clicked], "select", true);
+      }
+    }
+  }
+  else {
+    if (!extend) {
+      for (PointerRNA &group : groups) {
+        RNA_boolean_set(&group, "select", false);
+      }
+    }
+    const int end = visible.first_index_of(clicked);
+    int start = range ? visible.first_index_of_try(active) : end;
+    if (start == -1) {
+      start = end;
+    }
+    for (int i = std::min(start, end); i <= std::max(start, end); i++) {
+      RNA_boolean_set(&groups[visible[i]], "select", true);
+    }
+  }
+  RNA_property_int_set(&but->rnapoin, but->rnaprop, next_active);
+  RNA_property_update(C, &but->rnapoin, but->rnaprop);
+  apply_but_undo(but);
+}
+
 static int handle_uilist_event(bContext *C, const wmEvent *event, ARegion *region, Button *listbox)
 {
   int retval = WM_UI_HANDLER_CONTINUE;
@@ -10799,6 +10862,18 @@ static int handle_uilist_event(bContext *C, const wmEvent *event, ARegion *regio
   uiList *ui_list = static_cast<uiList *>(listbox->custom_data);
   if (!ui_list || !ui_list->dyn_data) {
     return retval;
+  }
+  if (type == LEFTMOUSE && val == KM_PRESS && STREQ(ui_list->type->idname, "MESH_UL_vgroups")) {
+    /* Hit-test the row without Ctrl's usual inline-rename behavior. Embedded buttons
+     * (such as the weight lock) and double-click renaming retain their own events. */
+    Button *row = button_find_mouse_over_ex(region, event->xy, false, false, nullptr, nullptr);
+    if (row && row->type == ButtonType::ListRow && row->rnapoin.type == RNA_VertexGroups &&
+        !(row->flag & BUT_DISABLED))
+    {
+      vertex_group_list_select(C, ui_list, row, event);
+      ED_region_tag_redraw(region);
+      return WM_UI_HANDLER_BREAK;
+    }
   }
   uiListDyn *dyn_data = ui_list->dyn_data;
 

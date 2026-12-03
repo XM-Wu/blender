@@ -237,7 +237,8 @@ static wmOperatorStatus weight_sample_invoke(bContext *C, wmOperator *op, const 
 
       /* use combined weight in multipaint mode,
        * since that's what is displayed to the user in the colors */
-      if (ts->multipaint) {
+      if (ts->multipaint &&
+          !IDP_GetPropertyFromGroup_null(vc.obact->id.properties, "_paint_other_groups")) {
         int defbase_tot_sel;
         bool *defbase_sel = BKE_object_defgroup_selected_get(
             vc.obact, defbase_tot, &defbase_tot_sel);
@@ -870,7 +871,8 @@ static wmOperatorStatus paint_weight_gradient_exec(bContext *C, wmOperator *op)
     MEM_delete(vert_cache);
   }
 
-  if (scene->toolsettings->auto_normalize) {
+  if (scene->toolsettings->auto_normalize &&
+      !IDP_GetPropertyFromGroup_null(ob->id.properties, "_paint_other_groups")) {
     const int vgroup_num = mesh->vertex_group_names.count();
     bool *lock_flags = BKE_object_defgroup_lock_flags_get(ob, vgroup_num);
     if (!lock_flags) {

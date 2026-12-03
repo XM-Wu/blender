@@ -73,7 +73,8 @@ class LayerTool:
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return bool(skin.rig_modifier(obj) and "_skin_source" in obj and obj.mode != 'EDIT')
+        return bool(skin.rig_modifier(obj) and "_skin_source" in obj and obj.mode != 'EDIT'
+                    and not skin.active_topology_error(obj))
 
 
 class PAINT_OT_skin_toggle_influence(LayerTool, Operator):
@@ -467,6 +468,57 @@ def mirror_layers(state):
     return [layer for layer in state.layers if layer.selected] if active.selected else [active]
 
 
+def mirror_native_groups(obj, scope, direction, seam_width):
+    mod = skin.rig_modifier(obj)
+    bones = mod.object.data.bones if mod else None
+    other = "_paint_other_groups" in obj
+    excluded = skin.deform_bone_names(obj) if other else set()
+    groups = [obj.vertex_groups.active] if scope == 'CURRENT' else list(obj.vertex_groups)
+    sources = [g for g in groups if g and g.name not in excluded and (other or scope == 'CURRENT' or bones is None or
+               (g.name in bones and bones[g.name].use_deform))]
+    x, pairs = mirror_geometry(obj.data)
+    ids = np.flatnonzero(pairs >= 0)
+    if not sources or not len(ids):
+        raise ValueError("No vertex groups or matching vertices across local X")
+    weights = skin.native_weights(obj, {g.index: g.name for g in obj.vertex_groups})
+    zero = np.zeros(len(x), dtype=np.float32)
+    delta = x[ids] - x[pairs[ids]]
+    if direction == 'NEGATIVE':
+        delta = -delta
+    blend = (np.clip(.5 - delta / seam_width, 0., 1.) if seam_width else .5 - .5 * np.sign(delta))
+    targets = {}
+    for g in sources:
+        name = mirror_name(obj, g) if not other and bones is not None and g.name in bones else bpy.utils.flip_name(g.name)
+        if name in excluded:
+            continue
+        targets[name] = g.name
+        if scope == 'ALL':
+            targets.setdefault(g.name, name)
+    changed = False
+    for name, source in targets.items():
+        group = obj.vertex_groups.get(name)
+        if group and group.lock_weight:
+            continue
+        original = weights.get(name, zero)[ids]
+        reflected = weights.get(source, zero)[pairs[ids]]
+        values = (reflected if direction == 'FLIP' or (scope == 'CURRENT' and name != source)
+                  else original + blend * (reflected - original))
+        differences = np.flatnonzero(values != original)
+        if not len(differences):
+            continue
+        if group is None:
+            group = obj.vertex_groups.new(name=name)
+        for i in differences:
+            if values[i] > 0:
+                group.add([int(ids[i])], float(values[i]), 'REPLACE')
+            else:
+                group.remove([int(ids[i])])
+        changed = True
+    if changed:
+        obj.data.update()
+    return changed
+
+
 class PAINT_OT_skin_mirror(LayerTool, Operator):
     bl_idname = "paint.skin_mirror"
     bl_label = "Mirror"
@@ -485,11 +537,29 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
     seam_width: FloatProperty(name="Seam Width", subtype='DISTANCE', min=0, default=.001,
                               precision=4, description="Blend across the local X plane in mesh units")
 
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj and obj.type == 'MESH' and obj.mode in {'OBJECT', 'WEIGHT_PAINT'} and
+                obj.is_editable and obj.data.is_editable and
+                (LayerTool.poll(context) if "_skin_source" in obj else bool(obj.vertex_groups)))
+
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=360, confirm_text="Mirror")
 
     def draw(self, context):
         obj = context.active_object
+        if "_skin_source" not in obj:
+            if "_paint_other_groups" in obj:
+                row = self.layout.row(align=True)
+                row.prop_enum(self, "scope", 'ALL', text="All Groups")
+                row.prop_enum(self, "scope", 'CURRENT', text="Current Group")
+            else:
+                self.layout.prop(self, "scope", expand=True)
+            self.layout.prop(self, "direction")
+            if self.direction != 'FLIP':
+                self.layout.prop(self, "seam_width")
+            return
         state = obj.skin_layers
         layers = mirror_layers(state)
         layout = self.layout
@@ -517,6 +587,15 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
 
     def execute(self, context):
         obj = context.active_object
+        if "_skin_source" not in obj:
+            try:
+                changed = mirror_native_groups(obj, self.scope, self.direction, self.seam_width)
+            except ValueError as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            if not changed:
+                self.report({'INFO'}, "No unlocked weights changed")
+            return {'FINISHED'}
         state, mesh = obj.skin_layers, obj.data
         layers = mirror_layers(state)
         plans = []
@@ -576,12 +655,45 @@ class PAINT_OT_skin_mirror(LayerTool, Operator):
         return {'FINISHED'}
 
 
+class PAINT_OT_skin_pick_pose_influence(LayerTool, Operator):
+    bl_idname = "paint.skin_pick_pose_influence"
+    bl_label = "Pick Skin Layer Influence"
+    bl_description = "Click a pose bone to make it the active Skin Tools paint influence"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if (context.mode != 'PAINT_WEIGHT' or not context.area or context.area.type != 'VIEW_3D'
+                or not context.region or context.region.type != 'WINDOW'):
+            return False
+        obj = context.active_object
+        return "_paint_other_groups" in obj or LayerTool.poll(context)
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        if "_paint_other_groups" in obj:
+            result = pick_surface_influence(context, event, False, self.report)
+            return {'CANCELLED'} if result == {'RUNNING_MODAL'} else result
+        rig = skin.rig_modifier(obj).object
+        bone = context.region_data.pick_deform_bone(rig, (event.mouse_region_x, event.mouse_region_y))
+        if bone is None:
+            return {'CANCELLED'}
+        skin.select_influence(obj, bone)
+        return {'FINISHED'}
+
+
 class PAINT_OT_skin_pick(LayerTool, Operator):
     bl_idname = "paint.skin_pick"
     bl_label = "Pick Bone from Surface"
     bl_description = "Click the mesh to select the strongest interpolated influence"
     bl_options = {'UNDO', 'BLOCKING'}
     sample_weight: BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj and obj.type == 'MESH' and obj.is_editable and
+                (LayerTool.poll(context) if "_skin_source" in obj else obj.mode == 'WEIGHT_PAINT'))
 
     @classmethod
     def description(cls, context, properties):
@@ -603,71 +715,116 @@ class PAINT_OT_skin_pick(LayerTool, Operator):
             return {'CANCELLED'}
         if event.type != 'LEFTMOUSE' or event.value != 'PRESS':
             return {'RUNNING_MODAL'}
-        from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
-        from mathutils.interpolate import poly_3d_calc
-        obj = context.active_object
-        if not self.poll(context):
+        result = (pick_surface_influence(context, event, self.sample_weight, self.report)
+                  if self.poll(context) else {'CANCELLED'})
+        if result != {'RUNNING_MODAL'}:
             self.cancel(context)
-            return {'CANCELLED'}
-        for area in context.screen.areas:
-            if area.type != 'VIEW_3D':
+        return result
+
+
+def pick_surface_influence(context, event, sample_weight, report):
+    from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
+    from mathutils.interpolate import poly_3d_calc
+    obj = context.active_object
+    for area in context.screen.areas:
+        if area.type != 'VIEW_3D':
+            continue
+        r = next((r for r in area.regions if r.type == 'WINDOW' and
+                  r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height), None)
+        if r is None:
+            continue
+        xy = (event.mouse_x - r.x, event.mouse_y - r.y)
+        with context.temp_override(area=area, region=r):
+            view = context.region_data
+            ob = obj.evaluated_get(context.evaluated_depsgraph_get())
+            inv = ob.matrix_world.inverted_safe()
+            origin = region_2d_to_origin_3d(r, view, xy)
+            ray = region_2d_to_vector_3d(r, view, xy)
+            # Object.ray_cast returns an original polygon index. Sample attributes on
+            # the actual evaluated triangle, including when subdivision adds vertices.
+            from mathutils.bvhtree import BVHTree
+            mesh = ob.data
+            mesh.calc_loop_triangles()
+            triangles = [tri.vertices[:] for tri in mesh.loop_triangles]
+            if not triangles:
                 continue
-            r = next((r for r in area.regions if r.type == 'WINDOW' and
-                      r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height), None)
-            if r is None:
+            tree = BVHTree.FromPolygons([v.co for v in mesh.vertices], triangles, all_triangles=True)
+            point, _, face, _ = tree.ray_cast(inv @ origin, inv.to_3x3() @ ray)
+            if face is None:
                 continue
-            xy = (event.mouse_x - r.x, event.mouse_y - r.y)
-            with context.temp_override(area=area, region=r):
-                view = context.region_data
-                ob = obj.evaluated_get(context.evaluated_depsgraph_get())
-                inv = ob.matrix_world.inverted_safe()
-                origin = region_2d_to_origin_3d(r, view, xy)
-                ray = region_2d_to_vector_3d(r, view, xy)
-                # Object.ray_cast returns an original polygon index. Sample attributes on
-                # the actual evaluated triangle, including when subdivision adds vertices.
-                from mathutils.bvhtree import BVHTree
-                mesh = ob.data
-                mesh.calc_loop_triangles()
-                triangles = [tri.vertices[:] for tri in mesh.loop_triangles]
-                if not triangles:
-                    continue
-                tree = BVHTree.FromPolygons([v.co for v in mesh.vertices], triangles, all_triangles=True)
-                point, _, face, _ = tree.ray_cast(inv @ origin, inv.to_3x3() @ ray)
-                if face is None:
-                    continue
-                ids = triangles[face]
-                coords = [mesh.vertices[i].co for i in ids]
-                factors = poly_3d_calc(coords, point)
-                state = obj.skin_layers
-                if self.sample_weight:
-                    key = obj["_skin_preview"]
-                    attr = mesh.attributes.get(key)
-                    if attr:
-                        a, b, c = (attr.data[i].value for i in ids)
-                        # Affine interpolation preserves constant weights exactly,
-                        # even if float barycentric coordinates sum to just under one.
-                        state.value = a + factors[1] * (b - a) + factors[2] * (c - a)
+            ids = triangles[face]
+            coords = [mesh.vertices[i].co for i in ids]
+            factors = poly_3d_calc(coords, point)
+            if "_skin_source" not in obj:
+                weights = {}
+                for vertex, factor in zip(ids, factors):
+                    for member in mesh.vertices[vertex].groups:
+                        weights[member.group] = weights.get(member.group, 0.) + factor * member.weight
+                if sample_weight:
+                    settings = context.tool_settings.weight_paint
+                    brush = settings.brush
+                    if not brush or not obj.vertex_groups.active:
+                        report({'WARNING'}, "Select a weight paint brush and an active vertex group")
+                        return {'CANCELLED'}
+                    owner = settings.unified_paint_settings if brush.use_unified_weight else brush
+                    if ("_paint_other_groups" in obj and
+                            obj.vertex_groups.active.name in skin.deform_bone_names(obj)):
+                        return {'CANCELLED'}
+                    owner.weight = max(0., min(1., weights.get(obj.vertex_groups.active_index, 0.)))
+                else:
+                    rigs = skin.weight_rigs(obj)
+                    other = "_paint_other_groups" in obj
+                    for index in sorted(weights, key=weights.get, reverse=True):
+                        if weights[index] <= 0 or index >= len(ob.vertex_groups):
+                            continue
+                        name = ob.vertex_groups[index].name
+                        group = obj.vertex_groups.get(name)
+                        rig = next((r for r in rigs if name in r.data.bones and r.data.bones[name].use_deform), None)
+                        if other:
+                            if group and rig is None:
+                                obj.vertex_groups.active_index = group.index
+                                break
+                            continue
+                        if rig and group:
+                            obj.vertex_groups.active_index = group.index
+                            if rig.is_editable and rig.data.is_editable:
+                                for pb in rig.pose.bones:
+                                    pb.select = pb.name == name
+                                rig.data.bones.active = rig.data.bones[name]
+                            break
                     else:
-                        state.value = float(key.endswith("_mask"))
-                    self.cancel(context)
-                    return {'FINISHED'}
-                layer = skin.current_layer(state)
-                prefix = state.prefix + "_r" if state.display == 'FINAL' or layer.is_group else skin.layer_key(state, layer) + "_"
-                strongest, best = None, 0.0
-                for group in skin.channels(obj):
-                    attr = ob.data.attributes.get(prefix + str(group.skin_channel))
-                    if attr:
-                        value = sum(f * attr.data[i].value for f, i in zip(factors, ids))
-                        if value > best:
-                            strongest, best = group.name, value
-                if strongest:
-                    skin.select_influence(obj, skin.rig_modifier(obj).object.data.bones[strongest])
-                    self.cancel(context)
-                    return {'FINISHED'}
-                self.report({'INFO'}, "No bone influences this surface point")
-                return {'RUNNING_MODAL'}
-        self.report({'INFO'}, "Click the active mesh in the 3D Viewport")
-        return {'RUNNING_MODAL'}
+                        report({'INFO'}, "No non-bone group influences this surface point" if other
+                                    else "No bone influences this surface point")
+                        return {'RUNNING_MODAL'}
+                return {'FINISHED'}
+            state = obj.skin_layers
+            if sample_weight:
+                key = obj["_skin_preview"]
+                attr = mesh.attributes.get(key)
+                if attr:
+                    a, b, c = (attr.data[i].value for i in ids)
+                    # Affine interpolation preserves constant weights exactly,
+                    # even if float barycentric coordinates sum to just under one.
+                    state.value = a + factors[1] * (b - a) + factors[2] * (c - a)
+                else:
+                    state.value = float(key.endswith("_mask"))
+                return {'FINISHED'}
+            layer = skin.current_layer(state)
+            prefix = state.prefix + "_r" if state.display == 'FINAL' or layer.is_group else skin.layer_key(state, layer) + "_"
+            strongest, best = None, 0.0
+            for group in skin.channels(obj):
+                attr = ob.data.attributes.get(prefix + str(group.skin_channel))
+                if attr:
+                    value = sum(f * attr.data[i].value for f, i in zip(factors, ids))
+                    if value > best:
+                        strongest, best = group.name, value
+            if strongest:
+                skin.select_influence(obj, skin.rig_modifier(obj).object.data.bones[strongest])
+                return {'FINISHED'}
+            report({'INFO'}, "No bone influences this surface point")
+            return {'RUNNING_MODAL'}
+    report({'INFO'}, "Click the active mesh in the 3D Viewport")
+    return {'RUNNING_MODAL'}
 
 
 def register():
@@ -681,4 +838,4 @@ def unregister():
     del bpy.types.ViewLayer.skin_pose_session
 
 
-classes = (PAINT_OT_skin_toggle_influence, PAINT_OT_skin_bone_weights, SkinPoseSelection, SkinPoseSession, PAINT_OT_skin_switch_pose, PAINT_OT_skin_reparent, PAINT_OT_skin_rest_pose, PAINT_OT_skin_front, PAINT_OT_skin_closest, PAINT_OT_skin_mirror, PAINT_OT_skin_pick)
+classes = (PAINT_OT_skin_toggle_influence, PAINT_OT_skin_bone_weights, SkinPoseSelection, SkinPoseSession, PAINT_OT_skin_switch_pose, PAINT_OT_skin_reparent, PAINT_OT_skin_rest_pose, PAINT_OT_skin_front, PAINT_OT_skin_closest, PAINT_OT_skin_mirror, PAINT_OT_skin_pick_pose_influence, PAINT_OT_skin_pick)

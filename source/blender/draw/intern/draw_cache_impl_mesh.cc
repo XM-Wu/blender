@@ -333,6 +333,10 @@ static void drw_mesh_weight_state_extract(
   wstate->defgroup_len = mesh.vertex_group_names.count();
 
   wstate->alert_mode = ts.weightuser;
+  if (paint_mode && IDP_GetPropertyFromGroup_null(ob.id.properties, "_paint_other_groups")) {
+    /* Display the active mask group even if the armature has multiple selected bones. */
+    return;
+  }
   if (paint_mode && ob.id.properties) {
     if (auto name = IDP_group_lookup_string(*ob.id.properties, "_skin_preview")) {
       STRNCPY(wstate->skin_preview, name->c_str());

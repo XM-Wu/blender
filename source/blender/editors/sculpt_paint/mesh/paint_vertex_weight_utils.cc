@@ -15,9 +15,12 @@
 
 #include "DNA_armature_types.h"
 #include "DNA_mesh_types.h"
+#include "DNA_modifier_types.h"
 #include "DNA_object_types.h"
 
 #include "BKE_action.hh"
+#include "BKE_armature.hh"
+#include "BKE_idprop.hh"
 #include "BKE_context.hh"
 #include "BKE_deform.hh"
 #include "BKE_mesh.hh"
@@ -70,6 +73,35 @@ bool ED_wpaint_ensure_data(bContext *C,
 
   if (mesh == nullptr || mesh->faces_num == 0) {
     return false;
+  }
+
+  if (IDP_GetPropertyFromGroup_null(ob->id.properties, "_paint_other_groups")) {
+    const auto *group = static_cast<const bDeformGroup *>(
+        BLI_findlink(&mesh->vertex_group_names, mesh->vertex_group_active_index - 1));
+    if (!group || (group->flag & DG_LOCK_WEIGHT)) {
+      BKE_report(reports, RPT_WARNING, "Select an unlocked non-bone vertex group");
+      return false;
+    }
+    char mirror_name[MAXBONENAME] = {};
+    if (ME_USING_MIRROR_X_VERTEX_GROUPS(mesh)) {
+      BLI_string_flip_side_name(mirror_name, group->name, false, sizeof(mirror_name));
+    }
+    for (ModifierData &modifier : ob->modifiers) {
+      if (modifier.type != eModifierType_Armature || !(modifier.mode & eModifierMode_Realtime)) {
+        continue;
+      }
+      const auto &arm = reinterpret_cast<const ArmatureModifierData &>(modifier);
+      if (arm.object && (arm.deformflag & ARM_DEF_VGROUP)) {
+        bArmature *rig = id_cast<bArmature *>(arm.object->data);
+        for (const char *name : {static_cast<const char *>(group->name), static_cast<const char *>(mirror_name)}) {
+          const Bone *bone = name[0] ? BKE_armature_find_bone_name(rig, name) : nullptr;
+          if (bone && !(bone->flag & BONE_NO_DEFORM)) {
+            BKE_report(reports, RPT_WARNING, "Bone weights are excluded in non-bone group mode");
+            return false;
+          }
+        }
+      }
+    }
   }
 
   /* If nothing was added yet, we make deform-verts and a vertex deform group. */

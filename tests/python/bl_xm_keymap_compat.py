@@ -8,6 +8,10 @@ preset=Path(__file__).resolve().parents[2]/'scripts/presets/keyconfig/XM_KeyMapp
 bpy.utils.keyconfig_set(str(preset))
 configs=bpy.context.window_manager.keyconfigs
 assert configs.active.name=='XM_KeyMapping'
+pick_ops = [k.idname for k in configs.active.keymaps['Weight Paint'].keymap_items
+            if k.active and k.type == 'LEFTMOUSE' and k.value == 'PRESS' and k.shift and k.alt
+            and not (k.ctrl or k.oskey or k.hyper)]
+assert pick_ops.index('paint.skin_pick_pose_influence') < pick_ops.index('view3d.select')
 def tool_keys(map_name, tool):
     return [(k.type, k.ctrl, k.shift, k.alt) for k in configs.active.keymaps[map_name].keymap_items
             if k.active and k.idname == 'wm.tool_set_by_id' and k.properties.name == tool]

@@ -17,8 +17,9 @@ from bpy.props import (
 from bpy.types import Operator, PropertyGroup
 
 from .skin_layers_storage import (
-    channels, copy_marker, layer_key, original_vertex_order, read_values, rig_modifier,
-    token, topology_error, unique_storage, write_values,
+    active_topology_error, channels, clear_topology_check, copy_marker, deform_bone_names, invalidate_mesh_topology,
+    layer_key, original_vertex_order, read_values, rig_modifier,
+    token, topology_error, unique_storage, weight_rigs, write_values,
 )
 
 
@@ -160,7 +161,7 @@ def composite(obj):
 
 def on_mix_changed(self, context):
     obj = self.id_data
-    if obj.skin_layers.prefix:
+    if obj.skin_layers.prefix and not active_topology_error(obj):
         unique_storage(obj)
         composite(obj)
 
@@ -180,7 +181,7 @@ class SkinWeightLayer(PropertyGroup):
 def select_bone_row(state, context):
     obj = state.id_data
     mod = rig_modifier(obj)
-    if mod and "_skin_source" in obj and state.bone_index < len(mod.object.data.bones):
+    if mod and "_skin_source" in obj and not active_topology_error(obj) and state.bone_index < len(mod.object.data.bones):
         select_influence(obj, mod.object.data.bones[state.bone_index])
 
 
@@ -230,7 +231,7 @@ class PAINT_OT_skin_preview_preset(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return bool(obj and obj.type == 'MESH' and obj.is_editable and "_skin_source" in obj)
+        return bool(obj and obj.type == 'MESH' and obj.is_editable and "_skin_source" in obj and not active_topology_error(obj))
 
     def execute(self, context):
         state = context.active_object.skin_layers
@@ -284,9 +285,62 @@ def clear_brush_settings(_):
     _brush_settings.clear()
 
 
+def native_bone_index(state):
+    if state.id_data.type != 'ARMATURE':
+        return -1
+    bones = state.id_data.data.bones
+    return bones.find(bones.active.name) if bones.active else -1
+
+
+def paint_group_index(state):
+    return state.id_data.vertex_groups.active_index
+
+
+def set_paint_group_index(state, value):
+    obj = state.id_data
+    if not 0 <= value < len(obj.vertex_groups):
+        return
+    group = obj.vertex_groups[value]
+    other = "_paint_other_groups" in obj
+    if (group.name not in deform_bone_names(obj)) != other:
+        return
+    obj.vertex_groups.active_index = value
+    if not other:
+        for rig in weight_rigs(obj):
+            bone = rig.data.bones.get(group.name)
+            if bone and bone.use_deform and rig.is_editable and rig.data.is_editable:
+                for pb in rig.pose.bones:
+                    pb.select = pb.name == group.name
+                rig.data.bones.active = bone
+                break
+
+
+def set_native_bone_index(state, value):
+    rig = state.id_data
+    obj = bpy.context.active_object
+    if not obj or obj.type != 'MESH' or "_skin_source" in obj or "_paint_other_groups" in obj:
+        return
+    if rig not in weight_rigs(obj) or not 0 <= value < len(rig.data.bones):
+        return
+    bone = rig.data.bones[value]
+    if not bone.use_deform or not obj.is_editable or not obj.data.is_editable or obj.mode == 'EDIT':
+        return
+    group = obj.vertex_groups.get(bone.name) or obj.vertex_groups.new(name=bone.name)
+    obj.vertex_groups.active_index = group.index
+    if rig.is_editable and rig.data.is_editable:
+        for pb in rig.pose.bones:
+            pb.select = pb.name == bone.name
+        rig.data.bones.active = bone
+
+
 class SkinWeightSettings(PropertyGroup):
+    paint_group_index: IntProperty(get=paint_group_index, set=set_paint_group_index, options={'HIDDEN'})
+    native_bone_index: IntProperty(get=native_bone_index, set=set_native_bone_index, options={'HIDDEN'})
+    native_group: StringProperty()
+    other_group: StringProperty()
     transfer_source: PointerProperty(name="Source Mesh", type=bpy.types.Object, options={'SKIP_SAVE'},
-                                     poll=lambda self, obj: obj != self.id_data and rig_modifier(obj) is not None)
+                                     poll=lambda self, obj: obj != self.id_data and obj.type == 'MESH'
+                                     and ("_skin_source" not in self.id_data or rig_modifier(obj) is not None))
     prefix: StringProperty()
     vertex_count: IntProperty()
     native_tool: StringProperty(default="builtin.brush")
@@ -404,18 +458,51 @@ class PAINT_OT_skin_source(Operator):
     bl_label = "Weight Paint Source"
     bl_options = {'REGISTER', 'UNDO'}
     layered: BoolProperty(default=True)
+    other_groups: BoolProperty(default=False, options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
         obj = context.active_object
         return obj and obj.type == 'MESH' and obj.is_editable and obj.mode != 'EDIT'
 
+    def invoke(self, context, event):
+        return self.switch_source(context, offer_recovery=True)
+
     def execute(self, context):
+        return self.switch_source(context, offer_recovery=False)
+
+    def switch_source(self, context, *, offer_recovery):
         obj = context.active_object
-        if not self.layered:
+        state = obj.skin_layers
+        was_other = "_paint_other_groups" in obj
+        group = obj.vertex_groups.active
+        if group and "_skin_source" not in obj:
+            if was_other:
+                state.other_group = group.name
+            else:
+                state.native_group = group.name
+        if self.other_groups or not self.layered:
+            if self.other_groups:
+                if not obj.data.is_editable:
+                    return {'CANCELLED'}
+                if "_skin_source" in obj:
+                    obj["_skin_deform_source"] = obj["_skin_source"]
+                obj["_paint_other_groups"] = True
             for key in ("_skin_source", "_skin_preview", "_skin_active_channel"):
                 if key in obj:
                     del obj[key]
+            bones = deform_bone_names(obj)
+            if self.other_groups or was_other or bones:
+                candidates = {g.name: g for g in obj.vertex_groups if (g.name not in bones) == self.other_groups}
+                preferred = state.other_group if self.other_groups else state.native_group
+                chosen = candidates.get(preferred) or next(iter(candidates.values()), None)
+                if chosen is None and self.other_groups:
+                    chosen = new_other_group(obj)
+                elif chosen is None and bones:
+                    chosen = obj.vertex_groups.new(name=next(b.name for r in weight_rigs(obj)
+                                                            for b in r.data.bones if b.use_deform))
+                if chosen:
+                    obj.vertex_groups.active_index = chosen.index
         else:
             mod = rig_modifier(obj)
             if not mod or not obj.data.is_editable:
@@ -423,17 +510,52 @@ class PAINT_OT_skin_source(Operator):
                 return {'CANCELLED'}
             if not obj.skin_layers.prefix:
                 initialize(obj, mod)
-            elif (obj.get("_skin_modifier") != mod.persistent_uid or
-                  obj.get("_skin_armature") != mod.object or topology_error(obj)):
-                self.report({'ERROR'}, "Restore the original armature modifier and mesh topology")
+            elif obj.get("_skin_modifier") != mod.persistent_uid or obj.get("_skin_armature") != mod.object:
+                self.report({'ERROR'}, "Restore the original armature modifier and rig")
+                return {'CANCELLED'}
+            elif error := topology_error(obj):
+                if offer_recovery:
+                    return bpy.ops.wm.call_menu(name="WEIGHT_LAYERS_MT_recover_topology")
+                self.report({'ERROR'}, error)
                 return {'CANCELLED'}
             unique_storage(obj)
             obj["_skin_source"] = obj.skin_layers.prefix
             ensure_paint_influence(obj, channels(obj))
             composite(obj)
-        activate_paint_tool(context, obj, self.layered)
+        if not self.other_groups:
+            for key in ("_paint_other_groups", "_skin_deform_source"):
+                if key in obj:
+                    del obj[key]
+        activate_paint_tool(context, obj, self.layered and not self.other_groups)
         obj.data.update()
         obj.update_tag(refresh={'DATA'})
+        return {'FINISHED'}
+
+
+def new_other_group(obj):
+    used = deform_bone_names(obj) | set(obj.vertex_groups.keys())
+    name = "Mask"
+    index = 0
+    while name in used:
+        index += 1
+        name = f"Mask.{index:03d}"
+    return obj.vertex_groups.new(name=name)
+
+
+class PAINT_OT_add_other_group(Operator):
+    bl_idname = "paint.add_other_weight_group"
+    bl_label = "Add Non-Bone Vertex Group"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and "_paint_other_groups" in obj
+                    and obj.is_editable and obj.data.is_editable and obj.mode != 'EDIT')
+
+    def execute(self, context):
+        obj = context.active_object
+        obj.vertex_groups.active_index = new_other_group(obj).index
         return {'FINISHED'}
 
 
@@ -517,7 +639,8 @@ class PAINT_OT_skin_layer_drop(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return bool(obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+        return bool(obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and "_skin_source" in obj
+                    and not active_topology_error(obj))
 
     def execute(self, context):
         obj = context.active_object
@@ -594,7 +717,7 @@ class PAINT_OT_skin_layer_edit(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj and obj.type == 'MESH' and "_skin_source" in obj
+        return obj and obj.type == 'MESH' and "_skin_source" in obj and not active_topology_error(obj)
 
     def execute(self, context):
         obj = context.active_object
@@ -651,6 +774,11 @@ class PAINT_OT_skin_influence(Operator):
     bl_options = {'UNDO'}
     bone: StringProperty()
 
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and "_skin_source" in obj and not active_topology_error(obj))
+
     def execute(self, context):
         obj = context.active_object
         mod = rig_modifier(obj)
@@ -666,6 +794,11 @@ class PAINT_OT_skin_bake(Operator):
     bl_label = "Bake to Vertex Groups"
     bl_description = "Replace native deform weights with the layered result and retain the layer stack"
     bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and "_skin_source" in obj and not active_topology_error(obj))
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event, message="Replace native bone weights with the layered result?")
@@ -1097,7 +1230,7 @@ class PAINT_OT_weight_brush_scale_size(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'PAINT_WEIGHT'
+        return context.mode == 'PAINT_WEIGHT' and not active_topology_error(context.active_object)
 
     def execute(self, context):
         obj = context.active_object
@@ -1113,16 +1246,34 @@ class PAINT_OT_weight_brush_scale_size(Operator):
         return {'FINISHED'}
 
 
+def fill_target_error(obj):
+    if "_skin_source" in obj:
+        return brush_error(obj)
+    group = obj.vertex_groups.active
+    if not group or group.lock_weight:
+        return "Select an unlocked vertex group"
+    if "_paint_other_groups" in obj and group.name in deform_bone_names(obj):
+        return "Select a non-bone vertex group"
+
+
 class PAINT_OT_skin_flood(Operator):
     bl_idname = "paint.skin_flood"
     bl_label = "Flood Layer Target"
     bl_options = {'REGISTER', 'UNDO'}
 
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and not active_topology_error(obj)
+                and (obj.mode == 'WEIGHT_PAINT' or ("_skin_source" in obj and obj.mode == 'OBJECT')))
+
     def execute(self, context):
         obj = context.active_object
-        if (error := brush_error(obj)):
+        if (error := fill_target_error(obj)):
             self.report({'WARNING'}, error)
             return {'CANCELLED'}
+        if "_skin_source" not in obj:
+            return bpy.ops.paint.weight_set()
         unique_storage(obj)
         try:
             brush = SkinBrush(obj)
@@ -1146,19 +1297,31 @@ class PAINT_OT_skin_weight_edge(Operator):
     def poll(cls, context):
         obj = context.active_object
         return (obj is not None and obj.type == 'MESH' and obj.mode in {'OBJECT', 'WEIGHT_PAINT'}
-                and obj.is_editable and obj.data.is_editable and "_skin_source" in obj)
+                and obj.is_editable and obj.data.is_editable and not active_topology_error(obj)
+                and ("_skin_source" in obj or
+                     (obj.vertex_groups.active is not None and not obj.vertex_groups.active.lock_weight)))
 
     def execute(self, context):
         obj = context.active_object
-        if error := brush_error(obj):
+        if error := fill_target_error(obj):
             self.report({'WARNING'}, error)
             return {'CANCELLED'}
-        unique_storage(obj)
-        try:
-            brush = SkinBrush(obj)
-        except ValueError as exc:
-            self.report({'WARNING'}, str(exc))
-            return {'CANCELLED'}
+        brush = None
+        if "_skin_source" in obj:
+            unique_storage(obj)
+            try:
+                brush = SkinBrush(obj)
+            except ValueError as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            original = brush.weights[brush.active]
+            allowed = brush.allowed
+        else:
+            group = obj.vertex_groups.active
+            original = native_weights(obj, {group.index: group.index}).get(group.index)
+            if original is None:
+                return {'CANCELLED'}
+            allowed = paintable_vertices(obj.data)
         mesh = obj.data
         edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
         mesh.edges.foreach_get("vertices", edges)
@@ -1171,10 +1334,10 @@ class PAINT_OT_skin_weight_edge(Operator):
                 attr.data.foreach_get("value", hidden)
                 visible &= ~(hidden if domain == '.hide_edge' else hidden[a] | hidden[b])
         a, b = a[visible], b[visible]
-        values = brush.weights[brush.active].copy()
+        values = original.copy()
         if self.mode == 'BLUR':
             degree = np.bincount(a, minlength=len(values)) + np.bincount(b, minlength=len(values))
-            movable = brush.allowed & (degree > 0)
+            movable = allowed & (degree > 0)
         for _ in range(self.steps):
             if self.mode == 'BLUR':
                 total = (np.bincount(a, weights=values[b], minlength=len(values)) +
@@ -1185,11 +1348,19 @@ class PAINT_OT_skin_weight_edge(Operator):
                 reduce = np.maximum if self.mode == 'GROW' else np.minimum
                 reduce.at(adjacent, a, values[b])
                 reduce.at(adjacent, b, values[a])
-                values[brush.allowed] = adjacent[brush.allowed]
-        changed = np.flatnonzero(values != brush.weights[brush.active])
+                values[allowed] = adjacent[allowed]
+        changed = np.flatnonzero(values != original)
         if not len(changed):
             return {'CANCELLED'}
-        brush.paint(changed, 1., 'HARD', value=values[changed])
+        if brush is not None:
+            brush.paint(changed, 1., 'HARD', value=values[changed])
+        else:
+            for index in changed:
+                if values[index] > 0:
+                    group.add([int(index)], float(values[index]), 'REPLACE')
+                else:
+                    group.remove([int(index)])
+            mesh.update()
         return {'FINISHED'}
 
 
@@ -1197,9 +1368,10 @@ def box_fill(context, rect):
     """Use the viewport's posed, depth-tested box selection for the fill."""
     obj = context.active_object
     mesh = obj.data
-    if error := brush_error(obj):
+    if error := fill_target_error(obj):
         raise ValueError(error)
-    if not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
+    layered = "_skin_source" in obj
+    if layered and not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
         raise ValueError("Painting requires a viewport mesh with original vertex correspondence")
 
     face_mask = mesh.use_paint_mask
@@ -1241,9 +1413,15 @@ def box_fill(context, rect):
         indices = np.flatnonzero(selected)
         if not len(indices):
             return 0
-        unique_storage(obj)
-        brush = SkinBrush(obj)
-        brush.paint(indices, 1.0, 'HARD')
+        if layered:
+            unique_storage(obj)
+            brush = SkinBrush(obj)
+            brush.paint(indices, 1.0, 'HARD')
+        else:
+            mesh.vertices.foreach_set("select", selected)
+            mesh.update()
+            if 'FINISHED' not in bpy.ops.paint.weight_set():
+                return 0
         filled = True
         return len(indices)
     finally:
@@ -1264,12 +1442,12 @@ class PAINT_OT_skin_box_fill(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return (context.mode == 'PAINT_WEIGHT' and obj is not None and "_skin_source" in obj
-                and obj.is_editable and obj.data.is_editable and context.screen is not None
+        return (context.mode == 'PAINT_WEIGHT' and obj is not None
+                and obj.is_editable and obj.data.is_editable and not active_topology_error(obj) and context.screen is not None
                 and any(a.type == 'VIEW_3D' for a in context.screen.areas))
 
     def invoke(self, context, event):
-        if error := brush_error(context.active_object):
+        if error := fill_target_error(context.active_object):
             self.report({'WARNING'}, error)
             return {'CANCELLED'}
         self.obj = context.active_object
@@ -1352,6 +1530,11 @@ class PAINT_OT_skin_layer_stroke(Operator):
     bl_label = "Paint Skin Layer"
     bl_options = {'UNDO', 'BLOCKING'}
 
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and "_skin_source" in obj and not active_topology_error(obj))
+
     def invoke(self, context, event):
         obj = context.active_object
         if context.mode != 'PAINT_WEIGHT' or not context.region_data:
@@ -1393,7 +1576,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
 
 
 classes = (
-    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
+    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_add_other_group, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
     PAINT_OT_skin_weight_edge, PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )
@@ -1452,24 +1635,29 @@ def refresh_saved_composites(_):
 
 
 def register():
+    bpy.app.handlers.depsgraph_update_post.append(invalidate_mesh_topology)
     bpy.types.Object.skin_layers = PointerProperty(type=SkinWeightSettings)
     bpy.app.handlers.load_pre.append(clear_brush_settings)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(restore_brush_settings)
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(clear_influence_cache)
+        handlers.append(clear_topology_check)
     bpy.app.handlers.load_post.append(refresh_saved_composites)
     bpy.app.handlers.load_post.append(subscribe_tools)
     subscribe_tools(None)
 
 
 def unregister():
+    bpy.app.handlers.depsgraph_update_post.remove(invalidate_mesh_topology)
+    clear_topology_check()
     bpy.app.handlers.load_pre.remove(clear_brush_settings)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(restore_brush_settings)
     _brush_settings.clear()
     for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(clear_influence_cache)
+        handlers.remove(clear_topology_check)
     clear_influence_cache()
     bpy.app.handlers.load_post.remove(refresh_saved_composites)
     bpy.app.handlers.load_post.remove(subscribe_tools)

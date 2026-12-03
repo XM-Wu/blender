@@ -55,6 +55,11 @@ sock.modifiers.remove(sock.modifiers[0])
 sock.skin_layers.transfer_source = source
 map_object = bpy.ops.paint.skin_map_from_object
 assert map_object() == {'FINISHED'} and skin.rig_modifier(sock).object == rig
+assert "_skin_source" not in sock and not sock.skin_layers.layers
+assert sock.vertex_groups["Arm"].weight(1) > 0
+assert bpy.ops.paint.skin_source(layered=True) == {'FINISHED'}
+sock.skin_layers.transfer_source = source
+assert map_object() == {'FINISHED'}
 assert len(sock.skin_layers.layers) < len(source.skin_layers.layers)
 assert "Second" not in sock.skin_layers.layers
 mapped_leaf = sock.skin_layers.layers["Arm weights"]
@@ -144,6 +149,13 @@ with tempfile.TemporaryDirectory() as temp:
     bm.to_mesh(edited.data)
     bm.free()
     assert skin.topology_error(edited) and len(edited.data.vertices) == 6
+    locked_ops = (bpy.ops.paint.skin_layer_edit, bpy.ops.paint.skin_layer_drop,
+                  bpy.ops.paint.skin_flood, bpy.ops.paint.skin_weight_edge, bpy.ops.paint.skin_pick,
+                  bpy.ops.paint.skin_closest, bpy.ops.paint.skin_mirror, bpy.ops.paint.skin_bake,
+                  bpy.ops.paint.skin_map_from_object, bpy.ops.paint.skin_layer_stroke)
+    assert "_skin_source" in edited and skin.active_topology_error(edited)
+    assert not any(op.poll() for op in locked_ops)
+    assert bpy.ops.paint.skin_rebuild_layers.poll() and bpy.ops.paint.skin_import_layers.poll()
     current = str(Path(temp) / "after-edit.json")
     assert bpy.ops.paint.skin_export_layers(filepath=current) == {'FINISHED'}
     snapshot = json.loads(Path(current).read_text())
@@ -169,7 +181,10 @@ with tempfile.TemporaryDirectory() as temp:
     for face in edited.data.polygons:
         face.select = False
     assert not skin.paintable_vertices(edited.data).any()
+    assert bpy.ops.paint.skin_source(layered=False) == {'FINISHED'}
     assert op(filepath=backup, mode='closestPoint') == {'FINISHED'}
+    assert edited["_skin_source"] == edited.skin_layers.prefix
+    assert not skin.active_topology_error(edited) and bpy.ops.paint.skin_layer_edit.poll()
     assert not skin.topology_error(edited) and edited.skin_layers.vertex_count == edited["_skin_vertex_count"] == 6
     assert not edited.data.use_paint_mask and skin.paintable_vertices(edited.data).all()
     assert skin.current_layer(edited.skin_layers).name == "Arm weights"
@@ -198,6 +213,28 @@ with tempfile.TemporaryDirectory() as temp:
     assert op(filepath=backup, mode='closestPoint', replace_existing=True)
     assert not edited.data.use_paint_mask_vertex == {'FINISHED'}
     assert [l.name for l in edited.skin_layers.layers] == initial_names
+
+    # Invalidate an already drawn Skin Tools stack without switching modes or changing the count.
+    assert not skin.active_topology_error(edited)
+    stale = edited.skin_layers.prefix
+    edited.data.attributes[stale].data[0].value = 0
+    edited.data.update()
+    bpy.context.view_layer.update()
+    assert skin.active_topology_error(edited) and not bpy.ops.paint.skin_layer_edit.poll()
+    arm_group = edited.vertex_groups["Arm"]
+    arm_group.add([0], .625, 'REPLACE')
+    native = skin.native_weights(edited, {arm_group.index: "Arm"})["Arm"]
+    edited["_skin_muted"] = {str(arm_group.skin_channel): True}
+    assert bpy.ops.paint.skin_rebuild_layers() == {'FINISHED'}
+    assert list(edited.skin_layers.layers.keys()) == ["Base"]
+    assert edited["_skin_source"] == edited.skin_layers.prefix != stale
+    assert not skin.topology_error(edited) and "_skin_muted" not in edited
+    assert not skin.active_topology_error(edited) and bpy.ops.paint.skin_layer_edit.poll()
+    assert stale not in edited.data.attributes and old_prefix in sibling.data.attributes
+    base = skin.layer_key(edited.skin_layers, skin.current_layer(edited.skin_layers))
+    np.testing.assert_allclose(skin.read_values(edited.data, base + "_" + str(arm_group.skin_channel)), native)
+    assert bpy.ops.paint.skin_source(layered=False) == {'FINISHED'}
+    assert bpy.ops.paint.skin_source(layered=True) == {'FINISHED'}
 # A mirrored garment has no authored vertices on its second side. Its evaluated
 # channels must drive the opposite leg, even if only the first source group exists.
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -221,7 +258,7 @@ wrap.show_viewport = False
 sock.skin_layers.transfer_source = body
 assert map_object() == {'FINISHED'}
 assert [m.type for m in sock.modifiers] == ['MIRROR', 'ARMATURE', 'SHRINKWRAP']
-assert sock.vertex_groups["Leg.R"].skin_channel
+assert "Leg.R" in sock.vertex_groups and "_skin_source" not in sock
 rig.pose.bones["Leg.L"].location.z = 1
 rig.pose.bones["Leg.R"].location.z = 3
 bpy.context.view_layer.update()

@@ -757,6 +757,14 @@ static void template_uilist_layout_draw(const bContext *C,
             button_func_tooltip_set(but, uilist_item_tooltip_func, dyntip_data, MEM_delete_void);
           }
 
+          if (STREQ(ui_list->type->idname, "MESH_UL_vgroups") &&
+              itemptr->type == RNA_VertexGroup)
+          {
+            const bool selected = RNA_boolean_get(itemptr, "select") ||
+                                  org_i == input_data->active_item_idx;
+            button_func_pushed_state_set(but, [selected](const Button &) { return selected; });
+          }
+
           Layout &item_row = overlap->row(true);
 
           uiLayoutListItemAddPadding(&item_row);

@@ -369,6 +369,9 @@ def append_layers(context, obj, plan, *, replace=False, reset_mutes=False):
             for key in attrs:
                 if key == old_prefix or key.startswith(old_prefix + "_"):
                     mesh.attributes.remove(mesh.attributes[key])
+    for key in ("_paint_other_groups", "_skin_deform_source"):
+        if key in obj:
+            del obj[key]
     skin.activate_paint_tool(context, obj, True)
 
 
@@ -399,6 +402,37 @@ def native_bone_layer_plan(obj, mod):
     return plan
 
 
+class PAINT_OT_skin_rebuild_layers(Operator):
+    bl_idname = "paint.skin_rebuild_layers"
+    bl_label = "Clear Layers and Rebuild from Native Weights"
+    bl_description = "Replace the old layer stack with one Base layer using this mesh's current deform weights"
+    bl_options = {'INTERNAL', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(skin.rig_modifier(obj) and obj.is_editable and obj.data.is_editable and
+                    obj.mode != 'EDIT' and obj.skin_layers.prefix)
+
+    def execute(self, context):
+        obj = context.active_object
+        try:
+            mod = check_binding(obj)
+            if not skin.topology_error(obj):
+                self.report({'WARNING'}, "The layer stack already matches the current mesh")
+                return {'CANCELLED'}
+            bones = mod.object.data.bones
+            groups = {g.index: g.name for g in obj.vertex_groups
+                      if (bone := bones.get(g.name)) and bone.use_deform}
+            base = (0, None, "Base", True, 1.0, False, False, None, skin.native_weights(obj, groups))
+            append_layers(context, obj, [base], replace=True, reset_mutes=True)
+        except (ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, f"Could not rebuild skin layers: {exc}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Rebuilt the Base layer from the current native weights")
+        return {'FINISHED'}
+
+
 class PAINT_OT_skin_convert_native(Operator):
     bl_idname = "paint.skin_convert_native"
     bl_label = "Convert to Skin Tools by Bone"
@@ -409,7 +443,7 @@ class PAINT_OT_skin_convert_native(Operator):
     def poll(cls, context):
         obj = context.active_object
         return bool(skin.rig_modifier(obj) and obj.is_editable and obj.data.is_editable
-                    and obj.mode != 'EDIT' and "_skin_source" not in obj)
+                    and obj.mode != 'EDIT' and "_skin_source" not in obj and "_paint_other_groups" not in obj)
 
     def invoke(self, context, event):
         if context.active_object.skin_layers.layers:
@@ -541,7 +575,7 @@ def object_transfer_data(source, unit):
     mod = skin.rig_modifier(source)
     if mod is None or source.mode == 'EDIT':
         raise ValueError("Choose a source mesh bound to one armature outside Edit Mode")
-    if "_skin_source" in source:
+    if "_skin_source" in source or "_skin_deform_source" in source:
         check_binding(source)
         error = skin.topology_error(source)
         if error:
@@ -581,6 +615,85 @@ def prune_mapped_layers(plan):
     return [entry for entry in plan if entry[0] in keep]
 
 
+def order_mapped_modifiers(target, source, armature):
+    # Shrinkwrap to the posed donor is a finishing step. Running it before skinning
+    # moves vertices toward the posed body and then deforms them a second time.
+    modifiers = target.modifiers
+    before_armature = list(modifiers)[:modifiers.find(armature.name)]
+    wraps = [m for m in before_armature if m.type == 'SHRINKWRAP' and m.target == source]
+    if wraps:
+        last_mirror = max((i for i, m in enumerate(before_armature) if m.type == 'MIRROR'), default=-1)
+        insertion = max(last_mirror + 1, modifiers.find(wraps[0].name))
+        modifiers.move(modifiers.find(armature.name), insertion)
+        for wrap in reversed(wraps):
+            index = modifiers.find(wrap.name)
+            arm_index = modifiers.find(armature.name)
+            if index < arm_index:
+                modifiers.move(index, arm_index)
+
+
+def map_native_weights(source, target, replace):
+    """Sample the donor's active weight source onto native vertex groups in rest space."""
+    if source.type != 'MESH' or source.mode == 'EDIT' or not target.data.vertices:
+        raise ValueError("Choose a source mesh outside Edit Mode and a target with vertices")
+    src_mod, dst_mod = skin.rig_modifier(source), skin.rig_modifier(target)
+    bones = src_mod.object.data.bones if src_mod else None
+    other = "_paint_other_groups" in target
+    if other:
+        excluded = skin.deform_bone_names(source) | skin.deform_bone_names(target)
+        groups = [g for g in source.vertex_groups if g.name not in excluded]
+    else:
+        groups = [g for g in source.vertex_groups if bones is None or
+                  (g.name in bones and bones[g.name].use_deform)]
+    if not other and ("_skin_source" in source or "_skin_deform_source" in source):
+        check_binding(source)
+        if error := skin.topology_error(source):
+            raise ValueError(error)
+        weights = {g.name: skin.read_values(source.data, source.skin_layers.prefix + "_r" + str(g.skin_channel))
+                   for g in groups if g.skin_channel}
+    else:
+        weights = skin.native_weights(source, {g.index: g.name for g in groups})
+    target_bones = dst_mod.object.data.bones if dst_mod else None
+    coords = positions(source, 1.)
+    tris, _ = triangles(source.data)
+    mapping = surface_map(coords, tris, coords[tris], positions(target, 1.)[:, None, :], None)
+    mapped = {}
+    for name, values in weights.items():
+        if not other and target_bones is not None and (name not in target_bones or not target_bones[name].use_deform):
+            continue
+        group = target.vertex_groups.get(name)
+        if group and (group.lock_weight or not replace):
+            continue
+        mapped[name] = transfer(values, len(coords), mapping)
+    if not mapped:
+        raise ValueError("No matching unlocked vertex groups to transfer")
+    if target.data.users > 1:
+        target.data = target.data.copy()
+    if not other and src_mod and not any(m.type == 'ARMATURE' for m in target.modifiers):
+        mod = target.modifiers.new("Armature", 'ARMATURE')
+        mod.object = src_mod.object
+        mod.use_deform_preserve_volume = src_mod.use_deform_preserve_volume
+    vertices = list(range(len(target.data.vertices)))
+    for name, values in mapped.items():
+        group = target.vertex_groups.get(name)
+        if group:
+            group.remove(vertices)
+        else:
+            group = target.vertex_groups.new(name=name)
+        for i in np.flatnonzero(values):
+            group.add([int(i)], float(values[i]), 'REPLACE')
+    armature = skin.rig_modifier(target)
+    if armature and not other:
+        if any(m.type == 'MIRROR' and m.use_mirror_vertex_groups for m in target.modifiers):
+            for name in mapped:
+                flipped = bpy.utils.flip_name(name)
+                if flipped in armature.object.data.bones and flipped not in target.vertex_groups:
+                    target.vertex_groups.new(name=flipped)
+        order_mapped_modifiers(target, source, armature)
+    target.data.update()
+    return len(mapped)
+
+
 class PAINT_OT_skin_map_from_object(Operator):
     bl_idname = "paint.skin_map_from_object"
     bl_label = "Map Weights from Object"
@@ -593,7 +706,8 @@ class PAINT_OT_skin_map_from_object(Operator):
     def poll(cls, context):
         obj = context.active_object
         return (obj is not None and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable
-                and obj.mode != 'EDIT' and (skin.rig_modifier(obj) is not None or
+                and obj.mode != 'EDIT' and not skin.active_topology_error(obj)
+                and ("_skin_source" not in obj or skin.rig_modifier(obj) is not None or
                                             not any(m.type == 'ARMATURE' for m in obj.modifiers)))
 
     def invoke(self, context, event):
@@ -606,18 +720,30 @@ class PAINT_OT_skin_map_from_object(Operator):
         self.layout.label(text=target.name, icon='IMPORT')
         self.layout.prop(target.skin_layers, "transfer_source")
         if target.skin_layers.prefix or target.vertex_groups:
-            self.layout.prop(self, "replace_existing")
+            self.layout.prop(self, "replace_existing", text="Replace Existing Layers" if "_skin_source" in target
+                             else "Replace Matching Groups")
 
     def cancel(self, context):
         self._target.skin_layers.transfer_source = None
 
     def execute(self, context):
         target = getattr(self, "_target", context.active_object)
+        if "_skin_source" in target and (error := skin.topology_error(target)):
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
         source = target.skin_layers.transfer_source
         target.skin_layers.transfer_source = None
         if source is None or source == target:
             self.report({'ERROR'}, "Choose a different mesh as the source")
             return {'CANCELLED'}
+        if "_skin_source" not in target:
+            try:
+                count = map_native_weights(source, target, self.replace_existing)
+            except (ValueError, RuntimeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            self.report({'INFO'}, f"Mapped {count} native vertex groups from {source.name}")
+            return {'FINISHED'}
         new_mod = None
         shared_mesh = None
         try:
@@ -646,24 +772,11 @@ class PAINT_OT_skin_map_from_object(Operator):
                 target.modifiers.remove(new_mod)
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        # Shrinkwrap to the posed donor is a finishing step. Running it before skinning
-        # moves vertices toward the posed body and then deforms them a second time.
-        modifiers = target.modifiers
-        before_armature = list(modifiers)[:modifiers.find(armature.name)]
-        wraps = [m for m in before_armature if m.type == 'SHRINKWRAP' and m.target == source]
-        if wraps:
-            last_mirror = max((i for i, m in enumerate(before_armature) if m.type == 'MIRROR'), default=-1)
-            insertion = max(last_mirror + 1, modifiers.find(wraps[0].name))
-            modifiers.move(modifiers.find(armature.name), insertion)
-            for wrap in reversed(wraps):
-                index = modifiers.find(wrap.name)
-                arm_index = modifiers.find(armature.name)
-                if index < arm_index:
-                    modifiers.move(index, arm_index)
+        order_mapped_modifiers(target, source, armature)
         self.report({'INFO'}, f"Mapped {len(plan)} layers from {source.name} to {target.name}; "
                               f"skipped {len(mapped) - len(plan)} empty layers")
         return {'FINISHED'}
 
 
 classes = (PAINT_OT_skin_import_layers, PAINT_OT_skin_export_layers, PAINT_OT_skin_map_from_object,
-           PAINT_OT_skin_convert_native)
+           PAINT_OT_skin_convert_native, PAINT_OT_skin_rebuild_layers)

@@ -23,6 +23,16 @@ def rig_modifier(obj):
     return None
 
 
+def weight_rigs(obj):
+    return tuple(dict.fromkeys(m.object for m in obj.modifiers
+                               if m.type in {'ARMATURE', 'GREASE_PENCIL_ARMATURE'} and m.show_viewport
+                               and m.object and m.object.type == 'ARMATURE' and m.use_vertex_groups))
+
+
+def deform_bone_names(obj):
+    return {b.name for rig in weight_rigs(obj) for b in rig.data.bones if b.use_deform}
+
+
 def channels(obj):
     mod = rig_modifier(obj)
     if not mod:
@@ -86,12 +96,54 @@ def copy_marker(mesh, source, destination):
 def topology_error(obj):
     state = obj.skin_layers
     mesh = obj.data
+    if mesh.is_editmode:
+        import bmesh
+        bm = bmesh.from_edit_mesh(mesh)
+        marker = bm.verts.layers.int.get(state.prefix)
+        if marker is None or len(bm.verts) != state.vertex_count:
+            return "Mesh topology changed"
+        if any(v[marker] != i for i, v in enumerate(bm.verts, 1)):
+            return "Vertex order changed"
+        return None
     marker = mesh.attributes.get(state.prefix)
     if marker is None or len(mesh.vertices) != state.vertex_count:
-        return "Mesh topology changed; restore it or use Import Layers to transfer weights onto this mesh"
+        return "Mesh topology changed"
     if not original_vertex_order(marker, state.vertex_count):
-        return "Vertex order changed; restore it or use Import Layers to transfer weights onto this mesh"
+        return "Vertex order changed"
     return None
+
+
+_last_topology_check = None
+
+
+def active_topology_error(obj):
+    """Share one marker scan across panel draws and operator polls for the active mesh."""
+    global _last_topology_check
+    if not obj or obj.type != 'MESH' or "_skin_source" not in obj:
+        return None
+    mesh = obj.data
+    state = obj.skin_layers
+    key = (obj.session_uid, mesh.session_uid, state.prefix, state.vertex_count,
+           len(mesh.vertices), mesh.is_editmode)
+    if _last_topology_check is None or _last_topology_check[0] != key:
+        _last_topology_check = (key, topology_error(obj))
+    return _last_topology_check[1]
+
+
+@bpy.app.handlers.persistent
+def clear_topology_check(*_args):
+    global _last_topology_check
+    _last_topology_check = None
+
+
+@bpy.app.handlers.persistent
+def invalidate_mesh_topology(_scene, depsgraph):
+    if _last_topology_check is None:
+        return
+    object_uid, mesh_uid = _last_topology_check[0][:2]
+    if any(update.is_updated_geometry and update.id.original.session_uid in {object_uid, mesh_uid}
+           for update in depsgraph.updates):
+        clear_topology_check()
 
 
 def original_vertex_order(marker, vertex_count):

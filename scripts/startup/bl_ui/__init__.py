@@ -132,12 +132,17 @@ def register():
     properties_paint_common.register()
 
     from bpy.props import (
+        BoolProperty,
         EnumProperty,
         StringProperty,
     )
     from bpy.types import (
         WindowManager,
     )
+    WindowManager.show_bone_vertex_groups = BoolProperty(
+        name="Bone Weights", description="Show groups matching deform bones in a bound armature", default=True)
+    WindowManager.show_other_vertex_groups = BoolProperty(
+        name="Other Groups", description="Show vertex groups without a matching deform bone", default=True)
 
     # space_userprefs.py
     def addon_filter_items(_self, _context):
@@ -186,6 +191,8 @@ def register():
 
 def unregister():
     from bpy.utils import unregister_class
+    del bpy.types.WindowManager.show_bone_vertex_groups
+    del bpy.types.WindowManager.show_other_vertex_groups
 
     properties_paint_common.unregister()
     space_sdf.unregister_runtime()

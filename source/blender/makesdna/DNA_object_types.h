@@ -54,6 +54,7 @@ struct bFaceMap;
 /** #bDeformGroup::flag */
 enum ebDeformGroup_Flag : char {
   DG_LOCK_WEIGHT = 1,
+  DG_SELECTED = 1 << 1,
 };
 ENUM_OPERATORS(ebDeformGroup_Flag)
 

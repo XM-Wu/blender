@@ -12,6 +12,73 @@ OS drag-and-drop.
 import modules.ui_test_utils as ui
 
 
+def skin_pick_unselected_bound_rig():
+    import bpy
+    from mathutils import Vector
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from bl_operators import skin_layers as skin
+
+    e, t, window = ui.test_window()
+    area = _window_area(window, 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    view = area.spaces.active.region_3d
+    view.view_rotation = (1, 0, 0, 0)
+    view.view_perspective = 'ORTHO'
+    view.view_distance = 6
+    view.view_location = (0, 0, 0)
+    ctx = bpy.context
+    with ctx.temp_override(window=window, area=area, region=region):
+        bpy.utils.keyconfig_set(bpy.utils.preset_find("XM_KeyMapping", "keyconfig"))
+        bpy.ops.object.select_all(action='SELECT')
+        bpy.ops.object.delete()
+
+        def make_rig(bones):
+            bpy.ops.object.armature_add(enter_editmode=True)
+            rig = ctx.object
+            for i, (name, x) in enumerate(bones):
+                bone = rig.data.edit_bones.new(name) if i else rig.data.edit_bones[0]
+                bone.name = name
+                bone.head, bone.tail = (x, -.5, 0), (x, .5, 0)
+            bpy.ops.object.mode_set(mode='OBJECT')
+            rig.show_in_front = True
+            return rig
+
+        rig = make_rig([("A", -.7), ("B", .7), ("Control", 0)])
+        rig.data.bones["Control"].use_deform = False
+        other = make_rig([("B", 1.7), ("Overlap", .7)])
+        bpy.ops.mesh.primitive_cube_add()
+        mesh = ctx.object
+        mesh.modifiers.new("Bind", 'ARMATURE').object = rig
+        ctx.scene.tool_settings.lock_object_mode = True
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        bpy.ops.paint.skin_source(layered=True)
+        skin.select_influence(mesh, rig.data.bones["A"])
+        t.assertEqual(rig.mode, 'OBJECT')
+
+    def click(x):
+        point = location_3d_to_region_2d(region, view, Vector((x, 0, 0)))
+        e.cursor_position_set(region.x + round(point.x), region.y + round(point.y), move=True)
+        e.shift.alt.leftmouse.tap()
+
+    other_selection = [pb.select for pb in other.pose.bones]
+    for mask, x, expected in ((None, 1.7, "A"), (None, .7, "B"), (None, 0, "B"), (None, -2, "B"),
+                              ("use_paint_mask_vertex", -.7, "A"), ("use_paint_mask", .7, "B")):
+        if mask:
+            setattr(mesh.data, mask, True)
+        yield
+        click(x)
+        yield
+        t.assertIn(expected, mesh.vertex_groups, (mask, x))
+        t.assertEqual(mesh.skin_layers.influence, mesh.vertex_groups[expected].skin_channel, (mask, x))
+        t.assertEqual(mesh["_skin_active_channel"], mesh.skin_layers.influence)
+        t.assertEqual(mesh.skin_layers.bone_index, rig.data.bones.find(expected))
+        t.assertEqual(ctx.view_layer.objects.active, mesh)
+        t.assertTrue(mesh.select_get())
+        t.assertFalse(rig.select_get() or other.select_get())
+        t.assertEqual([pb.select for pb in other.pose.bones], other_selection)
+        t.assertEqual(rig.mode, 'OBJECT')
+
+
 def skin_box_fill():
     import bpy
     import numpy as np

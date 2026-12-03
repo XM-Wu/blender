@@ -391,6 +391,8 @@ foreach(test_name IN ITEMS
   skin_layers_v2
   skin_layer_brush
   skin_layer_io
+  vertex_group_multiselect
+  weight_group_modes
   uv_fit_align
   uv_fit_lifetime
   uv_group_buttons
@@ -2017,6 +2019,7 @@ if(WITH_UI_TESTS)
     test_bpy_types.unregister_referenced_type
     test_drag_interactions.view3d_object_drag
     test_drag_interactions.skin_box_fill
+    test_drag_interactions.skin_pick_unselected_bound_rig
     test_drag_interactions.skin_brush_radius_undo
     test_drag_interactions.held_weight_brush_popup
     test_drag_interactions.viewport_navigation_drags

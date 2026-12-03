@@ -4,14 +4,34 @@
 
 from bpy.types import Header, Menu, Panel, UIList
 from bl_operators.skin_layers_tools import can_paste_weights
-from bl_operators.skin_layers import current_layer, layer_key, rig_modifier, subtree, used_channels
+from bl_operators.skin_layers import active_topology_error, current_layer, layer_key, rig_modifier, subtree, used_channels
+from bl_operators.skin_layers_storage import deform_bone_names, weight_rigs
 
 
 def draw_source(layout, obj):
     enabled = "_skin_source" in obj
+    other = "_paint_other_groups" in obj
     row = layout.row(align=True)
-    row.operator("paint.skin_source", text="Native", depress=not enabled).layered = False
+    row.operator_context = 'INVOKE_DEFAULT'
+    row.operator("paint.skin_source", text="Native", depress=not enabled and not other).layered = False
     row.operator("paint.skin_source", text="Skin Tools", depress=enabled).layered = True
+    props = row.operator("paint.skin_source", text="Non-Bone Groups", depress=other)
+    props.layered, props.other_groups = False, True
+
+
+def draw_topology_recovery(layout):
+    layout.operator_context = 'INVOKE_DEFAULT'
+    layout.operator("paint.skin_rebuild_layers", text="Clear Layers and Rebuild from Native Weights", icon='FILE_REFRESH')
+    props = layout.operator("paint.skin_import_layers", text="Import Layers from File…", icon='IMPORT')
+    props.mode = 'closestPoint'
+    props.replace_existing = True
+
+
+class WEIGHT_LAYERS_MT_recover_topology(Menu):
+    bl_label = "Mesh Topology Changed"
+
+    def draw(self, _context):
+        draw_topology_recovery(self.layout)
 
 
 class WEIGHT_LAYERS_HT_header(Header):
@@ -97,46 +117,140 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         title = layout.row(align=True)
         title.prop(context.area, "ui_type", text="", icon_only=True)
         obj = context.active_object
-        header, mapping = layout.panel("skin_display_mapping", default_closed=True)
-        header.label(text="Weight Display Mapping")
-        if mapping:
-            view = context.preferences.view
-            mapping.prop(view, "use_weight_color_range", text="Custom Gradient")
-            ramp = mapping.column()
-            ramp.active = view.use_weight_color_range
-            ramp.template_color_ramp(view, "weight_color_range", expand=True)
-            if obj and obj.type == 'MESH' and "_skin_source" in obj and not obj.skin_layers.use_active_weight_ramp:
-                state = obj.skin_layers
-                mapping.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
-                mapping.prop(state, "preview_exponent", slider=True)
-                mapping.prop(state, "preview_white", slider=True)
         if not obj or obj.type != 'MESH':
             title.label(text="Select a mesh to paint.", icon='MESH_DATA')
             return
-        title.label(text=obj.name, icon='MESH_DATA')
-        mod = rig_modifier(obj)
-        state = obj.skin_layers
-        layout.operator("paint.skin_map_from_object", icon='EYEDROPPER')
-        if not mod:
-            layout.label(text="Requires one Armature modifier", icon='INFO')
-            if "_skin_source" in obj:
-                layout.operator("paint.skin_source", text="Return to Native").layered = False
+        draw_source(title, obj)
+        if error := active_topology_error(obj):
+            warning = layout.row()
+            warning.alert = True
+            warning.label(text=error, icon='ERROR')
+            if obj.mode == 'EDIT':
+                layout.operator("object.mode_set", text="Finish Mesh Edit to Recover Layers").mode = 'OBJECT'
+            draw_topology_recovery(layout.column(align=True))
             return
-        files = layout.row(align=True)
+        if context.mode == 'OBJECT':
+            layout.operator("object.mode_set", text="Enter Weight Paint", icon='WPAINT_HLT').mode = 'WEIGHT_PAINT'
+
+
+class WeightLayersMeshPanel:
+    bl_space_type = 'WEIGHT_LAYERS'
+    bl_region_type = 'WINDOW'
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH'
+
+    def editing_layout(self, context):
+        layout = self.layout.column()
+        layout.enabled = not active_topology_error(context.active_object)
+        return layout
+
+
+class WEIGHT_LAYERS_UL_groups(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        layout.prop(item, "name", text="", emboss=False, icon='GROUP_VERTEX')
+        layout.prop(item, "lock_weight", text="", emboss=False,
+                    icon='LOCKED' if item.lock_weight else 'UNLOCKED')
+
+    def filter_items(self, context, data, propname):
+        from bpy.types import UI_UL_list
+        groups = data.vertex_groups
+        bones = deform_bone_names(data)
+        other = "_paint_other_groups" in data
+        flags = UI_UL_list.filter_items_by_name(self.filter_name, self.bitflag_filter_item, groups,
+                                                reverse=self.use_filter_invert)
+        if not flags:
+            flags = [self.bitflag_filter_item] * len(groups)
+        for i, group in enumerate(groups):
+            if (group.name not in bones) != other:
+                flags[i] = 0
+        order = UI_UL_list.sort_items_by_name(groups, "name") if self.use_filter_sort_alpha else []
+        return flags, order
+
+
+class WEIGHT_LAYERS_UL_native_bones(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.active = item.use_deform
+        group = context.active_object.vertex_groups.get(item.name)
+        row.label(text=item.name, icon='BONE_INFLUENCED' if group and item.use_deform else 'BONE_DATA')
+        if not item.use_deform:
+            row.label(text="Non-Deforming")
+
+
+class WeightLayersGroupsPanel(WeightLayersMeshPanel):
+    bl_order = 10
+
+    def draw(self, context):
+        obj = context.active_object
+        other = "_paint_other_groups" in obj
+        row = self.layout.row()
+        row.template_list("WEIGHT_LAYERS_UL_groups", "other" if other else "bone",
+                          obj, "vertex_groups", obj.skin_layers, "paint_group_index", rows=4)
+        if other:
+            row.column(align=True).operator("paint.add_other_weight_group", text="", icon='ADD')
+
+
+class WEIGHT_LAYERS_PT_native_groups(WeightLayersGroupsPanel, Panel):
+    bl_label = "Bone Vertex Groups"
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return super().poll(context) and "_skin_source" not in obj and "_paint_other_groups" not in obj
+
+
+class WEIGHT_LAYERS_PT_other_groups(WeightLayersGroupsPanel, Panel):
+    bl_label = "Non-Bone Vertex Groups"
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and "_paint_other_groups" in context.active_object
+
+
+class WEIGHT_LAYERS_PT_native_bones(WeightLayersMeshPanel, Panel):
+    bl_label = "Bones"
+    bl_order = 20
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return super().poll(context) and "_skin_source" not in obj and "_paint_other_groups" not in obj
+
+    def draw(self, context):
+        rigs = weight_rigs(context.active_object)
+        if not rigs:
+            self.layout.label(text="No bound armature", icon='INFO')
+        for rig in rigs:
+            if len(rigs) > 1:
+                self.layout.label(text=rig.name, icon='ARMATURE_DATA')
+            self.layout.template_list("WEIGHT_LAYERS_UL_native_bones", str(rig.session_uid),
+                                      rig.data, "bones", rig.skin_layers, "native_bone_index", rows=5)
+
+
+class WEIGHT_LAYERS_PT_stack(WeightLayersMeshPanel, Panel):
+    bl_label = "Skin Layers"
+    bl_order = 10
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and "_skin_source" in context.active_object
+
+    def draw(self, context):
+        tools = self.editing_layout(context)
+        obj = context.active_object
+        if not rig_modifier(obj):
+            tools.label(text="Requires one Armature modifier", icon='INFO')
+            return
+        files = tools.row(align=True)
         files.operator("paint.skin_import_layers", text="Import Layers", icon='IMPORT')
         files.operator("paint.skin_export_layers", text="Export Layers", icon='EXPORT')
-        draw_source(layout, obj)
-        if "_skin_source" not in obj:
-            layout.operator("paint.skin_convert_native", icon='MOD_VERTEX_WEIGHT')
+        state = obj.skin_layers
         if not state.prefix:
             return
-        tools = layout.column()
-        tools.enabled = "_skin_source" in obj
-        if context.mode == 'OBJECT':
-            tools.operator("object.mode_set", text="Enter Weight Paint", icon='WPAINT_HLT').mode = 'WEIGHT_PAINT'
-        tools.prop(state, "display", text="Preview")
-        tools.prop(state, "use_active_weight_ramp")
-        tools.prop(state, "show_vertex_weights")
+        layer = current_layer(state)
         row = tools.row()
         row.template_skin_layer_tree()
         ops = row.column(align=True)
@@ -149,10 +263,30 @@ class WEIGHT_LAYERS_PT_layers(Panel):
         row.operator("paint.skin_layer_edit", text="Merge Down").action = 'MERGE'
         if len(state.layers) > 1:
             row.menu("WEIGHT_LAYERS_MT_move", text="", icon='FILE_PARENT')
-        layer = current_layer(state)
         if layer:
             tools.prop(layer, "opacity", slider=True)
-        tools.separator()
+
+
+class WeightLayersActiveLayerPanel(WeightLayersMeshPanel):
+    @classmethod
+    def poll(cls, context):
+        if not super().poll(context):
+            return False
+        obj = context.active_object
+        return ("_skin_source" in obj and rig_modifier(obj) is not None and
+                bool(obj.skin_layers.prefix) and current_layer(obj.skin_layers) is not None)
+
+
+class WEIGHT_LAYERS_PT_influences(WeightLayersActiveLayerPanel, Panel):
+    bl_label = "Bone Influences"
+    bl_order = 20
+
+    def draw(self, context):
+        tools = self.editing_layout(context)
+        obj = context.active_object
+        mod = rig_modifier(obj)
+        state = obj.skin_layers
+        layer = current_layer(state)
         if layer.is_group:
             tools.label(text="Group Mask", icon='MOD_MASK')
         else:
@@ -169,20 +303,106 @@ class WEIGHT_LAYERS_PT_layers(Panel):
                 button.enabled = (can_paste_weights(obj) if action == 'PASTE' else
                                   layer_key(state, layer) + "_" + str(state.influence) in obj.data.attributes)
                 button.operator("paint.skin_bone_weights", text=label, icon=icon).action = action
+
+
+class WEIGHT_LAYERS_PT_operations(WeightLayersActiveLayerPanel, Panel):
+    bl_label = "Layer Operations"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 50
+
+    def draw(self, context):
+        layer = current_layer(context.active_object.skin_layers)
+        layout = self.editing_layout(context)
+        if not layer.is_group:
+            layout.label(text="Assign Weights to Nearest Bone")
+            row = layout.row(align=True)
+            row.operator("paint.skin_closest", text="All Deform Bones").scope = 'ALL'
+            row.operator("paint.skin_closest", text="Selected Bones Only").scope = 'SELECTED'
+            layout.separator()
+        layout.operator("paint.skin_bake", icon='GROUP_VERTEX')
+
+
+class WEIGHT_LAYERS_PT_display(WeightLayersMeshPanel, Panel):
+    bl_label = "Weight Display"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 40
+
+    def draw(self, context):
+        display = self.editing_layout(context)
+        obj = context.active_object
+        state = obj.skin_layers
+        layered = "_skin_source" in obj and state.prefix and rig_modifier(obj) is not None
+        if layered:
+            display.prop(state, "display", text="Preview")
+            display.prop(state, "use_active_weight_ramp")
+            display.prop(state, "show_vertex_weights")
+        view = context.preferences.view
+        display.prop(view, "use_weight_color_range", text="Custom Gradient")
+        ramp = display.column()
+        ramp.active = view.use_weight_color_range
+        ramp.template_color_ramp(view, "weight_color_range", expand=True)
+        if layered and not state.use_active_weight_ramp:
+            display.operator_menu_enum("paint.skin_preview_preset", "preset", text="Presets")
+            display.prop(state, "preview_exponent", slider=True)
+            display.prop(state, "preview_white", slider=True)
+
+
+class WEIGHT_LAYERS_PT_shared_tools(WeightLayersMeshPanel, Panel):
+    bl_label = "Shared Tools"
+    bl_order = 30
+
+    def draw(self, context):
+        tools = self.editing_layout(context)
+        state = context.active_object.skin_layers
+        row = tools.row(align=True)
+        row.operator("paint.skin_map_from_object", text="Map Weights from Object", icon='EYEDROPPER')
+        row.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')
         tools.separator()
         row = tools.row(align=True)
         row.operator("paint.skin_box_fill", icon='SELECT_SET')
         row.operator("paint.skin_flood", text="Flood Selection", icon='BRUSH_DATA')
         tools.prop(state, "box_depth")
+        tools.separator()
         row = tools.row(align=True)
-        for action, label in (('BLUR', "Blur Edges"), ('GROW', "Grow Weights"), ('SHRINK', "Shrink Weights")):
-            row.operator("paint.skin_weight_edge", text=label).mode = action
-        tools.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
-        tools.operator("paint.skin_pick", icon='BONE_DATA').sample_weight = False
-        tools.operator("paint.skin_mirror", text="Mirror", icon='MOD_MIRROR')
-        if not layer.is_group:
-            tools.operator_menu_enum("paint.skin_closest", "scope", text="Assign from Closest Joint")
-        tools.operator("paint.skin_bake", icon='GROUP_VERTEX')
+        for mode, label in (('BLUR', "Blur Edges"), ('GROW', "Grow Weights"), ('SHRINK', "Shrink Weights")):
+            row.operator("paint.skin_weight_edge", text=label).mode = mode
+        tools.separator()
+        row = tools.row(align=True)
+        row.operator("paint.skin_pick", text="Sample Weight", icon='EYEDROPPER').sample_weight = True
+        other = "_paint_other_groups" in context.active_object
+        row.operator("paint.skin_pick", text="Pick Group" if other else "Pick Bone",
+                     icon='GROUP_VERTEX' if other else 'BONE_DATA').sample_weight = False
 
 
-classes = (WEIGHT_LAYERS_HT_header, WEIGHT_LAYERS_UL_bones, WEIGHT_LAYERS_MT_move, VIEW3D_PT_weight_paint_rig, WEIGHT_LAYERS_PT_layers)
+class WEIGHT_LAYERS_PT_conversion(WeightLayersMeshPanel, Panel):
+    bl_label = "Conversion"
+    bl_order = 60
+
+    @classmethod
+    def poll(cls, context):
+        return (super().poll(context) and "_skin_source" not in context.active_object
+                and "_paint_other_groups" not in context.active_object)
+
+    def draw(self, _context):
+        self.layout.operator("paint.skin_convert_native", icon='MOD_VERTEX_WEIGHT')
+
+
+classes = (
+    WEIGHT_LAYERS_HT_header,
+    WEIGHT_LAYERS_UL_bones,
+    WEIGHT_LAYERS_MT_move,
+    WEIGHT_LAYERS_MT_recover_topology,
+    VIEW3D_PT_weight_paint_rig,
+    WEIGHT_LAYERS_PT_layers,
+    WEIGHT_LAYERS_UL_groups,
+    WEIGHT_LAYERS_UL_native_bones,
+    WEIGHT_LAYERS_PT_native_groups,
+    WEIGHT_LAYERS_PT_other_groups,
+    WEIGHT_LAYERS_PT_native_bones,
+    WEIGHT_LAYERS_PT_stack,
+    WEIGHT_LAYERS_PT_influences,
+    WEIGHT_LAYERS_PT_shared_tools,
+    WEIGHT_LAYERS_PT_display,
+    WEIGHT_LAYERS_PT_operations,
+    WEIGHT_LAYERS_PT_conversion,
+)

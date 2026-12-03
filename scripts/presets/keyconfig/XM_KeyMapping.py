@@ -80,6 +80,13 @@ def _keymap_items(keyconfig_data, km_name):
 
 
 def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
+    for name in ("Weight Paint", "Paint Vertex Selection (Weight, Vertex)",
+                 "Paint Face Mask (Weight, Vertex, Texture)"):
+        _keymap_items(keyconfig_data, name).insert(0, (
+            "paint.skin_pick_pose_influence",
+            {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True, "alt": True},
+            None,
+        ))
     for operator, event, _options in _keymap_items(keyconfig_data, "Node Editor"):
         if operator == "node.join" and event == {"type": 'J', "value": 'PRESS', "ctrl": True}:
             event["type"] = 'C'

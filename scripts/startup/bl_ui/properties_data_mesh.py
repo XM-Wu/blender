@@ -120,13 +120,80 @@ class MESH_MT_attribute_context_menu(Menu):
         layout.operator("geometry.attribute_convert")
 
 
+def visible_group_names(obj, wm):
+    if wm.show_bone_vertex_groups and wm.show_other_vertex_groups:
+        return None
+    if not (wm.show_bone_vertex_groups or wm.show_other_vertex_groups):
+        return set()
+    from bl_operators.skin_layers_storage import deform_bone_names
+    bones = deform_bone_names(obj)
+    return {group.name for group in obj.vertex_groups
+            if (group.name in bones) == wm.show_bone_vertex_groups}
+
+
 class MESH_UL_vgroups(UIList):
+    def filter_items(self, context, obj, propname):
+        groups = getattr(obj, propname)
+        flags = bpy.types.UI_UL_list.filter_items_by_name(
+            self.filter_name, self.bitflag_filter_item, groups, reverse=self.use_filter_invert)
+        names = visible_group_names(obj, context.window_manager)
+        if names is not None:
+            if not flags:
+                flags = [self.bitflag_filter_item] * len(groups)
+            for index, group in enumerate(groups):
+                if group.name not in names:
+                    flags[index] = 0
+        order = bpy.types.UI_UL_list.sort_items_by_name(groups, "name") if self.use_filter_sort_alpha else []
+        return flags, order
+
     def draw_item(self, _context, layout, _data, item, icon, _active_data_, _active_propname, _index):
         # assert(isinstance(item, bpy.types.VertexGroup))
         vgroup = item
         layout.prop(vgroup, "name", text="", emboss=False, icon_value=icon)
         icon = 'LOCKED' if vgroup.lock_weight else 'UNLOCKED'
         layout.prop(vgroup, "lock_weight", text="", icon=icon, emboss=False)
+
+
+def selected_vertex_groups(context, obj):
+    names = visible_group_names(obj, context.window_manager)
+    active = obj.vertex_groups.active_index
+    return [g for i, g in enumerate(obj.vertex_groups) if (g.select or i == active)
+            and (names is None or g.name in names)]
+
+
+class OBJECT_OT_vertex_group_list_action(bpy.types.Operator):
+    bl_idname = "object.vertex_group_list_action"
+    bl_label = "Edit Selected Vertex Groups"
+    bl_options = {'UNDO'}
+
+    action: bpy.props.EnumProperty(items=[
+        ('assign', "Assign", "Assign selected vertices to the selected groups"),
+        ('remove_from', "Remove", "Remove selected vertices from the selected groups"),
+        ('select', "Select", "Select vertices belonging to any selected group"),
+        ('deselect', "Deselect", "Deselect vertices belonging to any selected group"),
+        ('remove', "Delete Groups", "Delete the selected vertex groups"),
+    ])
+
+    def execute(self, context):
+        obj = context.object
+        if not obj or not obj.is_editable or not obj.data.is_editable:
+            return {'CANCELLED'}
+        operator = getattr(bpy.ops.object, "vertex_group_" + self.action)
+        if not operator.poll():
+            return {'CANCELLED'}
+        groups = obj.vertex_groups
+        active = groups.active.name if groups.active else None
+        names = [g.name for g in selected_vertex_groups(context, obj)
+                 if self.action in {'select', 'deselect'} or not g.lock_weight]
+        changed = False
+        try:
+            for name in names:
+                groups.active_index = groups[name].index
+                changed |= 'FINISHED' in operator('EXEC_DEFAULT', False)
+        finally:
+            if active and active in groups:
+                groups.active_index = groups[active].index
+        return {'FINISHED'} if changed else {'CANCELLED'}
 
 
 class MESH_UL_uvmaps(UIList):
@@ -214,19 +281,29 @@ class DATA_PT_vertex_groups(MeshButtonsPanel, Panel):
 
         ob = context.object
         group = ob.vertex_groups.active
+        selected = selected_vertex_groups(context, ob)
+
+        def group_button(layout, action, **kwargs):
+            if len(selected) == 1 and selected[0] == group:
+                return layout.operator("object.vertex_group_" + action, **kwargs)
+            cell = layout.row(align=True)
+            cell.enabled = bool(selected)
+            cell.operator("object.vertex_group_list_action", **kwargs).action = action
 
         rows = 3
         if group:
             rows = 5
 
+        filters = layout.row(align=True)
+        filters.prop(context.window_manager, "show_bone_vertex_groups", toggle=True, icon='BONE_DATA')
+        filters.prop(context.window_manager, "show_other_vertex_groups", toggle=True, icon='GROUP_VERTEX')
         row = layout.row()
         row.template_list("MESH_UL_vgroups", "", ob, "vertex_groups", ob.vertex_groups, "active_index", rows=rows)
 
         col = row.column(align=True)
 
         col.operator("object.vertex_group_add", icon='ADD', text="")
-        props = col.operator("object.vertex_group_remove", icon='REMOVE', text="")
-        props.all_unlocked = props.all = False
+        group_button(col, 'remove', icon='REMOVE', text="")
 
         col.separator()
 
@@ -245,12 +322,12 @@ class DATA_PT_vertex_groups(MeshButtonsPanel, Panel):
             row = layout.row()
 
             sub = row.row(align=True)
-            sub.operator("object.vertex_group_assign", text="Assign")
-            sub.operator("object.vertex_group_remove_from", text="Remove")
+            group_button(sub, 'assign', text="Assign")
+            group_button(sub, 'remove_from', text="Remove")
 
             sub = row.row(align=True)
-            sub.operator("object.vertex_group_select", text="Select")
-            sub.operator("object.vertex_group_deselect", text="Deselect")
+            group_button(sub, 'select', text="Select")
+            group_button(sub, 'deselect', text="Deselect")
 
             col = layout.column(align=True)
             col.separator()
@@ -724,6 +801,7 @@ class DATA_PT_vertex_colors(MeshButtonsPanel, Panel):
 
 
 classes = (
+    OBJECT_OT_vertex_group_list_action,
     MESH_MT_vertex_group_context_menu,
     MESH_MT_shape_key_context_menu,
     MESH_MT_shape_key_tree_context_menu,

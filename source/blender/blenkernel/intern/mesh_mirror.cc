@@ -462,9 +462,12 @@ Mesh *BKE_mesh_mirror_apply_mirror_on_axis_for_modifier(MirrorModifierData *mmd,
 
   /* handle vgroup stuff */
   if (BKE_object_supports_vertex_groups(ob)) {
-    const auto skin_prefix = ob->id.properties ?
+    auto skin_prefix = ob->id.properties ?
                                  IDP_group_lookup_string(*ob->id.properties, "_skin_source") :
                                  std::nullopt;
+    if (!skin_prefix && ob->id.properties) {
+      skin_prefix = IDP_group_lookup_string(*ob->id.properties, "_skin_deform_source");
+    }
     if ((mmd->flag & MOD_MIR_VGROUP) && (skin_prefix || !result->deform_verts().is_empty())) {
       int flip_map_len = 0;
       int *flip_map = BKE_object_defgroup_flip_map(ob, false, &flip_map_len);

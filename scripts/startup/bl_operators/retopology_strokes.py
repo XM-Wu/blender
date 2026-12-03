@@ -655,8 +655,7 @@ class RETOPOLOGY_OT_strokes_radius(Operator):
     def poll(cls, context):
         if context.mode != 'RETOPOLOGY' or not context.area or context.area.type != 'VIEW_3D':
             return False
-        tool = context.workspace.tools.from_space_view3d_mode('RETOPOLOGY')
-        return bool(tool and tool.idname in {'builtin.retopo_strokes', 'builtin.retopo_tweak', 'builtin.retopo_relax', 'builtin.retopo_polystrips', 'builtin.retopo_select_paint'})
+        return True
 
     def invoke(self, context, event):
         strokes = context.workspace.tools.from_space_view3d_mode('RETOPOLOGY').idname in {'builtin.retopo_strokes', 'builtin.retopo_polystrips'}

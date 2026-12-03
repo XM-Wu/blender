@@ -9172,6 +9172,7 @@ def generate_keymaps(params=None):
               {"properties": [("name", "builtin.retopo_select_paint")]}),
              *[("retopology.select_linked_pick", {"type": 'L', "value": 'PRESS', "shift": subtract},
                 {"properties": [("deselect", subtract)]}) for subtract in (False, True)],
+             ("retopology.bevel", {"type": 'B', "value": 'PRESS', "ctrl": True}, None),
              ("retopology.slide", {"type": 'V', "value": 'PRESS', "shift": True}, None),
              *[("retopology.select_mode", {"type": key, "value": 'PRESS', "shift": shift},
                 {"properties": [("domain", domain)]})
@@ -9407,6 +9408,10 @@ def generate_keymaps(params=None):
              *[("retopology.refresh_cursor", {"type": key, "value": 'PRESS', "any": True}, None)
                for key in ('LEFT_SHIFT', 'RIGHT_SHIFT', 'LEFT_CTRL', 'RIGHT_CTRL')],
              ("retopology.patch_smooth", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, None),
+             *[("retopology.strokes_radius", {"type": key, "value": 'PRESS', "shift": shift, "repeat": True},
+                {"properties": [("step", step)]}) for key, step in (('LEFT_BRACKET', -1), ('RIGHT_BRACKET', 1))
+               for shift in (False, True)],
+             ("retopology.patch_remove_knot", {"type": 'X', "value": 'PRESS', "ctrl": True}, None),
              ("retopology.patch_curve", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": True}, None),
              *[("retopology.patch_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": ctrl}, None)
                for ctrl in (False, True)],
@@ -9459,7 +9464,7 @@ def generate_keymaps(params=None):
              *[("retopology.strokes_adjust", {"type": key, "value": 'PRESS', mod: True},
                 {"properties": [("step", step), ("bridge", mod == 'alt')]})
                for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1)) for mod in ('ctrl','alt')],
-             *[("retopology.strokes_radius", {"type": key, "value": 'PRESS', "shift": shift},
+             *[("retopology.strokes_radius", {"type": key, "value": 'PRESS', "shift": shift, "repeat": True},
                 {"properties": [("step", step)]})
                for key, step in (('LEFT_BRACKET', -1), ('RIGHT_BRACKET', 1)) for shift in (False, True)],
              ("retopology.strokes_radius", {"type": 'F', "value": 'PRESS', "shift": True}, None),

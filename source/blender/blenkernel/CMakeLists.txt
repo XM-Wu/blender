@@ -510,6 +510,7 @@ set(SRC
   BKE_preview_image.hh
   BKE_recents.hh
   BKE_report.hh
+  BKE_retopology_preview.hh
   BKE_rigidbody.h
   BKE_scene.hh
   BKE_scene_context.hh

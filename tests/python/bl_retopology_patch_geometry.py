@@ -52,6 +52,26 @@ for n in (3, 4, 5, 6):
     curved = patch.solve(lines, [region], project=surface)
     assert all((p - surface(p)).length < 1e-6 for p in curved.coords)
 
+# On the same 6x6 boundary each layout produces a disk and uses all 24 original
+# border edges. Switching changes a substantial part of the region, not one edge.
+lines, region = polygon([(0,0,0),(2,0,0),(2,2,0),(0,2,0)], [6]*4)
+variants = [patch.solve(lines,[dict(region, pattern=i)]) for i in range(len(patch.PATTERNS))]
+for variant in variants:
+    check_disk(variant)
+    assert variant.lines == variants[0].lines
+    for ids in variant.lines.values():
+        assert all(variant.coords[i]==variants[0].coords[i] for i in ids)
+def layout(result):
+    return {tuple(sorted(tuple(round(c,5) for c in result.coords[i]) for i in face)) for face in result.faces}
+for i,one in enumerate(variants):
+    for other in variants[:i]:
+        assert len(layout(one) & layout(other)) < min(len(one.faces),len(other.faces))*.5
+for n in (3,4,5,6):
+    for count in (3,4,6):
+        lines, region=polygon(round_shape(n),[count]*n)
+        for i in range(len(patch.PATTERNS)):
+            check_disk(patch.solve(lines,[dict(region,pattern=i)]), n*count%2)
+
 # A two-sided eye made from curved strokes.
 lens = {0: dict(nodes=(0, 1), points=[(-2, 0, 0), (-1, -.65, 0), (0, -.85, 0), (1, -.65, 0), (2, 0, 0)], divisions=8),
         1: dict(nodes=(1, 0), points=[(2, 0, 0), (1, .65, 0), (0, .85, 0), (-1, .65, 0), (-2, 0, 0)], divisions=8)}
@@ -98,6 +118,17 @@ assert not mesh.validate() and len(mesh.vertices) == 15 and len(mesh.polygons) =
 seam = [mapping[i] for i in r.lines['seam']]
 assert all(next(e for e in mesh.edges if set(e.vertices) == {a, b}).face_count == 2 for a, b in zip(seam, seam[1:]))
 assert not any(i in mapping for i in r.lines['open'])
+
+# Mix patterns on either side of a real seam. Both patches must use every
+# original seam edge once in opposing orientations after commit.
+for style in range(1,len(patch.PATTERNS)):
+    mesh.clear_geometry()
+    mixed=patch.solve(lines,[patches[0],dict(patches[1],pattern=style)])
+    assert not mixed.skipped
+    vmap=patch.commit(mesh,mixed)
+    seam=[vmap[k] for k in mixed.lines['seam']]
+    assert all(next(e for e in mesh.edges if set(e.vertices)=={a,b}).face_count==2 for a,b in zip(seam,seam[1:]))
+    assert not mesh.validate()
 
 # Existing red boundary line stays fixed with its index order, even if its requested divisions differ.
 mesh.clear_geometry()

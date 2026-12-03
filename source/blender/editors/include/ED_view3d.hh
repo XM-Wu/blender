@@ -844,6 +844,8 @@ bool ED_view3d_viewplane_get(const Depsgraph *depsgraph,
  * Use instead of: `GPU_polygon_offset(rv3d->dist, ...)` see bug #37727.
  */
 void ED_view3d_polygon_offset(const RegionView3D *rv3d, float dist);
+/** Clip-space Z translation for the retopology cage and its viewport overlays. */
+float ED_view3d_retopology_depth_bias(const RegionView3D &rv3d, Object &ob);
 
 bool ED_view3d_calc_render_border(
     const Scene *scene, Depsgraph *depsgraph, View3D *v3d, ARegion *region, rcti *r_rect);

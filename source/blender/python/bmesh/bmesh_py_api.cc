@@ -22,6 +22,9 @@
 #include "bmesh_py_utils.hh"
 
 #include "BKE_editmesh.hh"
+#include "BKE_retopology_preview.hh"
+#include "DNA_object_types.h"
+#include "DEG_object_preview.hh"
 #include "BKE_mesh_types.hh"
 
 #include "DNA_mesh_types.h"
@@ -168,7 +171,49 @@ static PyObject *bpy_bm_update_edit_mesh(PyObject * /*self*/, PyObject *args, Py
 #  endif
 #endif
 
+using RetopologyPreviewRef = std::shared_ptr<const bke::RetopologyPreview>;
+static constexpr char preview_capsule_name[] = "bmesh.retopology_preview";
+
+static void retopology_preview_release(PyObject *capsule)
+{
+  delete static_cast<RetopologyPreviewRef *>(PyCapsule_GetPointer(capsule, preview_capsule_name));
+}
+
+static PyObject *bpy_bm_retopology_preview(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *py_object;
+  PyObject *value;
+  if (!PyArg_ParseTuple(args, "OO:_retopology_preview", &py_object, &value)) {
+    return nullptr;
+  }
+  auto *object = static_cast<Object *>(PyC_RNA_AsPointer(py_object, "Object"));
+  if (!object) {
+    return nullptr;
+  }
+  if (value == Py_None && !object->id.orig_id) {
+    DEG_object_geometry_preview_tag_update(*object);
+    Py_RETURN_NONE;
+  }
+  auto *py_bm = reinterpret_cast<BPy_BMesh *>(value);
+  if (!BPy_BMesh_Check(value) || !BPY_BM_IS_VALID(py_bm) || object->type != OB_MESH ||
+      object->mode != OB_MODE_RETOPOLOGY || object->id.orig_id)
+  {
+    PyErr_SetString(PyExc_ValueError,
+                    "Expected an original Retopology Mesh object and live BMesh");
+    return nullptr;
+  }
+  auto ref = std::make_unique<RetopologyPreviewRef>(
+      bke::retopology_preview_create(*object, *py_bm->bm));
+  PyObject *capsule = PyCapsule_New(ref.get(), preview_capsule_name, retopology_preview_release);
+  if (capsule) {
+    ref.release();
+    DEG_object_geometry_preview_tag_update(*object);
+  }
+  return capsule;
+}
+
 static PyMethodDef BPy_BM_methods[] = {
+    {"_retopology_preview", bpy_bm_retopology_preview, METH_VARARGS, nullptr},
     {"new",
      reinterpret_cast<PyCFunction>(bpy_bm_new),
      METH_VARARGS | METH_KEYWORDS,

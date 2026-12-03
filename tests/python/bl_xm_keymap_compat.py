@@ -25,7 +25,24 @@ select_group, tweak = _retopology_tools()[:2]
 assert tuple(tool.idname for tool in select_group) == ("builtin.retopo_select", "builtin.retopo_select_box")
 assert tweak.idname == "builtin.retopo_tweak"
 assert tool_keys("Retopology", "builtin.retopo_select_box") == [('B', False, False, False)]
+for mode in ("Retopology", "Weight Paint", "Sculpt"):
+    space, = [k for k in configs.active.keymaps[mode].keymap_items if k.active and k.type == 'SPACE'
+              and not (k.ctrl or k.shift or k.alt or k.oskey)]
+    assert space.idname == "wm.call_panel" and space.properties.name == "VIEW3D_PT_held_brush_settings"
+    assert space.properties.keep_open and space.properties.close_on_release and not space.repeat
+for name in ("3D View Tool: Retopology", "3D View Tool: Retopology Patch", "Sculpt", "Weight Paint"):
+    sizes = [k for k in configs.active.keymaps[name].keymap_items
+             if k.active and k.type in {'LEFT_BRACKET','RIGHT_BRACKET'}
+             and k.idname in {'retopology.strokes_radius','brush.scale_size','paint.weight_brush_scale_size'}]
+    assert {k.type for k in sizes} == {'LEFT_BRACKET','RIGHT_BRACKET'} and all(k.repeat for k in sizes)
 retopo = configs.active.keymaps["Retopology"].keymap_items
+for key, tool in (('S', 'relax'), ('E', 'strokes'), ('R', 'patches')):
+    matches = [k for k in retopo if k.active and k.type == key and k.value == 'PRESS'
+               and k.key_modifier == 'NONE' and not any((k.ctrl, k.shift, k.alt, k.oskey, k.hyper, k.any))]
+    assert len(matches) == 1 and matches[0].idname == 'wm.tool_set_by_id'
+    assert matches[0].properties.name == 'builtin.retopo_' + tool
+assert [(k.type,k.ctrl,k.shift,k.alt) for k in retopo if k.active and k.idname=="retopology.bevel"] == [
+    ('B',True,False,False)]
 assert tool_keys("Retopology", "builtin.retopo_select_paint") == [('C', False, False, False)]
 assert {(k.type, k.shift, k.properties.deselect) for k in retopo if k.active and k.idname == 'retopology.select_linked_pick'} == {
     ('L', False, False), ('L', True, True)}

@@ -111,6 +111,19 @@ for i in range(51):
     edited_co = cubic(pieces[:4], t/.37) if t<.37 else cubic(pieces[3:],(t-.37)/.63)
     assert (edited_co-cubic(control,t)).length<1e-6
 
+# Deleting a just-inserted knot is the inverse of subdivision.
+merged = deepcopy(guide)
+assert curves.remove_knot(merged, 1, s)
+assert max((a-b).length for a,b in zip(curves.polygon(merged),control)) < 1e-5
+assert not curves.remove_knot(merged, 0, s) and not curves.remove_knot(merged, 1, s)
+assert merged['divisions']==guide['divisions']
+# Deleting a moved knot fits just its two spans with fixed endpoints.
+adjusted = deepcopy(guide)
+curves.move(adjusted,guide,(1,0),None,Vector((.08,.11,0)),s)
+assert curves.remove_knot(adjusted,1,s)
+assert len(adjusted['bezier'])==4 and adjusted['points'][0]==guide['points'][0] and adjusted['points'][-1]==guide['points'][-1]
+assert not curves.remove_knot(dict(guide, verts=[0,1]),1,s)
+
 # A dangling endpoint welds to an interior control as a true three-way
 # junction. The graph's two new sides retain the controls on either side.
 network = patch.read_draft(obj)

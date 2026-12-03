@@ -92,6 +92,7 @@ set(SRC
   DEG_depsgraph_light_linking.hh
   DEG_depsgraph_physics.hh
   DEG_depsgraph_query.hh
+  DEG_object_preview.hh
   DEG_depsgraph_writeback_sync.hh
 
   intern/builder/deg_builder.h

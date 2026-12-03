@@ -19,6 +19,7 @@ from . import retopology_pen as pen
 from . import retopology_strokes as strokes
 from . import retopology_patch as patch_tool
 from . import retopology_polystrips as strips
+from . import retopology_bevel as bevel_tool
 from . import retopology_loops as loops
 from .retopology_slide import RETOPOLOGY_OT_slide
 from .retopology_select import RETOPOLOGY_OT_select_linked_pick, RETOPOLOGY_OT_select_paint
@@ -328,9 +329,14 @@ def draw_mesh_topology(obj):
             edges = np.asarray(edge_indices, dtype=np.int32).reshape(-1, 2)
             selected = np.zeros(len(verts), dtype=np.bool_)
             selected[selected_indices] = True
-            tris = [(f[0], f[i], f[i + 1]) for f in faces for i in range(1, len(f) - 1)]
             selected_edges = edges[selected[edges].all(axis=1)]
-            selected_tris = []
+            if _PREVIEW["tool"] == 'Bevel':
+                triangles = _PREVIEW["triangles"]
+                tris = [tri for tri, _ in triangles]
+                selected_tris = [tri for tri, face in triangles if face in _PREVIEW["faces"]]
+            else:
+                tris = [(f[0], f[i], f[i + 1]) for f in faces for i in range(1, len(f) - 1)]
+                selected_tris = ()
 
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         line_shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
@@ -386,7 +392,7 @@ def draw_mesh_topology(obj):
         with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
             gpu.matrix.multiply_matrix(obj.matrix_world)
             projection = gpu.matrix.get_projection_matrix()
-            projection[2] -= projection[3] * (0.00015 * obj.retopology_overlay_bias)
+            mirror.bias_projection(bpy.context, obj, projection, .000015)
             gpu.matrix.load_projection_matrix(projection)
             for shader, batch, color in _CACHE["batches"]:
                 shader.bind()
@@ -429,6 +435,9 @@ def draw_stroke():
                 draw_tool_cursor(context, tool, hover["xy"])
         return
     points = _PREVIEW["path"]
+    if _PREVIEW["tool"] == 'Bevel':
+        bevel_tool.draw_feedback(context,_PREVIEW)
+        return
     if _PREVIEW["gesture"] == 'LOOP_CUT':
         loops.draw(Surface(context), context.object.data, _PREVIEW["ring"], _PREVIEW["values"])
         return
@@ -1986,6 +1995,9 @@ class RETOPOLOGY_MT_context(Menu):
         row.operator_context = 'INVOKE_DEFAULT'
         row.operator("retopology.cleanup", icon='BRUSH_DATA')
         self.layout.operator("retopology.slide")
+        bevel = self.layout.row()
+        bevel.operator_context = 'INVOKE_DEFAULT'
+        bevel.operator("retopology.bevel")
         draw_brush_pins(self.layout)
         if 'FACE' in context.scene.retopology_select_mode:
             self.layout.operator("retopology.selection", text="Delete Faces", icon='X').action = 'DELETE_FACES'
@@ -1995,6 +2007,10 @@ class RETOPOLOGY_MT_context(Menu):
 
 @persistent
 def invalidate_geometry(scene, depsgraph):
+    if _PREVIEW and _PREVIEW["tool"] == 'Bevel':
+        mesh = _PREVIEW["object"].data
+        if any(change.is_updated_geometry and change.id.original == mesh for change in depsgraph.updates):
+            _PREVIEW["valid"] = False
     if _KNIFE_SESSIONS:
         for change in depsgraph.updates:
             if change.is_updated_geometry and isinstance(change.id, bpy.types.Mesh):
@@ -2040,7 +2056,7 @@ classes = (RetopologyTarget, OBJECT_OT_retopo_mesh_add, RETOPOLOGY_OT_target_add
            strips.RETOPOLOGY_OT_polystrip_controls, strips.VIEW3D_PT_polystrip_settings,
            RETOPOLOGY_OT_select_linked_pick, RETOPOLOGY_OT_select_paint,
            loops.RETOPOLOGY_OT_loop_count, loops.RETOPOLOGY_OT_loop_insert,
-           RETOPOLOGY_OT_slide, VIEW3D_PT_retopology_strokes, RETOPOLOGY_OT_brush_pin, RETOPOLOGY_MT_context) + patch_tool.classes + mirror.classes + mesh_settings.classes
+           bevel_tool.RETOPOLOGY_OT_bevel, RETOPOLOGY_OT_slide, VIEW3D_PT_retopology_strokes, RETOPOLOGY_OT_brush_pin, RETOPOLOGY_MT_context) + patch_tool.classes + mirror.classes + mesh_settings.classes
 
 
 def saved_brush_radius(scene, value, is_set):

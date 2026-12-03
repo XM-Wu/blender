@@ -19,7 +19,7 @@ from mathutils import Vector, geometry
 import retopology_patch_geometry as solver
 import retopology_patch_curves as curves
 import retopology_patch_symmetry as patch_symmetry
-from retopology_patch_graph import discover, patch_key, refine_regions
+from retopology_patch_graph import discover, patch_key, resolve_regions
 from . import retopology_pen as pen
 
 
@@ -200,7 +200,7 @@ def resolved_draft(raw):
     # Old files can already contain an outer face that skips a shared guide.
     # Repair the working copy without writing to RNA during viewport drawing.
     draft = json.loads(raw)
-    regions = refine_regions(draft['lines'], draft['patches'])
+    regions = resolve_regions(draft['lines'], draft['patches'])
     if regions == draft['patches']:
         return raw
     draft['patches'] = regions
@@ -211,7 +211,30 @@ def resolved_draft(raw):
 
 def read_draft(obj):
     if obj.retopo_patch_draft:
-        return json.loads(resolved_draft(obj.retopo_patch_draft))
+        raw = resolved_draft(obj.retopo_patch_draft)
+        settings = bpy.context.scene
+        key = (obj.session_uid, obj.data.session_uid, raw, settings.retopo_patch_geometry,
+               settings.retopo_patch_auto_divisions, settings.retopo_patch_divisions)
+        cached = _cache.get('legacy_closure')
+        if cached and cached[0] == key:
+            return json.loads(cached[1])
+        draft = json.loads(raw)
+        if (not draft.get('closure_checked') and settings.retopo_patch_geometry and bound_nodes(draft['lines'])
+                and set(draft['lines']).difference(k for p in draft['patches'] for k,_ in p['sides'])):
+            from .retopology import Surface
+            surface = PatchSurface(Surface(bpy.context, owner=obj), patch_symmetry.from_draft(obj, draft))
+            # Leave stale bindings removable by the existing line editor.
+            try:
+                line_count = len(draft['lines'])
+                refresh_geometry(obj.data, draft['lines'])
+                finish_regions(draft, surface, obj.data, settings, dict.fromkeys(
+                    key_of(p['sides']) for p in draft['patches']), legacy=True)
+                if len(draft['lines']) == line_count:
+                    draft = json.loads(raw)
+            except (ValueError, RuntimeError):
+                draft = json.loads(raw)
+            _cache['legacy_closure'] = key, json.dumps(draft, separators=(',', ':'))
+        return draft
     return dict(lines={}, patches=[], next_line=0, next_node=0, line=None, previous=None,
                 patch=None, position=.5, extend=False)
 
@@ -221,6 +244,7 @@ def key_of(sides):
 
 
 def persist(context, draft):
+    draft['closure_checked'] = True
     context.object.retopo_patch_draft = json.dumps(draft, separators=(',', ':')) if draft["lines"] else ""
     _cache.clear()
     for area in context.screen.areas:
@@ -361,7 +385,7 @@ def rebuild(draft, surface):
         key = key_of(sides)
         p = previous.get(key, {})
         draft['patches'].append(dict(sides=sides, pattern=p.get('pattern', 0), enabled=p.get('enabled', True)))
-    regions = refine_regions(draft['lines'], draft['patches'], surface.screen, normal=surface.normal)
+    regions = resolve_regions(draft['lines'], draft['patches'], surface.screen, normal=surface.normal)
     for region in regions:
         old = previous.get(key_of(region['sides']))
         if old:
@@ -369,6 +393,125 @@ def rebuild(draft, surface):
     draft['patches'] = regions
     if draft['patch'] not in {key_of(p['sides']) for p in regions}:
         draft['patch'] = None
+
+
+def close_mesh_chains(draft, surface, mesh, changed=None):
+    """Complete a simple open chain whose tips land on the same exposed mesh rim."""
+    lines = draft['lines']
+    bindings = bound_nodes(lines)
+    if len(bindings) < 2:
+        return
+    used = {k for p in draft['patches'] for k, rev in p['sides']}
+    free = {k for k,l in lines.items() if k not in used and not l.get('verts')}
+    adjacency = {}
+    for key in free:
+        for node in lines[key]['nodes']:
+            adjacency.setdefault(node, set()).add(key)
+    while free:
+        component = set()
+        stack = [min(free)]
+        while stack:
+            key = stack.pop()
+            if key not in free:
+                continue
+            free.remove(key)
+            component.add(key)
+            for node in lines[key]['nodes']:
+                stack.extend(adjacency[node] & free)
+        if changed is not None and not component.intersection(changed):
+            continue
+        nodes = {n for k in component for n in lines[k]['nodes']}
+        tips = sorted(n for n in nodes if len(adjacency[n]) == 1)
+        if (len(tips) != 2 or len(component) > 5 or set(tips) != nodes.intersection(bindings)
+                or any(len(adjacency[n]) > 2 for n in nodes)):
+            continue
+        a,b = tips
+        route = geometry_route(mesh, bindings[a], bindings[b], surface)
+        if len(route)<2 or set(route[1:-1]).intersection(bindings.values()):
+            continue
+        edges = boundary_edges(mesh)
+        rim = [edges[tuple(sorted(pair))] for pair in zip(route,route[1:])]
+        if any(mesh.edges[i].face_count != 1 for i in rim):
+            continue
+        claimed = {tuple(sorted(pair)) for l in lines.values() for pair in zip(l.get('verts',()),l.get('verts',())[1:])}
+        if any(tuple(sorted(pair)) in claimed for pair in zip(route,route[1:])):
+            continue
+        # A stroke into an existing sheet must not cover it with a second face.
+        # At both ends compare the outgoing guide with the incident mesh face.
+        rim_faces = {}
+        for face in mesh.polygons:
+            for j in face.loop_indices:
+                ei = mesh.loops[j].edge_index
+                if ei in (rim[0],rim[-1]):
+                    rim_faces[ei] = face
+        for node, i, j, ei in ((a,route[0],route[1],rim[0]),(b,route[-1],route[-2],rim[-1])):
+            line = lines[next(iter(adjacency[node]))]
+            pts = list(map(Vector,line['points']))
+            if line['nodes'][1] == node:
+                pts.reverse()
+            origin = mesh.vertices[i].co
+            across = surface.normal(origin).cross(mesh.vertices[j].co-origin)
+            probe = pts[max(1, (len(pts)-1)//max(1,line['divisions']))]
+            if (probe-origin).dot(across) * (rim_faces[ei].center-origin).dot(across) >= 0:
+                break
+        else:
+            candidate = str(draft['next_line']+1)
+            coords = [tuple(mesh.vertices[i].co) for i in route]
+            boundary = dict(nodes=tips, verts=route, points=coords, divisions=len(route)-1)
+            local = {k:lines[k] for k in component}
+            local[candidate] = boundary
+            cycles = discover(local, surface.screen, normal=surface.normal)
+            if len(cycles)==1 and set(dict(cycles[0]))==set(local):
+                add_line(draft,tips,coords,len(route)-1,route)
+                draft['patches'].append(dict(sides=cycles[0], pattern=0, enabled=True))
+
+
+def fit_divisions(draft, regions, protected, surface, allow_triangles=True):
+    """Choose integer edge counts at closure using world lengths and fixed reference spacing."""
+    lines = draft['lines']
+    keys = {k for p in regions for k,_ in p['sides']}
+    if not keys:
+        return
+    fixed = {k for k in keys if k in protected or lines[k].get('verts') or lines[k].get('manual_count')}
+    linear = surface.matrix.to_3x3()
+    lengths = {k: sum((linear @ (Vector(b)-Vector(a))).length for a,b in
+                      zip(lines[k]['points'],lines[k]['points'][1:])) for k in keys}
+    groups = {k:{k} for k in keys}
+    estimates = {}
+    for p in regions:
+        sides = [k for k,_ in p['sides']]
+        reference = [k for k in sides if k in fixed] or sides
+        spacing = sum(lengths[k] for k in reference)/sum(lines[k]['divisions'] for k in reference)
+        for k in sides:
+            estimates.setdefault(k,[]).append(lengths[k]/max(spacing,1e-12))
+        if len(sides)==4:
+            for a,b in zip(sides[:2],sides[2:]):
+                combined = groups[a] | groups[b]
+                for k in combined:
+                    groups[k] = combined
+    for k in sorted(keys-fixed):
+        locked = {lines[j]['divisions'] for j in groups[k] & fixed}
+        values = [v for j in groups[k] for v in estimates[j]]
+        count = locked.pop() if len(locked)==1 else round(sum(values)/len(values))
+        lines[k]['divisions'] = max(1,min(128,count))
+    if not allow_triangles:
+        try:
+            counts = solver.optimize_divisions(lines, regions, protected=fixed)
+        except ValueError:
+            return  # The preview reports incompatible locked boundaries.
+        for key in keys-fixed:
+            lines[key]['divisions'] = counts.get(key, lines[key]['divisions'])
+
+
+def finish_regions(draft, surface, mesh, settings, previous, *, changed=None, legacy=False):
+    if settings.retopo_patch_geometry:
+        close_mesh_chains(draft, surface, mesh, changed)
+    if settings.retopo_patch_auto_divisions:
+        fresh = [p for p in draft['patches'] if key_of(p['sides']) not in previous]
+        keep = {k for p in draft['patches'] if key_of(p['sides']) in previous for k,_ in p['sides']}
+        if legacy:
+            keep.update(k for k,l in draft['lines'].items() if l['divisions'] != settings.retopo_patch_divisions)
+        fit_divisions(draft,fresh,keep,surface,settings.retopo_patch_allow_triangles)
 
 
 def selected_patch(draft):
@@ -554,10 +697,14 @@ def finish_division(context, draft, path, stroke, *, automatic=False):
     rebuild(draft, surface)
     if expected != {key_of(p['sides']) for p in draft['patches']}:
         raise ValueError("The divider does not form two valid patch regions")
+    if getattr(settings, 'retopo_patch_auto_divisions', False):
+        children = [p for p in draft['patches'] if divider in dict(p['sides'])]
+        fit_divisions(draft,children,set(draft['lines'])-{divider},surface,settings.retopo_patch_allow_triangles)
     return True
 
 
 def finish_line(context, draft, path, stroke=None):
+    old_regions = {key_of(p['sides']) for p in draft['patches']}
     settings, mesh = context.scene, context.object.data
     stroke = stroke or PatchStroke(context, draft)
     raw_start, raw_end = path[0], path[-1]
@@ -658,6 +805,7 @@ def finish_line(context, draft, path, stroke=None):
             curves.fit_line(draft['lines'][key], surface)
     draft.update(previous=previous, line=current, patch=None, position=.5)
     rebuild(draft, surface)
+    finish_regions(draft,surface,mesh,settings,old_regions,changed={current})
 
 
 def brush_line_at(draft, surface, xy, radius):
@@ -1149,6 +1297,9 @@ class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
                 rebuild(self.draft, surface)
                 if not expected.issubset({key_of(p['sides']) for p in self.draft['patches']}):
                     raise ValueError("The curve would open or cross an existing patch")
+            if snap:
+                finish_regions(self.draft,surface,self.owner.data,context.scene,expected,
+                               changed={key for key,_ in self.targets})
             selected = self.before['line'] != self.key
             if self.changed or selected:
                 persist(context, self.draft)
@@ -1158,6 +1309,36 @@ class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
             return {'CANCELLED'}
         self.cancel(context)
         return {'FINISHED'} if self.changed or selected else {'CANCELLED'}
+
+
+class RETOPOLOGY_OT_patch_remove_knot(PatchOperator, Operator):
+    bl_idname = "retopology.patch_remove_knot"
+    bl_label = "Remove Patch Control Point"
+    bl_options = {'UNDO'}
+
+    def invoke(self, context, event):
+        if _stroke or _smooth_preview or not context.space_data.overlay.show_overlays:
+            return {'CANCELLED'}
+        draft = read_draft(context.object)
+        line = draft['lines'].get(draft['line'])
+        if not line or line.get('verts'):
+            return {'CANCELLED'}
+        surface = constrained_surface(context, draft)
+        xy = Vector((event.mouse_region_x, event.mouse_region_y))
+        handles = [((p-xy).length, abs(handle[1]), handle) for handle,p,_,_ in curve_handles(draft,surface)
+                   if (p-xy).length <= 9*context.preferences.system.ui_scale]
+        if not handles:
+            return {'CANCELLED'}
+        knot, side = min(handles)[2]
+        if side or not curves.remove_knot(line,knot,surface):
+            return {'CANCELLED'}
+        expected = {key_of(p['sides']) for p in draft['patches']}
+        rebuild(draft,surface)
+        if not expected.issubset({key_of(p['sides']) for p in draft['patches']}):
+            self.report({'INFO'}, "Removing this knot would open or cross a patch")
+            return {'CANCELLED'}
+        persist(context,draft)
+        return {'FINISHED'}
 
 
 class RETOPOLOGY_OT_patch_draw(PatchOperator, Operator):
@@ -1172,6 +1353,7 @@ class RETOPOLOGY_OT_patch_draw(PatchOperator, Operator):
         start = Vector((event.mouse_region_x, event.mouse_region_y))
         self.path = [start]
         self.owner = context.object
+        self.dragging = False
         self.stroke = PatchStroke(context, read_draft(self.owner))
         self.stroke.snap_start = self.stroke.snap_end = event.ctrl
         draft = self.stroke.draft
@@ -1197,6 +1379,8 @@ class RETOPOLOGY_OT_patch_draw(PatchOperator, Operator):
             self.cancel(context)
             return {'CANCELLED'}
         xy = Vector((event.mouse_region_x, event.mouse_region_y))
+        if event.type in {'MOUSEMOVE','LEFTMOUSE'}:
+            self.dragging |= (xy-self.path[0]).length > context.preferences.inputs.drag_threshold_mouse
         if event.type == 'MOUSEMOVE':
             self.stroke.cursor = xy
             self.stroke.snap_end = event.ctrl
@@ -1209,6 +1393,19 @@ class RETOPOLOGY_OT_patch_draw(PatchOperator, Operator):
             self.path.append(xy)
         self.cancel(context)
         draft = read_draft(self.owner)
+        if not self.dragging and not self.stroke.snap_start:
+            if not draft['lines'] or not context.space_data.overlay.show_overlays:
+                return {'CANCELLED'}
+            prepare_overlay(context)
+            key = hovered_guide(context, self.path[0])
+            if key is None:
+                return {'CANCELLED'}
+            set_selected_line(draft, key)
+            u = nearest_curve_parameter(draft['lines'][key], self.stroke.base, self.path[0], float('inf'))
+            if u is not None:
+                draft['position'] = u
+            persist(context, draft)
+            return {'FINISHED'}
         self.stroke.snap_end = event.ctrl
         try:
             if context.scene.retopo_patch_action == 'DIVIDE':
@@ -1271,12 +1468,13 @@ class RETOPOLOGY_OT_patch_adjust(PatchOperator, Operator):
         patch = selected_patch(draft)
         line = draft['lines'].get(draft['line'])
         if patch:
-            patch['pattern'] = (patch['pattern'] + self.step) % max(1, len(patch['sides']))
+            patch['pattern'] = (patch['pattern'] + self.step) % len(solver.PATTERNS)
         elif line:
             if line.get('verts'):
                 self.report({'INFO'}, "Geometry line divisions are fixed by the mesh")
                 return {'CANCELLED'}
             line['divisions'] = min(128, max(1, line['divisions'] + self.step))
+            line['manual_count'] = True
         else:
             return {'CANCELLED'}
         persist(context, draft)
@@ -1399,7 +1597,11 @@ class RETOPOLOGY_OT_patch_edit(PatchOperator, Operator):
                 else:
                     refresh_geometry(context.object.data, lines)
                     self.edit(context, draft, surface, patch, current, previous)
+                prior = {key_of(p['sides']) for p in draft['patches']}
                 rebuild(draft, surface)
+                if self.action in {'GEOMETRY','CLOSE','INTERSECT','WELD'}:
+                    finish_regions(draft,surface,context.object.data,context.scene,prior,
+                                   changed={draft['line'],current,previous})
             except (ValueError, RuntimeError) as e:
                 self.report({'INFO'}, str(e))
                 return {'CANCELLED'}
@@ -1477,6 +1679,46 @@ def remaining_after_commit(draft, result, mapping):
         line.setdefault('anchors', {}).update({n: nodes[n] for n in line['nodes'] if n in nodes})
     draft['patches'] = keep
     draft.update(line=None, previous=None, patch=None, extend=False)
+
+
+def bevel_bindings(obj, bm):
+    """Hold original BMesh elements until the native bevel has finished on its private copy."""
+    owners = (obj,) if obj.data.users == 1 else (o for o in bpy.data.objects if o.data == obj.data)
+    bindings = []
+    bm.verts.ensure_lookup_table()
+    for owner in owners:
+        if not owner.retopo_patch_draft:
+            continue
+        draft = json.loads(owner.retopo_patch_draft)
+        bound = bound_nodes(draft['lines'])
+        ids = {i for line in draft['lines'].values() for i in line.get('verts', ())}
+        ids.update(bound.values())
+        if ids:
+            held = {i: bm.verts[i] for i in ids if 0 <= i < len(bm.verts)}
+            bindings.append((owner, draft, bound, held))
+    return bindings
+
+
+def remapped_bevel_drafts(mesh, bm, bindings):
+    pending = []
+    bm.verts.index_update()
+    for owner,draft,bound,held in bindings:
+        for line in draft['lines'].values():
+            path = line.get('verts')
+            if path:
+                if all(i in held for i in path):
+                    line['points'] = [tuple(mesh.vertices[i].co) for i in path]
+                if all(i in held and held[i].is_valid for i in path) and all(
+                        (edge := bm.edges.get((held[a], held[b]))) and len(edge.link_faces)<2
+                        for a,b in zip(path,path[1:])):
+                    line['verts'] = [held[i].index for i in path]
+                else:
+                    del line['verts']
+            if line.get('anchors') or any(n in bound for n in line['nodes']):
+                line['anchors'] = {n:held[bound[n]].index for n in line['nodes']
+                                   if bound.get(n) in held and held[bound[n]].is_valid}
+        pending.append((owner, json.dumps(draft,separators=(',', ':'))))
+    return pending
 
 
 class RETOPOLOGY_OT_patch_generate(PatchOperator, Operator):
@@ -1683,7 +1925,8 @@ def draw_overlay(context):
         with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
             gpu.matrix.multiply_matrix(obj.matrix_world)
             m = gpu.matrix.get_projection_matrix()
-            m[2] -= m[3] * (.00015 * obj.retopology_overlay_bias + .00003)
+            from .retopology_mirror import bias_projection
+            bias_projection(context, obj, m, .00002, draft=True)
             gpu.matrix.load_projection_matrix(m)
             for sh, batch, color, size in batches:
                 sh.bind()
@@ -1757,11 +2000,13 @@ def draw_panel(layout, context):
     settings = context.scene
     draft = read_draft(context.object)
     col = layout.column(align=True)
+    col.label(text="Click to select a guide; Ctrl X removes an interior knot")
     if settings.retopo_patch_action == 'DRAW':
         col.label(text="Ctrl-click to add a knot; Ctrl-drag an endpoint to weld")
         col.label(text="Drag between two sides inside a patch to divide it")
     elif settings.retopo_patch_action == 'DIVIDE':
         col.label(text="Draw from boundary to boundary inside one patch")
+    col.prop(settings, 'retopo_patch_auto_divisions')
     col.prop(settings, 'retopo_patch_snap')
     col.prop(settings, 'retopo_patch_density')
     col.prop(settings, 'retopo_patch_smooth')
@@ -1794,8 +2039,12 @@ def draw_panel(layout, context):
     if p:
         row = layout.row(align=True)
         action_button(row, 'ENABLE', "Enable Patch" if not p['enabled'] else "Disable Patch")
-        row.operator("retopology.patch_adjust", text="Previous Pattern").step = -1
-        row.operator("retopology.patch_adjust", text="Next Pattern").step = 1
+        row = layout.row(align=True)
+        prev = row.operator("retopology.patch_adjust", text="", icon='TRIA_LEFT')
+        prev.step, prev.hover = -1, False
+        row.label(text=solver.PATTERNS[p['pattern'] % len(solver.PATTERNS)])
+        nxt = row.operator("retopology.patch_adjust", text="", icon='TRIA_RIGHT')
+        nxt.step, nxt.hover = 1, False
     elif draft['line'] in draft['lines']:
         line = draft['lines'][draft['line']]
         row = layout.row(align=True)
@@ -1859,6 +2108,7 @@ def set_divisions(obj, value):
     line = draft['lines'].get(draft['line'])
     if line and not line.get('verts'):
         line['divisions'] = value
+        line['manual_count'] = True
         obj.retopo_patch_draft = json.dumps(draft, separators=(',', ':'))
         redraw(obj, bpy.context)
 
@@ -1880,6 +2130,9 @@ def on_update(scene, depsgraph):
             key = update.id.original.session_uid
             if _boundaries.get('key', (None,))[0] == key:
                 _boundaries.clear()
+            cached = _cache.get('legacy_closure')
+            if cached and key in cached[0][:2]:
+                _cache.pop('legacy_closure')
             if key in _cache.get('objects', ()) or key in _cache.get('meshes', ()):
                 _cache.clear()
 
@@ -1893,7 +2146,7 @@ def clear_cache(*args):
     _stroke = None
 
 
-classes = (RETOPOLOGY_OT_patch_curve, RETOPOLOGY_OT_patch_smooth, RETOPOLOGY_OT_patch_draw, RETOPOLOGY_OT_patch_select, RETOPOLOGY_OT_patch_adjust,
+classes = (RETOPOLOGY_OT_patch_remove_knot, RETOPOLOGY_OT_patch_curve, RETOPOLOGY_OT_patch_smooth, RETOPOLOGY_OT_patch_draw, RETOPOLOGY_OT_patch_select, RETOPOLOGY_OT_patch_adjust,
            RETOPOLOGY_OT_patch_edit, RETOPOLOGY_OT_patch_generate, VIEW3D_PT_retopo_patch)
 
 
@@ -1919,6 +2172,7 @@ def register_props():
         ('FREEHAND', "Freehand", "Draw a curve along the surface"),
         ('STRAIGHT', "Straight Lines", "Project a straight segment between its endpoints")), update=redraw)
     scene.retopo_patch_loft = BoolProperty(name="Loft", default=False, update=redraw)
+    scene.retopo_patch_auto_divisions = BoolProperty(name="Fit Divisions on Closure", default=True, update=redraw)
     scene.retopo_patch_divisions = IntProperty(name="Default Divisions", default=6, min=1, max=128)
     scene.retopo_patch_snap = IntProperty(name="Endpoint Radius", default=12, min=3, max=40, subtype='PIXEL')
     scene.retopo_patch_density = IntProperty(name="Line Sample Spacing", default=4, min=2, max=40, subtype='PIXEL')
@@ -2017,6 +2271,7 @@ def unregister_props():
         'mode',
         'loft',
         'divisions',
+        'auto_divisions',
         'snap',
         'density',
         'smooth',

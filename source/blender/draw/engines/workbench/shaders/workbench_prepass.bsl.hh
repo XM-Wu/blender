@@ -133,6 +133,7 @@ struct MeshIn {
 };
 
 [[vertex]] void vert_mesh([[resource_table]] color::Materials &materials,
+                          [[resource_table]] World &world,
                           [[resource_table]] draw::View &views,
                           [[resource_table]] draw::Model &models,
                           [[resource_table]] draw::ResourceCustomID &resources,
@@ -151,6 +152,10 @@ struct MeshIn {
 
   float3 world_pos = obj.point_object_to_world(v_in.pos);
   out_position = view.point_world_to_homogenous(world_pos);
+
+  if ((floatBitsToUint(materials.materials_data[custom_id].w) & (1u << 24u)) != 0u) {
+    out_position.z -= world.world_data.retopology_depth_bias;
+  }
 
   if (clip.constants.use_clipping) [[static_branch]] {
     clip.set_clipping_distances(world_pos,

@@ -1052,6 +1052,8 @@ struct PopupBlockCreate {
 };
 
 struct PopupBlockHandle {
+  /** Optional invoking key for a spring-loaded popover. */
+  int close_on_release = 0;
   /* internal */
   ARegion *region = nullptr;
 

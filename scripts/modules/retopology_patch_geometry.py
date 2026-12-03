@@ -32,7 +32,7 @@ def _count(line):
     return int(line["divisions"])
 
 
-def optimize_divisions(lines, patches):
+def optimize_divisions(lines, patches, *, protected=()):
     """Solve the coupled boundary parity constraints over GF(2), preserving geometry lines."""
     active = [p for p in patches if p.get("enabled", True)]
     usage = defaultdict(int)
@@ -41,7 +41,7 @@ def optimize_divisions(lines, patches):
     for patch in active:
         keys = [k for k, _ in patch["sides"]]
         parity = sum(_count(lines[k]) for k in keys) % 2
-        free = [k for k in keys if not lines[k].get("verts")]
+        free = [k for k in keys if k not in protected and not lines[k].get("verts")]
         for k in free:
             usage[k] += 1
             odd_usage[k] += parity
@@ -256,46 +256,7 @@ def _rectangularize(out, ring, corner_ids):
     return _grid(out, (seq[:w + 1], seq[w:half + 1], seq[half:half + w + 1], seq[half + w:]))
 
 
-def _rotate_edge(out, faces, variant):
-    """Cycle the diagonal of a convex six-vertex disk to obtain different quad edge flows."""
-    if not variant:
-        return
-    adj = defaultdict(list)
-    for i, f in enumerate(faces):
-        if len(f) == 4:
-            for a, b in zip(f, f[1:] + f[:1]):
-                adj[tuple(sorted((a, b)))].append(i)
-    center = sum((out.coords[f[0]] for f in faces), Vector()) / len(faces)
-    candidates = sorted((edge for edge, hits in adj.items() if len(hits) == 2),
-                        key=lambda e: ((out.coords[e[0]] + out.coords[e[1]]) * .5 - center).length_squared)
-    if not candidates:
-        return
-    rotation = (variant - 1) % (2 * len(candidates))
-    for offset in range(len(candidates)):
-        a, b = edge = candidates[(rotation // 2 + offset) % len(candidates)]
-        i, j = adj[edge]
-        f, g = list(faces[i]), list(faces[j])
-        k = f.index(a)
-        if f[(k + 1) % 4] != b:
-            a, b = b, a
-            k = f.index(a)
-        f = f[k:] + f[:k]
-        k = g.index(b)
-        g = g[k:] + g[:k]
-        if f[:2] != [a, b] or g[:2] != [b, a]:
-            continue
-        perimeter = f[1:] + g[1:]
-        if len(set(perimeter)) != 6:
-            continue
-        r = 1 + rotation % 2
-        h = perimeter[r:] + perimeter[:r]
-        if tuple(sorted((h[0], h[3]))) in adj:
-            continue
-        first, second = tuple(h[:4]), tuple(h[3:] + h[:1])
-        base = _area([out.coords[v] for v in perimeter])
-        if all(_area([out.coords[v] for v in q]).dot(base) > 0 for q in (first, second)):
-            faces[i], faces[j] = first, second
-            return
+PATTERNS = ("Automatic Flow", "Inset Loops", "Diamond Grid", "Radial Flow")
 
 
 def _chart(points):
@@ -417,7 +378,7 @@ def _concave_fill(out, ring, pattern, depth=0):
     return _concave_fill(out, first, pattern, depth + 1) + _concave_fill(out, second, pattern, depth + 1)
 
 
-def _fill(out, sides, pattern, allow_triangles):
+def _fill_base(out, sides, allow_triangles):
     ring = [i for side in sides for i in side[:-1]]
     if len(set(ring)) != len(ring) or len(ring) < 3:
         raise ValueError("The boundary must form one simple closed loop")
@@ -455,7 +416,6 @@ def _fill(out, sides, pattern, allow_triangles):
         faces = _sectors(out, sides, sectors)
     else:
         faces = _rectangularize(out, ring, {s[0] for s in sides})
-    _rotate_edge(out, faces, pattern)
     if dropped is not None:
         for i, f in enumerate(faces):
             if prev not in f or nxt not in f:
@@ -478,9 +438,98 @@ def _fill(out, sides, pattern, allow_triangles):
     chart = _chart([out.coords[i] for i in original_ring])
     if not _valid_cells(out, faces, *chart):
         del out.coords[first_new:]
-        faces = _concave_fill(out, original_ring, pattern)
+        faces = _concave_fill(out, original_ring, 0)
         if not _valid_cells(out, faces, *chart):
             raise ValueError("The boundary cannot be filled without folded faces")
+    return faces
+
+
+def _radial_core(out, inner, center):
+    """Reduce a round interior in quad bands so large outlines do not meet at one huge pole."""
+    faces = []
+    while len(inner) > 12:
+        n = len(inner)
+        m = n//2
+        if (n-m)%2:
+            m += 1
+        reductions = (n-m)//2
+        smaller = []
+        indices = []
+        j = 0
+        for i in range(m):
+            reduce = (i+1)*reductions//m != i*reductions//m
+            smaller.append(out.vertex(center.lerp(out.coords[inner[(j+int(reduce))%n]], m/n)))
+            indices.append((j,reduce))
+            j += 3 if reduce else 1
+        for i,(j,reduce) in enumerate(indices):
+            v, w = smaller[i], smaller[(i+1)%m]
+            if reduce:
+                faces.append((inner[j],inner[(j+1)%n],inner[(j+2)%n],v))
+                j = (j+2)%n
+            faces.append((inner[j],inner[(j+1)%n],w,v))
+        inner = smaller
+    if len(inner) in (3,4):
+        return faces+[tuple(inner)]
+    pole = out.vertex(center)
+    for i in range(0,len(inner)-1,2):
+        faces.append((pole,inner[i],inner[i+1],inner[(i+2)%len(inner)]))
+    if len(inner)%2:
+        faces.append((pole,inner[-1],inner[0]))
+    return faces
+
+
+def _pattern_disk(out, ring, sides, pattern, allow_triangles):
+    points = [out.coords[v] for v in ring]
+    center,u,v = _chart(points)
+    n = len(ring)
+    if pattern == 3:
+        # Place the first radial band inside the visibility kernel of the perimeter.
+        flat = [Vector(((p-center).dot(u),(p-center).dot(v))) for p in points]
+        distances = [(a.x*b.y-a.y*b.x)/(b-a).length for a,b in zip(flat,flat[1:]+flat[:1])
+                     if (a-b).length > 1e-12]
+        radius = min(distances,default=0.)
+        if radius <= 0 or any(q.length < 1e-12 for q in flat):
+            raise ValueError("Radial flow needs a star-shaped region; split the patch or choose another pattern")
+        inner = [out.vertex(center+(p-center)*(.72*radius/q.length)) for p,q in zip(points,flat)]
+        core = _radial_core(out,inner,center)
+    elif pattern == 1:
+        inner = [out.vertex(center.lerp(p,.66)) for p in points]
+        lookup = dict(zip(ring,inner))
+        core = _fill_base(out,[[lookup[v] for v in side] for side in sides],allow_triangles)
+    else:
+        # Offset the four core corners towards the middle of the boundary sides.
+        # The surrounding belt redirects the edge loops into this diagonal grid.
+        start = max(1,len(sides[0])//2) % n
+        ring = ring[start:] + ring[:start]
+        w = max(1,n//4)
+        h = n//2-w
+        counts = (w,h,w,n-2*w-h)
+        breaks = [0,w,w+h,2*w+h]
+        corners = [center.lerp(out.coords[ring[i]],.82) for i in breaks]
+        inner = []
+        for i,count in enumerate(counts):
+            for j in range(count):
+                inner.append(out.vertex(corners[i].lerp(corners[(i+1)%4],j/count)))
+        closed = inner+inner[:1]
+        core = _fill_base(out,[closed[i:i+count+1] for i,count in zip(breaks,counts)],allow_triangles)
+    belt = [(ring[i-1],ring[i],inner[i],inner[i-1]) for i in range(n)]
+    return belt+core
+
+
+def _fill(out, sides, pattern, allow_triangles):
+    pattern %= len(PATTERNS)
+    if pattern == 0:
+        return _fill_base(out,sides,allow_triangles)
+    ring = [i for side in sides for i in side[:-1]]
+    if len(set(ring)) != len(ring) or len(ring) < 3:
+        raise ValueError("The boundary must form one simple closed loop")
+    if len(ring)%2 and not allow_triangles:
+        raise ValueError("Odd boundary division count; optimize divisions or allow triangles")
+    if len(ring)==3 and pattern==2:
+        raise ValueError("Diamond flow needs at least four boundary divisions")
+    faces = _pattern_disk(out,ring,sides,pattern,allow_triangles)
+    if not _valid_cells(out,faces,*_chart([out.coords[v] for v in ring])):
+        raise ValueError("This pattern folds on this boundary; choose another pattern or split the patch")
     return faces
 
 
@@ -542,6 +591,16 @@ def solve(lines, patches, *, project=None, normal=None, allow_triangles=True, bo
     if project and border_blend and len(result.face_patches) > 1:
         for j in range(len(fixed), len(result.coords)):
             result.coords[j] = Vector(project(result.coords[j]))
+    if project and any(int(p.get("pattern", 0)) % len(PATTERNS) for p in patches):
+        from retopology_patch_symmetry import collapsed_or_crossed
+        failed = {index for face, index in zip(result.faces, result.face_patches)
+                  if int(patches[index].get("pattern", 0)) % len(PATTERNS)
+                  and collapsed_or_crossed([result.coords[i] for i in face])}
+        if failed:
+            kept = [(face,index) for face,index in zip(result.faces,result.face_patches) if index not in failed]
+            result.faces = [face for face,index in kept]
+            result.face_patches = [index for face,index in kept]
+            result.skipped.update(dict.fromkeys(failed,"This pattern folds on this boundary; choose another pattern or split the patch"))
     return result
 
 

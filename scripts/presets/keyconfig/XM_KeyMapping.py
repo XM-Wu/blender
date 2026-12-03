@@ -80,6 +80,14 @@ def _keymap_items(keyconfig_data, km_name):
 
 
 def _add_xm_items(keyconfig_data, *, remember_last_tool=True):
+    for mode in ("Weight Paint", "Sculpt", "Retopology"):
+        _append_item(keyconfig_data, mode, ("wm.call_panel", {"type": 'SPACE', "value": 'PRESS'},
+                     {"properties": [("name", "VIEW3D_PT_held_brush_settings"), ("close_on_release", True)]}))
+    retopo = _keymap_items(keyconfig_data, "Retopology")
+    for key, tool in (('S', "relax"), ('E', "strokes"), ('R', "patches")):
+        retopo.append(("wm.tool_set_by_id", {"type": key, "value": 'PRESS'},
+                       {"properties": [("name", "builtin.retopo_" + tool)]}))
+
     # Match Blender's hover selection in geometry editors; Object Mode uses
     # its native Select Linked menu. Ctrl-L remains available from a selection.
     linked = {

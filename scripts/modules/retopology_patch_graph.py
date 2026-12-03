@@ -195,6 +195,18 @@ def discover(lines, project_2d=None, *, normal=None):
     return sorted(result, key=patch_key)
 
 
+def _sampled_lines(lines):
+    from retopology_geometry import sample
+    sampled = {}
+    for k, line in lines.items():
+        pts = [Vector(co) for co in line['points']]
+        if not line.get('verts') and len(pts) > 2 and line.get('divisions'):
+            if sum((b-a).length for a,b in zip(pts,pts[1:])) > 1e-8:
+                pts = sample(pts, line['divisions']+1)
+        sampled[k] = dict(line, points=pts)
+    return sampled
+
+
 def refine_regions(lines, patches, project_2d=None, *, normal=None):
     """Recover subdivisions when local curve tangents classified the outer circuit as a face.
 
@@ -202,7 +214,6 @@ def refine_regions(lines, patches, project_2d=None, *, normal=None):
     region. Accept a replacement only if its perimeter is *exactly* the old
     circuit and its internal sides are shared in opposite directions.
     """
-    from retopology_geometry import sample
     used = {k for patch in patches for k, rev in patch['sides']}
     unused = set(lines) - used
     if not unused or not patches:
@@ -244,14 +255,7 @@ def refine_regions(lines, patches, project_2d=None, *, normal=None):
 
         # Use the actual subdivision spacing instead of a single tiny segment
         # of a fitted curve at a sharp turn. Keep every bound mesh vertex.
-        sampled = {}
-        for k in sorted(border | chords):
-            line = lines[k]
-            pts = [Vector(co) for co in line['points']]
-            if not line.get('verts') and len(pts) > 2 and line.get('divisions'):
-                if sum((b-a).length for a,b in zip(pts,pts[1:])) > 1e-8:
-                    pts = sample(pts,line['divisions']+1)
-            sampled[k] = dict(line, points=pts)
+        sampled = _sampled_lines({k:lines[k] for k in sorted(border | chords)})
         children = []
         for field in ((normal, None) if normal is not None else (None,)):
             cycles = discover(sampled, project_2d, normal=field)
@@ -268,4 +272,59 @@ def refine_regions(lines, patches, project_2d=None, *, normal=None):
             result.extend(dict(patch, sides=child) for child in children)
         else:
             result.append(patch)
+    return result
+
+
+def resolve_regions(lines, patches, project_2d=None, *, normal=None):
+    """Also recover missing neighbors; preserve previously recognized regions and their settings."""
+    result = list(refine_regions(lines, patches, project_2d, normal=normal))
+    if not result:
+        return result
+    uses = {}
+    known = {}
+    for patch in result:
+        cycle = patch['sides']
+        key = patch_key(cycle)
+        known[key] = dict(cycle)
+        for k, rev in cycle:
+            uses.setdefault(k, []).append((key, rev))
+    unused = set(lines) - uses.keys()
+    if not unused:
+        return result
+    graph = {}
+    for k, line in lines.items():
+        a,b = line['nodes']
+        graph.setdefault(a, []).append((k,b))
+        graph.setdefault(b, []).append((k,a))
+    if not unused.difference(_bridges(graph)):
+        return result  # A dangling stroke cannot complete a region.
+    sampled = _sampled_lines(lines)
+    for field in ((normal, None) if normal is not None else (None,)):
+        cycles = {patch_key(c): c for c in discover(sampled, project_2d, normal=field)}
+        # Expand from a known adjacent face in this chart. This prevents an
+        # outer perimeter in a different projection from becoming a duplicate face.
+        pending = list(cycles.keys() - known.keys())
+        while pending:
+            added = []
+            for key in sorted(pending):
+                cycle = cycles[key]
+                shared = [(k,rev) for k,rev in cycle if k in uses]
+                if not shared or len(shared)==len(cycle) or any(len(uses[k])!=1 for k,_ in shared):
+                    continue
+                flips = {rev == uses[k][0][1] for k,rev in shared}
+                if len(flips)!=1:
+                    continue
+                if not any(uses[k][0][0] in cycles and dict(cycles[uses[k][0][0]])[k] != rev
+                           for k,rev in shared):
+                    continue
+                if flips.pop():
+                    cycle = [(k,not rev) for k,rev in reversed(cycle)]
+                result.append(dict(sides=cycle,pattern=0,enabled=True))
+                known[key] = dict(cycle)
+                for k,rev in cycle:
+                    uses.setdefault(k,[]).append((key,rev))
+                added.append(key)
+            if not added:
+                break
+            pending = [key for key in pending if key not in added]
     return result

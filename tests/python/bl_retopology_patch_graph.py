@@ -83,3 +83,21 @@ assert all(node in line["nodes"] for line in draft["lines"].values())
 assert {tuple(line["verts"]) for line in draft["lines"].values() if "verts" in line} == {(10, 11), (11, 12)}
 assert len(draft["lines"]) == 4
 print("PASS: Patch drafts close, split, weld and intersect without losing geometry-line bindings")
+
+# Older drafts can omit a closed adjacent region entirely rather than storing
+# its union with a neighbor. Recover it, keeping the saved neighbor disabled.
+from retopology_patch_graph import resolve_regions
+left = {0: dict(nodes=(0,1),points=[(0,0,0),(1,0,0)]),
+        1: dict(nodes=(1,2),points=[(1,0,0),(1,1,0)]),
+        2: dict(nodes=(2,3),points=[(1,1,0),(0,1,0)]),
+        3: dict(nodes=(3,0),points=[(0,1,0),(0,0,0)])}
+first = dict(sides=[(k,False) for k in left],enabled=False,pattern=3)
+extra = {4:dict(nodes=(1,4),points=[(1,0,0),(2,0,0)]),
+         5:dict(nodes=(4,5),points=[(2,0,0),(2,1,0)]),
+         6:dict(nodes=(5,2),points=[(2,1,0),(1,1,0)])}
+assert resolve_regions({**left,4:extra[4]},[first])==[first]
+recovered = resolve_regions({**left,**extra},[first])
+assert recovered[0]==first and len(recovered)==2
+assert patch_key(recovered[1]['sides'])==(1,4,5,6) and recovered[1]['enabled']
+assert dict(recovered[1]['sides'])[1]
+assert resolve_regions({**left,**extra},recovered)==recovered

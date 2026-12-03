@@ -136,51 +136,62 @@ def _window_area(window, area_type):
     return area
 
 
-def viewport_weight_slider():
+def held_weight_brush_popup():
     import bpy
-    from bl_operators.skin_weight_slider import slider_bounds, weight_target
+    from pathlib import Path
+    from bl_operators.paint_brush_popup import VIEW3D_PT_held_brush_settings, brush_controls
 
     e, t, window = ui.test_window()
     area = _window_area(window, 'VIEW_3D')
     region = next(r for r in area.regions if r.type == 'WINDOW')
     ctx = bpy.context
-    with ctx.temp_override(window=window, area=area, region=region):
-        bpy.ops.object.armature_add()
-        rig = ctx.object
-        rig.hide_set(True)
-        bpy.ops.mesh.primitive_grid_add()
-        obj = ctx.object
-        obj.modifiers.new("Bind", 'ARMATURE').object = rig
-        bpy.ops.paint.skin_source()
-        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
-    yield
-    for layered in (True, False):
-        if not layered:
-            with ctx.temp_override(window=window, area=area, region=region):
-                bpy.ops.paint.skin_source(layered=False)
-            yield
-        with ctx.temp_override(window=window, area=area, region=region):
-            x, bottom, top, _ = slider_bounds(ctx)
-            owner, prop = weight_target(ctx)
-        x = region.x + round(x)
-        def move(fraction):
-            e.cursor_position_set(x, region.y + round(bottom + fraction * (top - bottom)), move=True)
+    bounds = []
 
-        move(.25)
-        yield e.leftmouse()
+    def observe(panel, context):
+        popup = context.region_popup
+        if popup:
+            bounds.append((popup.x, popup.y, popup.width, popup.height))
+
+    VIEW3D_PT_held_brush_settings.append(observe)
+    try:
+        with ctx.temp_override(window=window, area=area, region=region):
+            preset = Path(bpy.utils.system_resource('SCRIPTS')) / 'presets/keyconfig/XM_KeyMapping.py'
+            bpy.utils.keyconfig_set(str(preset))
+            bpy.ops.object.armature_add()
+            rig = ctx.object
+            rig.hide_set(True)
+            bpy.ops.mesh.primitive_grid_add()
+            obj = ctx.object
+            obj.modifiers.new("Bind", 'ARMATURE').object = rig
+            bpy.ops.paint.skin_source()
+            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
         yield
-        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
-        e.leftmouse.press()
-        yield
-        move(.8)
-        yield
-        t.assertAlmostEqual(getattr(owner, prop), .8, delta=.005)
-        yield e.esc()
-        e.leftmouse.release()
-        yield
-        t.assertAlmostEqual(getattr(owner, prop), .25, delta=.005)
-        if not layered:
-            t.assertAlmostEqual(obj.skin_layers.value, .25, delta=.005)
+        for layered in (True, False):
+            with ctx.temp_override(window=window, area=area, region=region):
+                if not layered:
+                    bpy.ops.paint.skin_source(layered=False)
+                (_, _, _), (owner, prop, _) = brush_controls(ctx)
+                setattr(owner, prop, .2)
+            bounds.clear()
+            e.cursor_position_set(region.x+region.width//2, region.y+region.height//2, move=True)
+            e.space.press()
+            yield
+            t.assertTrue(bounds)
+            t.assertFalse(window.screen.is_animation_playing)
+            x,y,w,h = bounds[-1]
+            e.cursor_position_set(x+round(w*.45), y+round(h*.4), move=True)
+            yield
+            e.leftmouse.press()
+            yield
+            e.cursor_position_set(x+round(w*.75), y+round(h*.4), move=True)
+            yield
+            e.space.release()
+            yield
+            e.leftmouse.release()
+            yield
+            t.assertGreater(getattr(owner, prop), .2)
+    finally:
+        VIEW3D_PT_held_brush_settings.remove(observe)
 
 
 def skin_brush_radius_undo():

@@ -2330,14 +2330,26 @@ static void WM_OT_call_menu_pie(wmOperatorType *ot)
       (PROP_STRING_SEARCH_SORT | PROP_STRING_SEARCH_SUGGESTION));
 }
 
-static wmOperatorStatus wm_call_panel_exec(bContext *C, wmOperator *op)
+static wmOperatorStatus wm_call_panel_impl(bContext *C, wmOperator *op, const int release_key)
 {
   char idname[BKE_ST_MAXNAME];
   RNA_string_get(op->ptr, "name", idname);
   const bool keep_open = RNA_boolean_get(op->ptr, "keep_open");
   const bool use_numselect = RNA_boolean_get(op->ptr, "auto_keymap");
 
-  return ui::popover_panel_invoke(C, idname, keep_open, use_numselect, op->reports);
+  return ui::popover_panel_invoke(C, idname, keep_open, use_numselect, op->reports, release_key);
+}
+
+static wmOperatorStatus wm_call_panel_exec(bContext *C, wmOperator *op)
+{
+  return wm_call_panel_impl(C, op, 0);
+}
+
+static wmOperatorStatus wm_call_panel_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  const int key = RNA_boolean_get(op->ptr, "close_on_release") && event->val == KM_PRESS ?
+                      event->type : 0;
+  return wm_call_panel_impl(C, op, key);
 }
 
 static std::string wm_call_panel_get_name(wmOperatorType *ot, PointerRNA *ptr)
@@ -2356,6 +2368,7 @@ static void WM_OT_call_panel(wmOperatorType *ot)
   ot->description = "Open a predefined panel";
 
   ot->exec = wm_call_panel_exec;
+  ot->invoke = wm_call_panel_invoke;
   ot->poll = WM_operator_winactive;
   ot->get_name = wm_call_panel_get_name;
 
@@ -2369,6 +2382,9 @@ static void WM_OT_call_panel(wmOperatorType *ot)
       WM_paneltype_idname_visit_for_search,
       /* Only a suggestion as menu items may be referenced from add-ons that have been disabled. */
       (PROP_STRING_SEARCH_SORT | PROP_STRING_SEARCH_SUGGESTION));
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  prop = RNA_def_boolean(ot->srna, "close_on_release", false, "Close on Key Release",
+                         "Close the panel when its invoking key is released");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);
   prop = RNA_def_boolean(ot->srna, "keep_open", true, "Keep Open", "");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);

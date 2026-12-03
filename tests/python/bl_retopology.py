@@ -479,3 +479,74 @@ for closed in (False, True):
         assert all(sum(abs(v.co.z-t)<1e-5 for v in bm.verts)==6 for t in values)
     finally:
         bm.free()
+
+# Bevel a fold while preserving the vertex bindings of a separate Patch boundary.
+import json
+if bpy.context.object.mode != 'OBJECT':
+    bpy.ops.object.mode_set(mode='OBJECT')
+assert bpy.ops.object.retopo_mesh_add() == {'FINISHED'}
+bevel_obj = bpy.context.object
+base = bevel_obj.data
+base.from_pydata([(0,0,0),(1,0,0),(1,1,0),(0,1,0),(1,0,1),(1,1,1),
+                  (3,0,0),(4,0,0),(3,1,0)], [], [(0,1,2,3),(2,1,4,5),(6,7,8)])
+base.update()
+edge = next(e for e in base.edges if set(e.vertices)=={1,2})
+for e in base.edges:
+    e.select = e.index == edge.index
+for v in base.vertices:
+    v.select = v.index in {1,2}
+from bl_operators import retopology_patch as patch_tool
+bevel_draft = patch_tool.read_draft(bevel_obj)
+path_key = patch_tool.add_line(bevel_draft, ('u','v'), [base.vertices[i].co.copy() for i in (6,7)],1,[6,7])
+bevel_obj.retopo_patch_draft = json.dumps(bevel_draft)
+assert bpy.ops.retopology.bevel(offset=.1,segments=2)=={'FINISHED'}
+assert bevel_obj.mode=='RETOPOLOGY' and len(base.polygons)>3 and not base.validate()
+saved = patch_tool.read_draft(bevel_obj)['lines'][path_key]
+assert [base.vertices[i].co[:] for i in saved['verts']]==[(3.,0.,0.),(4.,0.,0.)]
+
+# The default retopology bevel uses the native percent convention (25 == 25%).
+bpy.ops.object.mode_set(mode='OBJECT')
+assert bpy.ops.object.retopo_mesh_add() == {'FINISHED'}
+owner = bpy.context.object
+mesh = owner.data
+mesh.from_pydata([(0,0,0),(2,0,0),(2,1,0),(0,1,0),(2,0,3),(2,1,3)], [], [(0,1,2,3),(2,1,4,5)])
+mesh.update()
+for e in mesh.edges:
+    e.select = set(e.vertices)=={1,2}
+for v in mesh.vertices:
+    v.select = v.index in {1,2}
+bm=bmesh.new()
+bm.from_mesh(mesh)
+try:
+    bmesh.ops.bevel(bm,geom=[v for v in bm.verts if v.select]+[e for e in bm.edges if e.select],
+                    offset=25,offset_type='PERCENT',segments=2,profile=.5,affect='EDGES',loop_slide=True,material=-1)
+    expected=sorted(tuple(round(c,6) for c in v.co) for v in bm.verts)
+    # The solid and its modifier stack must see the preview while linked users keep the source.
+    linked = bpy.data.objects.new("Linked Cage", mesh)
+    bpy.context.collection.objects.link(linked)
+    mirror = owner.modifiers.new("Preview Mirror", 'MIRROR')
+    mirror.use_mirror_merge = False
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    material = bpy.data.materials.new("Cage Material")
+    mesh.materials.append(material)
+    bpy.context.view_layer.update()
+    before = len(mesh.polygons)
+    preview = bmesh._retopology_preview(owner, bm)
+    bpy.context.view_layer.update()
+    assert owner.data == mesh and len(mesh.polygons) == before
+    evaluated_cage = owner.evaluated_get(depsgraph).data
+    assert len(evaluated_cage.polygons) == 2 * len(bm.faces)
+    assert evaluated_cage.materials[0] == material.evaluated_get(depsgraph)
+    assert len(linked.evaluated_get(depsgraph).data.polygons) == before
+    del preview
+    bmesh._retopology_preview(owner, None)
+    bpy.context.view_layer.update()
+    assert len(owner.evaluated_get(depsgraph).data.polygons) == 2 * before
+    owner.modifiers.remove(mirror)
+    bpy.data.objects.remove(linked, do_unlink=True)
+finally:
+    bm.free()
+assert bpy.ops.retopology.bevel(offset_pct=25,segments=2)=={'FINISHED'}
+assert sorted(tuple(round(c,6) for c in v.co) for v in mesh.vertices)==expected
+assert owner.mode=='RETOPOLOGY' and not mesh.validate()
+print("PASS: retopology bevel defaults to native percentage on unequal adjacent edges")

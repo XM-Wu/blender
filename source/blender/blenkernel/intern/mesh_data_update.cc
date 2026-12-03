@@ -6,6 +6,11 @@
  * \ingroup bke
  */
 
+#include <mutex>
+#include <optional>
+
+#include "MEM_guardedalloc.h"
+
 #include "DNA_cloth_types.h"
 #include "DNA_customdata_types.h"
 #include "DNA_key_types.h"
@@ -41,6 +46,7 @@
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
 
+#include "BKE_retopology_preview.hh"
 #include "BKE_shrinkwrap.hh"
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
@@ -271,6 +277,56 @@ static void mesh_eval_assign_key(GeometrySet &geometry, Key *key)
   }
 }
 
+struct RetopologyPreview {
+  unsigned int object_uid;
+  unsigned int mesh_uid;
+  GeometrySet geometry;
+};
+
+/* Retopology has one active modal preview. Each evaluated graph keeps its own reference to
+ * the geometry component, so replacing or cancelling the preview cannot invalidate a draw. */
+static std::mutex retopology_preview_mutex;
+static std::weak_ptr<const RetopologyPreview> active_retopology_preview;
+
+std::shared_ptr<const RetopologyPreview> retopology_preview_create(const Object &object, BMesh &bm)
+{
+  const Mesh &source = *id_cast<const Mesh *>(object.data);
+  auto preview = std::make_shared<RetopologyPreview>();
+  preview->object_uid = object.id.session_uid;
+  preview->mesh_uid = source.id.session_uid;
+  Mesh *mesh = BKE_mesh_from_bmesh_for_eval_nomain(&bm, nullptr, &source);
+  /* Material IDs belong to the graph that evaluates the snapshot. */
+  MEM_SAFE_DELETE(mesh->mat);
+  mesh->totcol = 0;
+  preview->geometry = GeometrySet::from_mesh(mesh);
+  std::lock_guard lock(retopology_preview_mutex);
+  active_retopology_preview = preview;
+  return preview;
+}
+
+static std::optional<GeometrySet> retopology_preview_for_object(const Object &object,
+                                                                const Mesh &input)
+{
+  std::shared_ptr<const RetopologyPreview> preview;
+  {
+    std::lock_guard lock(retopology_preview_mutex);
+    preview = active_retopology_preview.lock();
+  }
+  const Object *original = DEG_get_original(&object);
+  if (preview && original && preview->object_uid == original->id.session_uid &&
+      preview->mesh_uid == original->data->session_uid)
+  {
+    GeometrySet geometry = preview->geometry;
+    if (input.totcol) {
+      Mesh *mesh = geometry.get_mesh_for_write();
+      mesh->mat = MEM_dupalloc(input.mat);
+      mesh->totcol = input.totcol;
+    }
+    return geometry;
+  }
+  return std::nullopt;
+}
+
 static GeometrySet mesh_calc_modifiers(Depsgraph &depsgraph,
                                        const Scene &scene,
                                        Object &ob,
@@ -282,10 +338,15 @@ static GeometrySet mesh_calc_modifiers(Depsgraph &depsgraph,
   /* Add the deform mesh to the geometry set after evaluating all modifiers in case
    * it's removed. */
   GeometryComponentPtr mesh_deform;
-  const Mesh &mesh_input = *id_cast<const Mesh *>(ob.data);
-
-  GeometrySet geometry_set = GeometrySet::from_mesh(const_cast<Mesh *>(&mesh_input),
-                                                    GeometryOwnershipType::ReadOnly);
+  const Mesh &source = *id_cast<const Mesh *>(ob.data);
+  const auto preview = (ob.mode == OB_MODE_RETOPOLOGY &&
+                        DEG_get_mode(&depsgraph) == DAG_EVAL_VIEWPORT) ?
+                           retopology_preview_for_object(ob, source) :
+                           std::nullopt;
+  const Mesh &mesh_input = preview ? *preview->get_mesh() : source;
+  GeometrySet geometry_set = preview ? *preview :
+                                       GeometrySet::from_mesh(const_cast<Mesh *>(&mesh_input),
+                                                              GeometryOwnershipType::ReadOnly);
 
   /* Mesh with constructive modifiers but no deformation applied. Tracked
    * along with final mesh if undeformed / orco coordinates are requested

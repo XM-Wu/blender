@@ -13131,6 +13131,10 @@ static int popup_handler(bContext *C, const wmEvent *event, void *userdata)
   int retval = WM_UI_HANDLER_BREAK;
   bool reset_pie = false;
 
+  if (menu->close_on_release && event->type == menu->close_on_release && event->val == KM_PRESS) {
+    return WM_UI_HANDLER_BREAK;
+  }
+
   ARegion *region_popup = CTX_wm_region_popup(C);
   CTX_wm_region_popup_set(C, menu->region);
 
@@ -13147,7 +13151,19 @@ static int popup_handler(bContext *C, const wmEvent *event, void *userdata)
     retval = WM_UI_HANDLER_CONTINUE;
   }
 
-  handle_menus_recursive(C, event, menu, 0, false, false, true);
+  if (menu->close_on_release && event->type == menu->close_on_release && event->val == KM_RELEASE) {
+    /* Finish an active slider even if the shortcut is released before the mouse. */
+    const Button *button = region_find_active_but(menu->region);
+    if (button && button->active->state == BUTTON_STATE_NUM_EDITING) {
+      wmEvent release = *event;
+      release.type = LEFTMOUSE;
+      handle_menus_recursive(C, &release, menu, 0, false, false, true);
+    }
+    menu->menuretval = RETURN_OK;
+  }
+  else {
+    handle_menus_recursive(C, event, menu, 0, false, false, true);
+  }
 
   /* free if done, does not free handle itself */
   if (menu->menuretval) {

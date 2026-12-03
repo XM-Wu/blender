@@ -69,3 +69,44 @@ for a, b in ((1, 3), (3, 5), (6, 8), (8, 10)):
 assert not mesh.validate(verbose=True)
 assert [v.co[:] for v in bpy.data.objects['Cube'].data.vertices] == source_coords
 print("PASS: two existing islands, saved patch draft, locked boundary divisions, shared vertices and manifold seams")
+
+
+# Close a three-guide U against an existing eight-edge rim, reusing all nine
+# source vertices. A free opposite side matches the rim, and the two cross
+# sides use the physical spacing of the mesh. Manual subdivision wins.
+from types import SimpleNamespace
+from mathutils import Matrix
+from copy import deepcopy
+
+owner = bpy.data.objects.new('Closure fixture', bpy.data.meshes.new('Closure fixture'))
+mesh = owner.data
+mesh.from_pydata([(x,y,0) for y in range(9) for x in (-1,0)], [],
+                 [(i,i+1,i+3,i+2) for i in range(0,16,2)])
+mesh.update()
+draft = patch.read_draft(owner)
+chart = Chart()
+chart.matrix = Matrix.Identity(4)
+options = SimpleNamespace(retopo_patch_geometry=True,retopo_patch_auto_divisions=True,
+                          retopo_patch_allow_triangles=False)
+for a,b,p,q in [('a','b',(0,0,0),(5,0,0)),('b','c',(5,0,0),(5,8,0)),('c','d',(5,8,0),(0,8,0))]:
+    patch.add_line(draft,(a,b),[p,q],6)
+draft['lines']['1']['anchors']={'a':1}
+draft['lines']['3']['anchors']={'d':17}
+base = deepcopy(draft)
+patch.finish_regions(draft,chart,mesh,options,set(),changed={'2'})
+assert len(draft['patches'])==1 and [line['divisions'] for line in draft['lines'].values()]==[5,8,5,8]
+assert draft['lines']['4']['verts']==list(range(1,18,2))
+draft = deepcopy(base)
+draft['lines']['1'].update(manual_count=True,divisions=3)
+patch.finish_regions(draft,chart,mesh,options,set(),changed={'3'})
+assert [line['divisions'] for line in draft['lines'].values()]==[3,8,3,8]
+draft = deepcopy(base)
+options.retopo_patch_auto_divisions=False
+patch.finish_regions(draft,chart,mesh,options,set())
+assert [line['divisions'] for line in draft['lines'].values()]==[6,6,6,8]
+draft = deepcopy(base)
+for line in draft['lines'].values():
+    line['points']=[(-abs(p[0])*.1,p[1],p[2]) for p in line['points']]
+patch.finish_regions(draft,chart,mesh,options,set())
+assert not draft['patches'], "A chain turning into existing faces must not duplicate the sheet"
+print("PASS: automatic rim binding, opposite divisions, manual overrides and overlap rejection")

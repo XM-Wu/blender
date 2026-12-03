@@ -9,6 +9,7 @@
 #include "../eevee/eevee_lut.hh" /* TODO: find somewhere to share blue noise Table. */
 
 #include "BKE_studiolight.h"
+#include "ED_view3d.hh"
 
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_rotation_c.hh"
@@ -119,6 +120,12 @@ void SceneResources::init(const SceneState &scene_state, const DRWContext *ctx)
 
   world_buf.viewport_size = ctx->viewport_size_get();
   world_buf.viewport_size_inv = 1.0f / world_buf.viewport_size;
+  world_buf.retopology_depth_bias = 0.0f;
+  if (!ctx->is_image_render() && ctx->rv3d && ctx->v3d && !(ctx->v3d->flag2 & V3D_HIDE_OVERLAYS) &&
+      ctx->obact && ctx->obact->mode == OB_MODE_RETOPOLOGY)
+  {
+    world_buf.retopology_depth_bias = ED_view3d_retopology_depth_bias(*ctx->rv3d, *ctx->obact);
+  }
   world_buf.xray_mode = scene_state.xray_mode;
   world_buf.xray_alpha = shading.xray_alpha;
   world_buf.background_color = scene_state.background_color;

@@ -170591,3 +170591,44 @@ msgstr "曲率自适应"
 
 msgid "Concentrate existing vertices where the target surface bends; zero uses uniform relaxation"
 msgstr "将已有顶点向目标表面的弯曲处集中，设为零时均匀松弛"
+
+msgctxt "Operator"
+msgid "Remove Patch Control Point"
+msgstr "删除补片控制点"
+
+msgid "Click to select a guide; Ctrl X removes an interior knot"
+msgstr "单击选中草线，Ctrl + X 删除鼠标下的中间控制点"
+
+msgid "Removing this knot would open or cross a patch"
+msgstr "删除此控制点会打开补片或造成交叉"
+
+msgid "Fit Divisions on Closure"
+msgstr "闭合时自动匹配分段"
+
+msgid "Automatic Flow"
+msgstr "自动布线"
+
+msgid "Inset Loops"
+msgstr "沿边界环绕"
+
+msgid "Diamond Grid"
+msgstr "菱形网格"
+
+msgid "Radial Flow"
+msgstr "放射布线"
+
+msgid "Radial flow needs a star-shaped region; split the patch or choose another pattern"
+msgstr "放射布线需要可从中心连到各边的区域，请切换方案或拆分补片"
+
+msgid "Diamond flow needs at least four boundary divisions"
+msgstr "菱形布线需要至少四段边界"
+
+msgid "This pattern folds on this boundary; choose another pattern or split the patch"
+msgstr "当前布线在边界处折叠，请切换方案或拆分补片"
+
+msgctxt "Operator"
+msgid "Retopology Bevel"
+msgstr "重拓扑倒角"
+
+msgid "Drag or type width    Wheel: Segments    LMB / Enter: Confirm    Esc: Cancel"
+msgstr "拖动或输入宽度　滚轮调整段数　左键 / 回车确认　Esc 取消"

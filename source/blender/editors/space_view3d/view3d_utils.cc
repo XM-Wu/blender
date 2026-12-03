@@ -49,6 +49,7 @@
 #include "DEG_depsgraph_query.hh"
 
 #include "GPU_matrix.hh"
+#include "RNA_access.hh"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -252,6 +253,24 @@ void view3d_region_operator_needs_gpu(ARegion *region)
     GPU_matrix_projection_set(rv3d->winmat);
     GPU_matrix_set(rv3d->viewmat);
   }
+}
+
+float ED_view3d_retopology_depth_bias(const RegionView3D &rv3d, Object &ob)
+{
+  PointerRNA ptr = RNA_id_pointer_create(&ob.id);
+  PropertyRNA *prop = RNA_struct_find_property(&ptr, "retopology_overlay_bias");
+  const float strength = prop ? RNA_property_float_get(&ptr, prop) : 1.0f;
+  float dimensions[3];
+  BKE_object_dimensions_get(&ob, dimensions);
+  const float lift = 0.012f * len_v3(dimensions) * strength;
+  if (rv3d.winmat[3][3] != 0.0f) {
+    return fabsf(rv3d.winmat[2][2]) * lift;
+  }
+  /* At the orbit pivot apply a world-space lift. Its clip-space equivalent
+   * preserves projected XY and scales with zoom and the actual near plane. */
+  const float depth = std::max(rv3d.dist, 1e-6f);
+  const float limited = std::min(lift, 0.25f * depth);
+  return fabsf(rv3d.winmat[3][2]) * limited / (depth - limited);
 }
 
 void ED_view3d_polygon_offset(const RegionView3D *rv3d, const float dist)

@@ -41,7 +41,7 @@ _modules = [
     "skin_layers",
     "skin_layers_io",
     "skin_layers_tools",
-    "skin_weight_slider",
+    "paint_brush_popup",
     "sequencer",
     "spreadsheet",
     "userpref",
@@ -89,7 +89,6 @@ def register():
     workplane.register()
     skin_layers.register()
     skin_layers_tools.register()
-    skin_weight_slider.register()
     uv_tools.register()
     uv_tools_texel_pack.register()
     uv_tools_fit_align.register()
@@ -110,7 +109,6 @@ def unregister():
     retopology.unregister()
     workplane.unregister()
     skin_layers_tools.unregister()
-    skin_weight_slider.unregister()
     skin_layers.unregister()
     uv_tools_texel_pack.unregister()
     uv_tools_fit_align.unregister()

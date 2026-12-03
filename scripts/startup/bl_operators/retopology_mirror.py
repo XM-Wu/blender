@@ -259,6 +259,20 @@ def draw_settings(layout, context):
     col.operator("retopology.mirror_apply", text="Apply Mirror", icon='CHECKMARK')
 
 
+def bias_projection(context, owner, projection, wire_bias, *, draft=False):
+    """Match the solid cage's depth and keep the wires just above that surface."""
+    amount = owner.retopology_overlay_bias
+    view = context.region_data
+    if hasattr(view, "retopology_depth_bias") and len(owner.data.vertices):
+        evaluated = owner.evaluated_get(context.evaluated_depsgraph_get())
+        projection[2][3] -= view.retopology_depth_bias(evaluated)
+        overlay = wire_bias * amount + (.000003 if draft else 0.)
+    else:
+        # An empty cage has no bounding box to measure; retain the draft lift.
+        overlay = (.00015 if draft or wire_bias > .00001 else .00008) * amount + (.00003 if draft else 0.)
+    projection[2] -= projection[3] * overlay
+
+
 def draw_overlay(context):
     """Show evaluated edges, including native bisect/merge. Editable wires draw above this pass."""
     obj = _retopo(context)
@@ -289,7 +303,7 @@ def draw_overlay(context):
         with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
             gpu.matrix.multiply_matrix(evaluated.matrix_world)
             projection = gpu.matrix.get_projection_matrix()
-            projection[2] -= projection[3] * (.00008 * obj.retopology_overlay_bias)
+            bias_projection(context, obj, projection, .000008)
             gpu.matrix.load_projection_matrix(projection)
             sh.bind()
             sh.uniform_float("viewportSize", gpu.state.viewport_get()[2:])

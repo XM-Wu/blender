@@ -45,6 +45,11 @@ int rna_object_type_visibility_icon_get_common(int object_type_exclude_viewport,
   return view_value ? ICON_HIDE_ON : ICON_HIDE_OFF;
 }
 
+static float rna_RegionView3D_retopology_depth_bias(RegionView3D *rv3d, Object *object)
+{
+  return ED_view3d_retopology_depth_bias(*rv3d, *object);
+}
+
 static void rna_RegionView3D_update(ID *id, RegionView3D *rv3d, bContext *C)
 {
   bScreen *screen = id_cast<bScreen *>(id);
@@ -110,6 +115,12 @@ void RNA_api_region_view3d(StructRNA *srna)
   func = RNA_def_function(srna, "update", "rna_RegionView3D_update");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_CONTEXT);
   RNA_def_function_ui_description(func, "Recalculate the view matrices");
+
+  func = RNA_def_function(srna, "retopology_depth_bias", "rna_RegionView3D_retopology_depth_bias");
+  RNA_def_function_ui_description(func, "Clip-space depth lift used to display the retopology cage");
+  PropertyRNA *object = RNA_def_pointer(func, "object", "Object", "Object", "Retopology cage");
+  RNA_def_parameter_flags(object, PROP_NEVER_NULL, PARM_REQUIRED);
+  RNA_def_function_return(func, RNA_def_float(func, "bias", 0.0f, 0.0f, FLT_MAX, "Bias", "", 0.0f, 1.0f));
 }
 
 void RNA_api_space_node(StructRNA *srna)

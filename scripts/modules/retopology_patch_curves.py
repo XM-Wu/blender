@@ -26,7 +26,7 @@ def fit(points):
     # Equal arc-length samples give slow and fast tablet strokes equal weight.
     grid = np.linspace(0., length[-1], 65)
     data = np.column_stack([np.interp(grid, length, col) for col in xyz.T])
-    tolerance = .022 * length[-1]
+    tolerance = .03 * length[-1]
 
     def segment(lo, hi):
         pts = data[lo:hi+1]
@@ -123,5 +123,50 @@ def insert_knot(line, parameter, surface):
     ab,bc,cd = a.lerp(b,t),b.lerp(c,t),c.lerp(d,t)
     left,right = ab.lerp(bc,t),bc.lerp(cd,t)
     poly[3*i:3*i+4] = [a,ab,left,left.lerp(right,t),right,cd,d]
+    evaluate(line,poly,surface)
+    return True
+
+
+def remove_knot(line, knot, surface):
+    """Merge only the adjacent cubic spans, retaining the two outer tangent directions."""
+    if 'verts' in line:
+        return False
+    poly = polygon(line)
+    i = 3*knot
+    if i <= 0 or i >= len(poly)-1:
+        return False
+    a, b, c, middle, d, e, f = poly[i-3:i+4]
+    incoming = (middle-c).length
+    outgoing = (d-middle).length
+    t = incoming/(incoming+outgoing) if incoming+outgoing else .5
+    # Undo an exact de Casteljau insertion without reshaping the guide.
+    if 1e-6 < t < 1-1e-6:
+        h1, h2 = a+(b-a)/t, f+(e-f)/(1-t)
+        bridge = h1.lerp(h2,t)
+        error = max((b.lerp(bridge,t)-c).length, (bridge.lerp(e,t)-d).length)
+        if error < 1e-6 * max((b-a).length+(c-b).length+(middle-c).length+
+                               (d-middle).length+(e-d).length+(f-e).length, 1e-9):
+            poly[i-3:i+4] = [a,h1,h2,f]
+            evaluate(line,poly,surface)
+            return True
+
+    # For edited knots, fit one cubic over both spans by arc length. Restrict
+    # the two handles to their previous tangent rays so adjacent spans keep
+    # their tangent direction too.
+    left = poly[i-3:i+1]
+    right = poly[i:i+4]
+    pts = np.array([(1-u)**3*p + 3*u*(1-u)**2*q + 3*u*u*(1-u)*r + u**3*s
+                    for j,(p,q,r,s) in enumerate((left,right))
+                    for u in np.linspace(0,1,25)[int(j>0):]])
+    lengths = np.r_[0., np.cumsum(np.linalg.norm(np.diff(pts,axis=0),axis=1))]
+    if lengths[-1] <= 1e-12:
+        return False
+    u = (lengths/lengths[-1])[:,None]
+    w1, w2 = 3*u*(1-u)**2, 3*u*u*(1-u)
+    v1, v2 = (b-a).normalized(), (e-f).normalized()
+    basis = np.column_stack(((w1*np.asarray(v1)).ravel(),(w2*np.asarray(v2)).ravel()))
+    base = ((1-u)**3+w1)*np.asarray(a) + (u**3+w2)*np.asarray(f)
+    scale = np.linalg.lstsq(basis,(pts-base).ravel(),rcond=None)[0].clip(0,lengths[-1])
+    poly[i-3:i+4] = [a,a+v1*scale[0],f+v2*scale[1],f]
     evaluate(line,poly,surface)
     return True

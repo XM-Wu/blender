@@ -47,6 +47,8 @@ def _split(draft, key, pos, co, node):
     draft['lines'][key] = _part((a, node), left, count, anchors, vi[:int(pos) + 1] if vi is not None else None)
     draft['lines'][new_key] = _part((node, b), right, total - count, anchors, vi[int(pos):] if vi is not None else None)
     for part in (draft['lines'][key], draft['lines'][new_key]):
+        if line.get('manual_count'):
+            part['manual_count'] = True
         if 'division_nodes' in line:
             part['division_nodes'] = [n for n in line['division_nodes'] if n in part['nodes']]
     return new_key
@@ -89,6 +91,8 @@ def join_lines(draft, first, second):
     nodes = (left['nodes'][::l][0], right['nodes'][::r][-1])
     points = list(left['points'][::l]) + list(right['points'][::r][1:])
     draft['lines'][first] = _part(nodes, points, left['divisions'] + right['divisions'], anchors, vs)
+    if left.get('manual_count') or right.get('manual_count'):
+        draft['lines'][first]['manual_count'] = True
     del draft['lines'][second]
     return first
 

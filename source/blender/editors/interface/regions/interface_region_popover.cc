@@ -319,7 +319,8 @@ PopupBlockHandle *popover_panel_create(bContext *C,
  * \{ */
 
 wmOperatorStatus popover_panel_invoke(
-    bContext *C, const char *idname, bool keep_open, bool use_numselect, ReportList *reports)
+    bContext *C, const char *idname, bool keep_open, bool use_numselect, ReportList *reports,
+    const int close_on_release)
 {
   Layout *layout;
   PanelType *pt = WM_paneltype_find(idname, true);
@@ -359,6 +360,7 @@ wmOperatorStatus popover_panel_invoke(
 
   if (block) {
     PopupBlockHandle *handle = block->handle;
+    handle->close_on_release = close_on_release;
     block_active_only_flagged_buttons(C, handle->region, block);
   }
   return OPERATOR_INTERFACE;

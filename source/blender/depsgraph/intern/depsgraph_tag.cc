@@ -25,6 +25,8 @@
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 
+#include "DEG_object_preview.hh"
+
 #include "BKE_anim_data.hh"
 #include "BKE_global.hh"
 #include "BKE_idtype.hh"
@@ -853,6 +855,22 @@ void DEG_id_tag_update_ex(Main *bmain, ID *id, uint flags)
     return;
   }
   deg::id_tag_update(bmain, id, flags, deg::DEG_UPDATE_SOURCE_USER_EDIT);
+}
+
+void DEG_object_geometry_preview_tag_update(Object &object)
+{
+  for (deg::Depsgraph *graph : deg::get_all_registered_graphs(G.main)) {
+    if (graph->mode != DAG_EVAL_VIEWPORT || graph->is_evaluating) {
+      continue;
+    }
+    if (deg::IDNode *node = graph->find_id_node(&object.id)) {
+      deg::depsgraph_tag_component(graph,
+                                   node,
+                                   deg::NodeType::GEOMETRY,
+                                   deg::OperationCode::GEOMETRY_EVAL,
+                                   deg::DEG_UPDATE_SOURCE_SIDE_EFFECT_REQUEST);
+    }
+  }
 }
 
 void DEG_id_tag_update_for_side_effect_request(Depsgraph *depsgraph, ID *id, uint flags)

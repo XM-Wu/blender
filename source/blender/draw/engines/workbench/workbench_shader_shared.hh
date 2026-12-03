@@ -44,7 +44,7 @@ struct [[host_shared]] WorldData {
   float curvature_ridge;
   float curvature_valley;
   float ui_scale;
-  float _pad0;
+  float retopology_depth_bias;
 
   int matcap_orientation;
   bool32_t use_specular;

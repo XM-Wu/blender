@@ -278,6 +278,10 @@ class Instance : public DrawEngine {
                  const MaterialTexture *texture = nullptr,
                  bool show_missing_texture = false)
   {
+    /* Keep the solid cage in the same depth range as its editable overlay. */
+    if (ob_ref.object == draw_ctx->obact && ob_ref.object->mode == OB_MODE_RETOPOLOGY) {
+      material.packed_data |= 1u << 24u;
+    }
     resources_.material_buf.append(material);
     int material_index = resources_.material_buf.size() - 1;
 

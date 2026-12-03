@@ -141,7 +141,7 @@ XM 沿用 Industry Compatible 的鼠标操作，并去掉了各模式里 `builti
 
 ## UV 工具面板
 
-Properties 编辑器新增 **UV Tools** 上下文，提供 Seam、Unwrap 和 Texel Packing 模块。操作按钮使用大号方形彩色图标；`UILayout.operator()` 增加独立的 `icon_scale` 参数，默认值为 1，原有按钮大小不变。
+从区域左上角的编辑器类型菜单选择 **UV Tools**，可独立使用 Seam、Unwrap 和 Texel Packing 面板。操作按钮使用大号方形彩色图标；`UILayout.operator()` 增加独立的 `icon_scale` 参数，默认值为 1，原有按钮大小不变。
 
 - **Mark Seam / Stitch UVs**：标记接缝、按当前顶点或边选择模式缝合；UV 已连续时清除选中接缝，没有可缝合的边界时提示。支持撤销、重做。
 - **Unwrap**：调用 Blender 原生展开操作。UV Tools 提供 Texel Packing 和 Pack to Others，原生 Pack Islands 保留在 UV 菜单中。

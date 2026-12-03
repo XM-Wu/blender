@@ -706,6 +706,8 @@ static bool buttons_context_path(
       found = buttons_context_path_collection(C, path, window);
       break;
     case BCONTEXT_UV_TOOLS:
+      found = sbuts->space_subtype == BCONTEXT_UV_TOOLS;
+      break;
     case BCONTEXT_TOOL:
       found = true;
       break;
@@ -844,7 +846,7 @@ void buttons_context_compute(const bContext *C, SpaceProperties *sbuts)
   /* always try to use the tab that was explicitly
    * set to the user, so that once that context comes
    * back, the tab is activated again */
-  sbuts->mainb = sbuts->mainbuser;
+  sbuts->mainb = sbuts->space_subtype == BCONTEXT_UV_TOOLS ? BCONTEXT_UV_TOOLS : sbuts->mainbuser;
 
   /* in case something becomes invalid, change */
   if ((flag & (1 << sbuts->mainb)) == 0) {
@@ -900,6 +902,9 @@ bool ED_buttons_should_sync_with_outliner(const bContext *C,
                                           const SpaceProperties *sbuts,
                                           ScrArea *area)
 {
+  if (sbuts->space_subtype == BCONTEXT_UV_TOOLS) {
+    return false;
+  }
   ScrArea *active_area = CTX_wm_area(C);
   const bool auto_sync = ED_area_has_shared_border(active_area, area) &&
                          sbuts->outliner_sync == PROPERTIES_SYNC_AUTO;

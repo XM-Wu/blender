@@ -346,8 +346,9 @@ static void blo_update_defaults_screen(bScreen *screen,
     }
     if (tools_area) {
       SpaceProperties *sbuts = tools_area->spacedata.first_as<SpaceProperties>();
-      sbuts->mainb = sbuts->mainbuser = BCONTEXT_UV_TOOLS;
-      sbuts->visible_tabs = (1 << BCONTEXT_UV_TOOLS);
+      sbuts->space_subtype = BCONTEXT_UV_TOOLS;
+      sbuts->mainb = BCONTEXT_UV_TOOLS;
+      sbuts->mainbuser = BCONTEXT_OBJECT;
     }
   }
 

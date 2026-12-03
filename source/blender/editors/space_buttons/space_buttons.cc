@@ -42,6 +42,7 @@
 #include "WM_types.hh"
 
 #include "RNA_access.hh"
+#include "RNA_define.hh"
 #include "RNA_prototypes.hh"
 
 #include "SEQ_modifier.hh"
@@ -173,7 +174,7 @@ void ED_buttons_visible_tabs_menu(bContext *C, ui::Layout *layout, void * /*arg*
       reinterpret_cast<ID *>(CTX_wm_screen(C)), RNA_SpaceProperties, CTX_wm_space_properties(C));
 
   /* These can be reordered freely. */
-  constexpr std::array<StringRefNull, BCONTEXT_TOT> filter_items = {
+  constexpr StringRefNull filter_items[] = {
       "show_properties_tool",
       "show_properties_render",
       "show_properties_output",
@@ -195,7 +196,6 @@ void ED_buttons_visible_tabs_menu(bContext *C, ui::Layout *layout, void * /*arg*
       "show_properties_texture",
       "show_properties_strip",
       "show_properties_strip_modifier",
-      "show_properties_uv_tools",
   };
 
   for (StringRefNull item : filter_items) {
@@ -212,6 +212,9 @@ void ED_buttons_navbar_menu(bContext *C, ui::Layout *layout, void * /*arg*/)
 
 Vector<eSpaceButtons_Context> ED_buttons_tabs_list(const SpaceProperties *sbuts, bool apply_filter)
 {
+  if (sbuts->space_subtype == BCONTEXT_UV_TOOLS) {
+    return {BCONTEXT_UV_TOOLS};
+  }
   Vector<eSpaceButtons_Context> tabs;
   const int filter = sbuts->visible_tabs;
 
@@ -228,7 +231,6 @@ Vector<eSpaceButtons_Context> ED_buttons_tabs_list(const SpaceProperties *sbuts,
   };
 
   add_tab(BCONTEXT_TOOL);
-  add_tab(BCONTEXT_UV_TOOLS);
 
   add_spacer();
 
@@ -583,7 +585,9 @@ static void buttons_main_region_layout(const bContext *C, ARegion *region)
     return;
   }
 
-  buttons_apply_filter(sbuts);
+  if (sbuts->space_subtype != BCONTEXT_UV_TOOLS) {
+    buttons_apply_filter(sbuts);
+  }
 
   if (sbuts->mainb == BCONTEXT_TOOL) {
     ED_view3d_buttons_region_layout_ex(C, region, "Tool");
@@ -1073,8 +1077,25 @@ static void buttons_space_blend_read_data(BlendDataReader * /*reader*/, SpaceLin
 
   sbuts->path = nullptr;
   sbuts->texuser = nullptr;
+  /* Older UV workspaces used a Properties area with only the UV Tools tab visible. */
+  constexpr uint32_t context_mask = (1u << BCONTEXT_TOT) - 1;
+  if ((sbuts->visible_tabs & context_mask) == (1u << BCONTEXT_UV_TOOLS)) {
+    sbuts->space_subtype = BCONTEXT_UV_TOOLS;
+    sbuts->visible_tabs = uint32_t(-1);
+  }
+  if (sbuts->space_subtype == BCONTEXT_UV_TOOLS) {
+    sbuts->mainb = BCONTEXT_UV_TOOLS;
+    if (sbuts->mainbuser == BCONTEXT_UV_TOOLS) {
+      sbuts->mainbuser = BCONTEXT_OBJECT;
+    }
+  }
+  else if (sbuts->mainb == BCONTEXT_UV_TOOLS) {
+    sbuts->mainb = BCONTEXT_OBJECT;
+  }
   sbuts->mainbo = sbuts->mainb;
-  sbuts->mainbuser = sbuts->mainb;
+  if (sbuts->space_subtype != BCONTEXT_UV_TOOLS) {
+    sbuts->mainbuser = sbuts->mainb;
+  }
 }
 
 static void buttons_space_blend_read_after_liblink(BlendLibReader * /*reader*/,
@@ -1105,6 +1126,47 @@ static void buttons_space_blend_write(BlendWriter *writer, SpaceLink *sl)
 /** \name Space Type Initialization
  * \{ */
 
+static const EnumPropertyItem buttons_editor_types[] = {
+    {0,
+     "PROPERTIES",
+     ICON_PROPERTIES,
+     "Properties",
+     "Edit properties of active object and related data-blocks"},
+    {BCONTEXT_UV_TOOLS,
+     "UV_TOOLS",
+     ICON_UV,
+     "UV Tools",
+     "Edit seams, transform UVs and pack UV islands"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem &buttons_editor_type(const ScrArea *area)
+{
+  const SpaceProperties *sbuts = area->spacedata.first_as<SpaceProperties>();
+  return sbuts->space_subtype == BCONTEXT_UV_TOOLS ? buttons_editor_types[1] :
+                                                     buttons_editor_types[0];
+}
+
+static int buttons_space_subtype_get(ScrArea *area)
+{
+  return buttons_editor_type(area).value;
+}
+
+static void buttons_space_subtype_set(ScrArea *area, int value)
+{
+  SpaceProperties *sbuts = area->spacedata.first_as<SpaceProperties>();
+  if (sbuts->space_subtype != value) {
+    sbuts->space_subtype = value;
+    sbuts->mainb = value == BCONTEXT_UV_TOOLS ? BCONTEXT_UV_TOOLS : sbuts->mainbuser;
+    ED_buttons_search_string_set(sbuts, "");
+    if (ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
+        region && region->runtime->type)
+    {
+      ED_region_search_filter_update(area, region);
+    }
+  }
+}
+
 void ED_spacetype_buttons()
 {
   std::unique_ptr<SpaceType> st = std::make_unique<SpaceType>();
@@ -1113,6 +1175,17 @@ void ED_spacetype_buttons()
   st->spaceid = SPACE_PROPERTIES;
   STRNCPY_UTF8(st->name, "Buttons");
   st->struct_size = sizeof(SpaceProperties);
+  st->space_subtype_get = buttons_space_subtype_get;
+  st->space_subtype_set = buttons_space_subtype_set;
+  st->space_subtype_item_extend = [](bContext *, EnumPropertyItem **items, int *count) {
+    RNA_enum_items_add(items, count, buttons_editor_types);
+  };
+  st->space_name_get = [](const ScrArea *area) -> StringRefNull {
+    return buttons_editor_type(area).name;
+  };
+  st->space_icon_get = [](const ScrArea *area) -> int {
+    return buttons_editor_type(area).icon;
+  };
 
   st->create = buttons_create;
   st->free = buttons_free;
@@ -1182,6 +1255,9 @@ void ED_spacetype_buttons()
   /* regions: navigation bar */
   art = MEM_new_zeroed<ARegionType>("spacetype nav buttons region");
   art->regionid = RGN_TYPE_NAV_BAR;
+  art->poll = [](const RegionPollParams *params) {
+    return params->area->spacedata.first_as<SpaceProperties>()->space_subtype != BCONTEXT_UV_TOOLS;
+  };
   art->prefsizex = AREAMINX;
   art->keymapflag = ED_KEYMAP_UI | ED_KEYMAP_FRAMES | ED_KEYMAP_NAVBAR;
   art->init = buttons_navigation_bar_region_init;

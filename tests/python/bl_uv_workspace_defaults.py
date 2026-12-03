@@ -10,19 +10,20 @@ def check():
     screen=workspace.screens[0]
     view=next(a for a in screen.areas if a.type=='VIEW_3D')
     uv=next(a for a in screen.areas if a.type=='IMAGE_EDITOR')
-    properties=[a for a in screen.areas if a.type=='PROPERTIES']
-    tools=min(properties,key=lambda a:a.y)
+    tools, = [a for a in screen.areas if a.ui_type == 'UV_TOOLS']
+    outliner, = [a for a in screen.areas if a.type == 'OUTLINER']
     assert view.x<uv.x<tools.x,[(a.type,a.x,a.y) for a in screen.areas]
     assert uv.ui_type=='UV'
-    assert tools.spaces.active.show_properties_uv_tools
-    assert not tools.spaces.active.show_properties_scene
+    assert outliner.x == tools.x and outliner.y > tools.y
+    assert not any(a.ui_type == 'PROPERTIES' for a in screen.areas)
     # Available Properties contexts are computed during UI drawing, not background startup.
     if not bpy.app.background:
         assert tools.spaces.active.context=='UV_TOOLS',tools.spaces.active.context
-    assert any(a.type=='OUTLINER' for a in screen.areas)
+        assert next(r for r in tools.regions if r.type == 'NAVIGATION_BAR').width <= 1
     # The ordinary Layout workspace must retain normal property tabs.
     for area in bpy.data.workspaces['Layout'].screens[0].areas:
         if area.type=='PROPERTIES':
+            assert area.ui_type == 'PROPERTIES'
             assert area.spaces.active.show_properties_render
     print('PASS: left 3D, center UV, right UV Tools, Outliner retained',flush=True)
 
@@ -40,6 +41,18 @@ else:
             check()
             if '--' in sys.argv:
                 bpy.ops.screen.screenshot(filepath=sys.argv[sys.argv.index('--')+1])
+            tools = next(a for a in bpy.context.screen.areas if a.ui_type == 'UV_TOOLS')
+            tools.ui_type = 'PROPERTIES'
+            assert tools.spaces.active.context != 'UV_TOOLS'
+            try:
+                tools.spaces.active.context = 'UV_TOOLS'
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("UV Tools is still selectable as a Properties tab")
+            tools.ui_type = 'UV_TOOLS'
+            assert tools.spaces.active.context == 'UV_TOOLS'
+            print('PASS: UV Tools available only through the editor selector', flush=True)
         except Exception:
             traceback.print_exc()
         bpy.ops.wm.quit_blender()

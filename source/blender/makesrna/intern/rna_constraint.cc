@@ -40,6 +40,11 @@ const EnumPropertyItem rna_enum_constraint_type_items[] = {
      ICON_CON_LOCLIKE,
      "Copy Location",
      "Copy the location of a target (with an optional offset), so that they move together"},
+    {CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW,
+     "MULTI_BONE_POSITION_FOLLOW",
+     ICON_CON_LOCLIKE,
+     "Multi-Bone Position Follow",
+     "Move a bone by the weighted displacements of its target bones"},
     {CONSTRAINT_TYPE_ROTLIKE,
      "COPY_ROTATION",
      ICON_CON_ROTLIKE,
@@ -276,6 +281,7 @@ static const EnumPropertyItem euler_order_items[] = {
 
 #  include <fmt/format.h>
 
+#  include "DNA_anim_types.h"
 #  include "DNA_cachefile_types.h"
 
 #  include "BLI_listbase.hh"
@@ -288,6 +294,8 @@ static const EnumPropertyItem euler_order_items[] = {
 #  include "BKE_context.hh"
 #  include "BKE_global.hh"
 #  include "BKE_lib_id.hh"
+
+#  include "DEG_depsgraph_query.hh"
 
 #  ifdef WITH_ALEMBIC
 #    include "ABC_alembic.h"
@@ -361,6 +369,8 @@ static StructRNA *rna_ConstraintType_refine(PointerRNA *ptr)
       return RNA_MaintainVolumeConstraint;
     case CONSTRAINT_TYPE_ARMATURE:
       return RNA_ArmatureConstraint;
+    case CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW:
+      return RNA_MultiBonePositionFollowConstraint;
     case CONSTRAINT_TYPE_ACTION:
       return RNA_ActionConstraint;
     case CONSTRAINT_TYPE_LOCKTRACK:
@@ -498,9 +508,8 @@ static std::optional<std::string> rna_ConstraintTarget_path(const PointerRNA *pt
   int index = -1;
 
   if (con != nullptr) {
-    if (con->type == CONSTRAINT_TYPE_ARMATURE) {
-      bArmatureConstraint *acon = static_cast<bArmatureConstraint *>(con->data);
-      index = BLI_findindex(&acon->targets, tgt);
+    if (ListBaseT<bConstraintTarget> *targets = BKE_constraint_persistent_targets(con)) {
+      index = BLI_findindex(targets, tgt);
     }
   }
 
@@ -510,7 +519,7 @@ static std::optional<std::string> rna_ConstraintTarget_path(const PointerRNA *pt
   }
   printf("%s: internal error, constraint '%s' of object '%s' does not contain the target\n",
          __func__,
-         con->name,
+         con ? con->name : "<unknown>",
          ob->id.name);
 
   return std::nullopt;
@@ -538,6 +547,61 @@ static void rna_ConstraintTarget_dependency_update(Main *bmain, Scene * /*scene*
 {
   ed::object::constraint_dependency_tag_update(
       bmain, id_cast<Object *>(ptr->owner_id), rna_constraint_from_target(ptr));
+}
+
+static void rna_PositionFollowTarget_object_set(PointerRNA *ptr,
+                                                PointerRNA value,
+                                                ReportList *reports)
+{
+  bConstraintTarget *tgt = static_cast<bConstraintTarget *>(ptr->data);
+  Object *rig = id_cast<Object *>(ptr->owner_id);
+  if (value.data && value.data != rig) {
+    BKE_report(reports, RPT_ERROR, "Position follow targets must belong to the same armature");
+    return;
+  }
+  if (tgt->tar != value.data) {
+    tgt->tar = static_cast<Object *>(value.data);
+    tgt->is_bound = false;
+  }
+}
+
+static void rna_PositionFollowTarget_subtarget_set(PointerRNA *ptr, const char *name)
+{
+  Object *rig = id_cast<Object *>(ptr->owner_id);
+  bConstraintTarget *tgt = static_cast<bConstraintTarget *>(ptr->data);
+  if (STREQ(tgt->subtarget, name)) {
+    return;
+  }
+  if (name[0]) {
+    bPoseChannel *owner = nullptr;
+    bConstraint *con = BKE_constraint_find_from_target(rig, tgt, &owner);
+    if (!con || !BKE_constraint_position_follow_can_target(
+                    rig, owner, BKE_pose_channel_find_name(rig->pose, name)))
+    {
+      return;
+    }
+    for (const bConstraintTarget &other : *BKE_constraint_persistent_targets(con)) {
+      if (&other != tgt && STREQ(other.subtarget, name)) {
+        return;
+      }
+    }
+    tgt->tar = rig;
+  }
+  STRNCPY_UTF8(tgt->subtarget, name);
+  tgt->is_bound = false;
+}
+
+static void rna_PositionFollowTarget_binding_update(bContext *C, PointerRNA *ptr)
+{
+  Object *rig = id_cast<Object *>(ptr->owner_id);
+  bConstraintTarget *tgt = static_cast<bConstraintTarget *>(ptr->data);
+  bPoseChannel *owner = nullptr;
+  bConstraint *con = BKE_constraint_find_from_target(rig, tgt, &owner);
+  if (!tgt->is_bound && tgt->tar && tgt->subtarget[0] && owner) {
+    Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+    BKE_constraint_position_follow_bind(DEG_get_evaluated(depsgraph, rig), owner->name, tgt);
+  }
+  ed::object::constraint_dependency_tag_update(CTX_data_main(C), rig, con);
 }
 
 /* Update only needed so this isn't overwritten on first evaluation. */
@@ -630,39 +694,83 @@ static const EnumPropertyItem *rna_Constraint_target_space_itemf(bContext * /*C*
   return target_space_object_items;
 }
 
-static bConstraintTarget *rna_ArmatureConstraint_target_new(ID *id, bConstraint *con, Main *bmain)
+static bConstraintTarget *rna_MultiTargetConstraint_target_new(ID *id,
+                                                               bConstraint *con,
+                                                               Main *bmain)
 {
-  bArmatureConstraint *acon = static_cast<bArmatureConstraint *>(con->data);
   bConstraintTarget *tgt = MEM_new<bConstraintTarget>("Constraint Target");
 
   tgt->weight = 1.0f;
-  BLI_addtail(&acon->targets, tgt);
+  if (con->type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    tgt->tar = id_cast<Object *>(id);
+  }
+  BLI_addtail(BKE_constraint_persistent_targets(con), tgt);
 
   ed::object::constraint_dependency_tag_update(bmain, id_cast<Object *>(id), con);
   return tgt;
 }
 
-static void rna_ArmatureConstraint_target_remove(
+/* An indexed target that is removed must not pass its weight animation or incoming driver
+ * references to the row that takes its place. */
+static DriverMap rna_position_follow_remove_animated_target(ID *id,
+                                                            Main *bmain,
+                                                            const std::string &path)
+{
+  BKE_animdata_fix_paths_remove(id, path.c_str());
+  DriverMap driver_map = BKE_animdata_build_driver_target_map(*bmain);
+  if (const auto *drivers = driver_map.lookup_ptr(id)) {
+    for (DriverTarget *driver : *drivers) {
+      if (driver->rna_path && StringRef(driver->rna_path).startswith(path)) {
+        MEM_delete(driver->rna_path);
+        driver->rna_path = nullptr;
+      }
+    }
+  }
+  return driver_map;
+}
+
+static void rna_MultiTargetConstraint_target_remove(
     ID *id, bConstraint *con, Main *bmain, ReportList *reports, PointerRNA *target_ptr)
 {
-  bArmatureConstraint *acon = static_cast<bArmatureConstraint *>(con->data);
+  ListBaseT<bConstraintTarget> *targets = BKE_constraint_persistent_targets(con);
   bConstraintTarget *tgt = static_cast<bConstraintTarget *>(target_ptr->data);
 
-  if (BLI_findindex(&acon->targets, tgt) == -1) {
+  const int index = BLI_findindex(targets, tgt);
+  if (index == -1) {
     BKE_report(reports, RPT_ERROR, "Target is not in the constraint target list");
     return;
   }
 
-  BLI_freelinkN(&acon->targets, tgt);
+  if (con->type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    const std::string prefix = *rna_Constraint_do_compute_path(id_cast<Object *>(id), con) +
+                               ".targets";
+    const DriverMap driver_map = rna_position_follow_remove_animated_target(
+        id, bmain, prefix + RNA_path_number_to_infix(index));
+    const int count = targets->count();
+    for (int i = index + 1; i < count; i++) {
+      BKE_animdata_fix_paths(*id,
+                             prefix,
+                             RNA_path_number_to_infix(i),
+                             RNA_path_number_to_infix(i - 1),
+                             false,
+                             driver_map);
+    }
+  }
+
+  BLI_freelinkN(targets, tgt);
+  target_ptr->invalidate();
 
   ed::object::constraint_dependency_tag_update(bmain, id_cast<Object *>(id), con);
 }
 
-static void rna_ArmatureConstraint_target_clear(ID *id, bConstraint *con, Main *bmain)
+static void rna_MultiTargetConstraint_target_clear(ID *id, bConstraint *con, Main *bmain)
 {
-  bArmatureConstraint *acon = static_cast<bArmatureConstraint *>(con->data);
-
-  acon->targets.free_no_destruct();
+  if (con->type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    const std::string prefix = *rna_Constraint_do_compute_path(id_cast<Object *>(id), con) +
+                               ".targets[";
+    rna_position_follow_remove_animated_target(id, bmain, prefix);
+  }
+  BKE_constraint_persistent_targets(con)->free_no_destruct();
 
   ed::object::constraint_dependency_tag_update(bmain, id_cast<Object *>(id), con);
 }
@@ -1170,34 +1278,36 @@ static void rna_def_constraint_childof(BlenderRNA *brna)
   RNA_define_lib_overridable(false);
 }
 
-static void rna_def_constraint_armature_deform_targets(BlenderRNA *brna, PropertyRNA *cprop)
+static void rna_def_constraint_targets(BlenderRNA *brna,
+                                       PropertyRNA *cprop,
+                                       const char *collection_type,
+                                       const char *target_type)
 {
   StructRNA *srna;
   FunctionRNA *func;
   PropertyRNA *parm;
 
-  RNA_def_property_srna(cprop, "ArmatureConstraintTargets");
-  srna = RNA_def_struct(brna, "ArmatureConstraintTargets", nullptr);
+  RNA_def_property_srna(cprop, collection_type);
+  srna = RNA_def_struct(brna, collection_type, nullptr);
   RNA_def_struct_sdna(srna, "bConstraint");
-  RNA_def_struct_ui_text(
-      srna, "Armature Deform Constraint Targets", "Collection of target bones and weights");
+  RNA_def_struct_ui_text(srna, "Constraint Targets", "Collection of target bones and weights");
   RNA_def_struct_ui_icon(srna, ICON_CON_ARMATURE);
 
-  func = RNA_def_function(srna, "new", "rna_ArmatureConstraint_target_new");
+  func = RNA_def_function(srna, "new", "rna_MultiTargetConstraint_target_new");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
   RNA_def_function_ui_description(func, "Add a new target to the constraint");
-  parm = RNA_def_pointer(func, "target", "ConstraintTargetBone", "", "New target bone");
+  parm = RNA_def_pointer(func, "target", target_type, "", "New target bone");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
-  func = RNA_def_function(srna, "remove", "rna_ArmatureConstraint_target_remove");
+  func = RNA_def_function(srna, "remove", "rna_MultiTargetConstraint_target_remove");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
   RNA_def_function_ui_description(func, "Delete target from the constraint");
-  parm = RNA_def_pointer(func, "target", "ConstraintTargetBone", "", "Target to remove");
+  parm = RNA_def_pointer(func, "target", target_type, "", "Target to remove");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
   RNA_def_parameter_clear_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
 
-  func = RNA_def_function(srna, "clear", "rna_ArmatureConstraint_target_clear");
+  func = RNA_def_function(srna, "clear", "rna_MultiTargetConstraint_target_clear");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
   RNA_def_function_ui_description(func, "Delete all targets from object");
 }
@@ -1219,7 +1329,7 @@ static void rna_def_constraint_armature_deform(BlenderRNA *brna)
   RNA_def_property_collection_sdna(prop, nullptr, "targets", nullptr);
   RNA_def_property_struct_type(prop, "ConstraintTargetBone");
   RNA_def_property_ui_text(prop, "Targets", "Target Bones");
-  rna_def_constraint_armature_deform_targets(brna, prop);
+  rna_def_constraint_targets(brna, prop, "ArmatureConstraintTargets", "ConstraintTargetBone");
 
   prop = RNA_def_property(srna, "use_deform_preserve_volume", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", CONSTRAINT_ARMATURE_QUATERNION);
@@ -1245,6 +1355,72 @@ static void rna_def_constraint_armature_deform(BlenderRNA *brna)
                            "segments instead of rest position");
   RNA_def_property_update(prop, NC_OBJECT | ND_CONSTRAINT, "rna_Constraint_update");
 
+  RNA_define_lib_overridable(false);
+}
+
+static void rna_def_constraint_position_follow(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "PositionFollowConstraintTarget", nullptr);
+  RNA_def_struct_sdna(srna, "bConstraintTarget");
+  RNA_def_struct_path_func(srna, "rna_ConstraintTarget_path");
+  RNA_def_struct_ui_text(
+      srna, "Position Follow Target", "A bone contributing relative displacement");
+  RNA_define_lib_overridable(true);
+
+  PropertyRNA *prop = RNA_def_property(srna, "target", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "tar");
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, "rna_PositionFollowTarget_object_set", nullptr, "rna_Armature_object_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_CONTEXT_UPDATE);
+  RNA_def_property_ui_text(prop, "Armature", "Armature containing the driven bone and targets");
+  RNA_def_property_update(
+      prop, NC_OBJECT | ND_CONSTRAINT, "rna_PositionFollowTarget_binding_update");
+
+  prop = RNA_def_property(srna, "subtarget", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "subtarget");
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_PositionFollowTarget_subtarget_set");
+  RNA_def_property_ui_text(
+      prop, "Target Bone", "Follow this bone starting at its current position");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(
+      prop, NC_OBJECT | ND_CONSTRAINT, "rna_PositionFollowTarget_binding_update");
+
+  prop = RNA_def_property(srna, "weight", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "weight");
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1.0f, 3);
+  RNA_def_property_ui_text(
+      prop, "Weight", "Relative contribution, normalized across target bones");
+  RNA_def_property_update(prop, NC_OBJECT | ND_CONSTRAINT, "rna_ConstraintTarget_update");
+
+  prop = RNA_def_property(srna, "bind_position", PROP_FLOAT, PROP_TRANSLATION);
+  RNA_def_property_float_sdna(prop, nullptr, "bind_position");
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(
+      prop, "Bind Position", "Target location in the driven bone's parent space at bind time");
+  RNA_def_property_update(prop, NC_OBJECT | ND_CONSTRAINT, "rna_ConstraintTarget_update");
+
+  prop = RNA_def_property(srna, "is_bound", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "is_bound", true);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Bound", "A bind position has been captured");
+  RNA_def_property_update(prop, NC_OBJECT | ND_CONSTRAINT, "rna_ConstraintTarget_update");
+  RNA_define_lib_overridable(false);
+
+  srna = RNA_def_struct(brna, "MultiBonePositionFollowConstraint", "Constraint");
+  RNA_def_struct_sdna_from(srna, "bMultiBonePositionFollowConstraint", "data");
+  RNA_def_struct_ui_text(
+      srna, "Multi-Bone Position Follow", "Follow the weighted displacement of target bones");
+  RNA_def_struct_ui_icon(srna, ICON_CON_LOCLIKE);
+  RNA_define_lib_overridable(true);
+  prop = RNA_def_property(srna, "targets", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "targets", nullptr);
+  RNA_def_property_struct_type(prop, "PositionFollowConstraintTarget");
+  RNA_def_property_ui_text(
+      prop, "Targets", "Target bones contributing to the driven bone's position");
+  rna_def_constraint_targets(
+      brna, prop, "PositionFollowConstraintTargets", "PositionFollowConstraintTarget");
   RNA_define_lib_overridable(false);
 }
 
@@ -2454,6 +2630,13 @@ static void rna_def_constraint_transform(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "expo", CLAMPTO_CYCLIC);
   RNA_def_property_ui_text(prop, "Extrapolate Motion", "Extrapolate ranges");
   RNA_def_property_update(prop, NC_OBJECT | ND_CONSTRAINT, "rna_Constraint_update");
+
+  prop = RNA_def_property(srna, "is_xbone_position_follow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "is_xbone_position_follow", 1);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_flag(prop, PROP_HIDDEN);
+  RNA_def_property_ui_text(
+      prop, "Position Follow Target", "Managed by Multi-Bone Position Follow");
 
   prop = RNA_def_property(srna, "from_rotation_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "from_rotation_mode");
@@ -3967,6 +4150,7 @@ void RNA_def_constraint(BlenderRNA *brna)
 
   rna_def_constraint_childof(brna);
   rna_def_constraint_armature_deform(brna);
+  rna_def_constraint_position_follow(brna);
   rna_def_constraint_stretch_to(brna);
   rna_def_constraint_follow_path(brna);
   rna_def_constraint_locked_track(brna);

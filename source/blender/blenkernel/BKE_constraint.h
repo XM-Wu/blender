@@ -87,7 +87,7 @@ struct bConstraintTypeInfo {
   /** name of constraint in interface */
   char name[32];
   /** name of struct for SDNA */
-  char struct_name[32];
+  const char *struct_name;
 
   /* data management function pointers - special handling */
   /** free any data that is allocated separately (optional) */
@@ -232,6 +232,15 @@ struct bConstraint *BKE_constraints_find_name(ListBaseT<bConstraint> *list, cons
 struct bConstraint *BKE_constraint_find_from_target(struct Object *ob,
                                                     struct bConstraintTarget *tgt,
                                                     struct bPoseChannel **r_pchan);
+
+/** Stored targets, as opposed to the temporary target lists used by single-target constraints. */
+ListBaseT<bConstraintTarget> *BKE_constraint_persistent_targets(bConstraint *con);
+bool BKE_constraint_position_follow_can_target(Object *rig,
+                                               bPoseChannel *owner,
+                                               bPoseChannel *source);
+bool BKE_constraint_position_follow_bind(const Object *rig_eval,
+                                         const char *owner_name,
+                                         bConstraintTarget *target);
 
 /**
  * Check whether given constraint is not local (i.e. from linked data) when the object is a library

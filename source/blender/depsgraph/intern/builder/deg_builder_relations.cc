@@ -1597,6 +1597,7 @@ void DepsgraphRelationBuilder::build_constraints(ID *id,
                  CONSTRAINT_TYPE_ROTLIKE,
                  CONSTRAINT_TYPE_SIZELIKE,
                  CONSTRAINT_TYPE_LOCLIKE,
+                 CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW,
                  CONSTRAINT_TYPE_TRANSLIKE))
         {
           /* TODO(sergey): Add used space check. */

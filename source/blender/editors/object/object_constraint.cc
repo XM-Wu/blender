@@ -18,6 +18,7 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
 
@@ -211,6 +212,14 @@ static void test_constraint(
 
   /* clear disabled-flag first */
   con->flag &= ~CONSTRAINT_DISABLE;
+
+  if (con->type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    /* An incomplete list row should not suspend the other, already bound targets. */
+    if (!pchan || (pchan->parent && (pchan->bone_get(*owner)->flag & BONE_CONNECTED))) {
+      con->flag |= CONSTRAINT_DISABLE;
+    }
+    return;
+  }
 
   if (con->type == CONSTRAINT_TYPE_KINEMATIC) {
     bKinematicConstraint *data = static_cast<bKinematicConstraint *>(con->data);
@@ -2379,6 +2388,42 @@ static wmOperatorStatus constraint_add_exec(bContext *C,
     return OPERATOR_CANCELLED;
   }
 
+  Vector<bConstraintTarget> follow_targets;
+  if (type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    if (!pchan || (pchan->parent && (pchan->bone_get(*ob)->flag & BONE_CONNECTED))) {
+      BKE_report(
+          op->reports, RPT_WARNING, "Choose an unconnected anchor bone so its head can move");
+      return OPERATOR_CANCELLED;
+    }
+    Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+    const Object *rig_eval = DEG_get_evaluated(depsgraph, ob);
+    bool valid = true;
+    CTX_DATA_BEGIN (C, bPoseChannel *, source, selected_pose_bones_from_active_object) {
+      if (source == pchan || BKE_pose_channel_find_name(ob->pose, source->name) != source) {
+        continue;
+      }
+      if (!BKE_constraint_position_follow_can_target(ob, pchan, source)) {
+        BKE_report(op->reports, RPT_WARNING, "A position target depends on the anchor");
+        valid = false;
+        break;
+      }
+      bConstraintTarget target{};
+      target.tar = ob;
+      target.weight = 1.0f;
+      STRNCPY_UTF8(target.subtarget, source->name);
+      if (!BKE_constraint_position_follow_bind(rig_eval, pchan->name, &target)) {
+        BKE_report(op->reports, RPT_WARNING, "Unable to bind target in the anchor's parent space");
+        valid = false;
+        break;
+      }
+      follow_targets.append(target);
+    }
+    CTX_DATA_END;
+    if (!valid) {
+      return OPERATOR_CANCELLED;
+    }
+  }
+
   /* Create a new constraint of the type required,
    * and add it to the active/given constraints list. */
   if (pchan) {
@@ -2391,7 +2436,14 @@ static wmOperatorStatus constraint_add_exec(bContext *C,
   /* get the first selected object/bone, and make that the target
    * - apart from the buttons-window add buttons, we shouldn't add in this way
    */
-  if (setTarget) {
+  if (type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    for (const bConstraintTarget &target : follow_targets) {
+      BLI_addtail(BKE_constraint_persistent_targets(con),
+                  MEM_new<bConstraintTarget>(__func__, target));
+    }
+    con->ui_expand_flag |= 1;
+  }
+  else if (setTarget) {
     Object *tar_ob = nullptr;
     bPoseChannel *tar_pchan = nullptr;
 
@@ -2504,7 +2556,11 @@ static const EnumPropertyItem *object_constraint_add_itemf(bContext * /*C*/,
   int totitem = 0;
 
   while (item->identifier) {
-    if (!ELEM(item->value, CONSTRAINT_TYPE_KINEMATIC, CONSTRAINT_TYPE_SPLINEIK)) {
+    if (!ELEM(item->value,
+              CONSTRAINT_TYPE_KINEMATIC,
+              CONSTRAINT_TYPE_SPLINEIK,
+              CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW))
+    {
       RNA_enum_item_add(&object_constraint_items, &totitem, item);
     }
     item++;

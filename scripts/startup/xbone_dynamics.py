@@ -1903,38 +1903,116 @@ class XBD_OT_mirror_chain(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XBD_PositionFollowTarget(bpy.types.PropertyGroup):
+    weight: FloatProperty(name="Weight", default=1.0, soft_min=0.0, soft_max=1.0,
+                          description="Relative contribution, normalized across target bones")
+
+
+def position_follow_editable(rig):
+    editor = collision_view.editing()
+    return bool(rig and rig.type == 'ARMATURE' and rig.is_editable and rig.mode in {'POSE', 'OBJECT'}
+                and (_session is None or _session.rig != rig) and (editor is None or editor.rig != rig))
+
+
+def extra_follow_targets(context, rig, owner_name, current):
+    existing = {name for name, _ in current}
+    existing.add(owner_name)
+    average = sum(w for _, w in current) / len(current) if current else 1.
+    selected = getattr(context, "selected_pose_bones_from_active_object", None) or ()
+    return [(b.name, average or 1.) for b in selected if b.id_data == rig and b.name not in existing]
+
+
 class XBD_OT_position_follow(bpy.types.Operator):
+    """Script entry point retained for previously authored tools"""
     bl_idname = "xbone.add_position_follow"
-    bl_label = "Two-Bone Position Follow"
-    bl_description = "Move the anchor by the average displacement of two bones relative to its parent"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_label = "Multi-Bone Position Follow"
+    bl_description = "Move the anchor by the weighted displacement of target bones relative to its parent"
+    bl_options = {'UNDO', 'INTERNAL'}
 
     owner: StringProperty(name="Anchor Bone", options={'SKIP_SAVE'})
-    target_a: StringProperty(name="First Target", options={'SKIP_SAVE'})
-    target_b: StringProperty(name="Second Target", options={'SKIP_SAVE'})
+    targets: CollectionProperty(type=XBD_PositionFollowTarget, options={'SKIP_SAVE'})
+    # Older scripts pass the two target names as individual operator arguments.
+    target_a: StringProperty(name="First Target", options={'HIDDEN', 'SKIP_SAVE'})
+    target_b: StringProperty(name="Second Target", options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
-        return XBD_OT_edit.poll(context) and context.object.mode in {'POSE', 'OBJECT'}
-
-    def invoke(self, context, event):
-        active = context.object.data.bones.active
-        if active:
-            self.owner = active.name
-        others = [b.name for b in getattr(context, "selected_pose_bones", ()) or () if b.name != self.owner]
-        if len(others) == 2:
-            self.target_a, self.target_b = others
-        return context.window_manager.invoke_props_dialog(self)
-
-    def draw(self, context):
-        for field in ("owner", "target_a", "target_b"):
-            self.layout.prop_search(self, field, context.object.data, "bones")
+        return position_follow_editable(context.object)
 
     def execute(self, context):
         rig = context.object
         evaluated = rig.evaluated_get(context.evaluated_depsgraph_get())
+        active = rig.data.bones.active
+        owner_name = self.owner if self.properties.is_property_set("owner") or not active else active.name
         try:
-            position_follow.bind(rig, evaluated, self.owner, self.target_a, self.target_b)
+            if not self.targets and (self.target_a or self.target_b):
+                position_follow.bind(rig, evaluated, owner_name, self.target_a, self.target_b)
+            else:
+                targets = [(row.name, row.weight) for row in self.targets]
+                if not targets and not self.properties.is_property_set("owner"):
+                    owner = rig.pose.bones.get(owner_name)
+                    targets = list(position_follow.target_weights(rig, owner)) if owner else []
+                    targets.extend(extra_follow_targets(context, rig, owner_name, targets))
+                position_follow.bind_targets(rig, evaluated, owner_name, targets)
+        except ValueError as exc:
+            self.report({'WARNING'}, rpt_(str(exc)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class PositionFollowCardOperator:
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        con = getattr(context, "constraint", None)
+        owner = getattr(context, "pose_bone", None)
+        return bool(owner and con and con.type == 'MULTI_BONE_POSITION_FOLLOW' and position_follow_editable(con.id_data)
+                    and owner.constraints.get(con.name) == con)
+
+
+class XBD_OT_position_follow_add_selected(PositionFollowCardOperator, bpy.types.Operator):
+    bl_idname = "constraint.position_follow_add_selected"
+    bl_label = "Add Selected Bones"
+    bl_description = "Add selected bones of this armature to the constraint"
+
+    @classmethod
+    def poll(cls, context):
+        if not super().poll(context):
+            return False
+        con = context.constraint
+        current = [(t.subtarget, t.weight) for t in con.targets if t.subtarget]
+        return bool(extra_follow_targets(context, con.id_data, context.pose_bone.name, current))
+
+    def execute(self, context):
+        con = context.constraint
+        rig = con.id_data
+        targets = [(t.subtarget, t.weight) for t in con.targets if t.subtarget]
+        targets.extend(extra_follow_targets(context, rig, context.pose_bone.name, targets))
+        evaluated = rig.evaluated_get(context.evaluated_depsgraph_get())
+        try:
+            position_follow.bind_targets(rig, evaluated, context.pose_bone.name, targets, constraint=con)
+        except ValueError as exc:
+            self.report({'WARNING'}, rpt_(str(exc)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class XBD_OT_position_follow_rebind(PositionFollowCardOperator, bpy.types.Operator):
+    bl_idname = "constraint.position_follow_rebind"
+    bl_label = "Bind Current Pose"
+    bl_description = "Use the current target positions as the zero-displacement reference"
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and any(t.subtarget for t in context.constraint.targets)
+
+    def execute(self, context):
+        con = context.constraint
+        rig = con.id_data
+        evaluated = rig.evaluated_get(context.evaluated_depsgraph_get())
+        try:
+            position_follow.rebind(rig, evaluated, context.pose_bone, con)
         except ValueError as exc:
             self.report({'WARNING'}, rpt_(str(exc)))
             return {'CANCELLED'}
@@ -1997,7 +2075,6 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         else:
             layout.operator("xbone.dynamics_start", icon='PLAY')
         layout.prop(rig.xbone_dynamics, "gravity")
-        layout.operator(XBD_OT_position_follow.bl_idname, icon='CONSTRAINT_BONE')
 
 
 class XBD_MT_add(bpy.types.Menu):
@@ -2377,12 +2454,14 @@ def header_stop(self, context):
 
 
 classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ChainGroup, XBD_Chain, XBD_Collider, XBD_Settings,
-           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_OT_position_follow,
+           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_PositionFollowTarget,
+           XBD_OT_position_follow, XBD_OT_position_follow_add_selected, XBD_OT_position_follow_rebind,
            XBD_OT_start, XBD_OT_stop,
            XBD_MT_add, XBD_UL_colliders,
            XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
            XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders, XBD_PT_debug, *collision_view.classes)
 handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
+            (bpy.app.handlers.load_post, position_follow.migrate_on_load),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))
 

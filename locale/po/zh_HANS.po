@@ -169488,6 +169488,65 @@ msgctxt "Operator"
 msgid "Two-Bone Position Follow"
 msgstr "双骨位置跟随"
 
+msgctxt "Operator"
+msgid "Multi-Bone Position Follow"
+msgstr "多骨位置跟随"
+
+msgid "Multi-Bone Position Follow"
+msgstr "多骨位置跟随"
+
+msgid "Move a bone by the weighted displacements of its target bones"
+msgstr "按多个目标骨骼的位移和权重移动当前骨骼"
+
+msgid "Follow the weighted displacement of target bones"
+msgstr "按权重跟随目标骨骼的位移"
+
+msgid "Add selected bones of this armature to the constraint"
+msgstr "将此骨架中选中的骨骼添加为约束目标"
+
+msgctxt "Operator"
+msgid "Bind Current Pose"
+msgstr "绑定当前姿态"
+
+msgid "Use the current target positions as the zero-displacement reference"
+msgstr "以目标骨骼的当前位置作为零位移参考"
+
+msgid "Unable to bind target in the anchor's parent space"
+msgstr "无法在被驱动骨的父级空间中绑定目标"
+
+msgid "Existing animated or customized follow constraints require manual editing"
+msgstr "现有跟随约束含有动画或自定义设置，请在约束堆栈中手动编辑"
+
+msgid "Invalid position follow target"
+msgstr "无效的位置跟随目标"
+
+msgid "Move the anchor by the weighted displacement of target bones relative to its parent"
+msgstr "按各目标骨相对锚点父骨的位移和权重移动锚点"
+
+msgid "Relative contribution, normalized across target bones"
+msgstr "此目标骨的相对贡献，确认后按所有目标骨的总权重归一化"
+
+msgid "Add Target"
+msgstr "添加目标"
+
+msgid "Remove Target"
+msgstr "移除目标"
+
+msgid "Choose an anchor bone"
+msgstr "请选择要跟随目标移动的锚点骨"
+
+msgid "Choose an existing bone for every target"
+msgstr "请为每个目标选择骨架中已有的骨骼"
+
+msgid "Each target bone must be unique"
+msgstr "同一根骨骼只能作为一个目标"
+
+msgid "Target weights must be finite and nonnegative"
+msgstr "目标权重必须是大于或等于零的有限数值"
+
+msgid "Give at least one target a positive weight"
+msgstr "至少一个目标骨的权重需要大于零"
+
 msgid "Move the anchor by the average displacement of two bones relative to its parent"
 msgstr "按两个目标骨相对锚点父骨的平均位移移动锚点"
 

@@ -1687,6 +1687,33 @@ class BONE_PT_bArmatureConstraint_bones(BoneConstraintPanel, ConstraintButtonsSu
         self.draw_armature_bones(context)
 
 
+class BONE_PT_bMultiBonePositionFollowConstraint(BoneConstraintPanel, ConstraintButtonsPanel, Panel):
+    def draw(self, context):
+        from xbone_dynamics import position_follow_editable
+
+        layout = self.layout
+        con = self.get_constraint(context)
+        allow_target_changes = position_follow_editable(con.id_data)
+        layout.label(text="Target Bones")
+        for i, target in enumerate(con.targets):
+            row = layout.row(align=True)
+            split = row.split(factor=0.60, align=True)
+            picker = split.row(align=True)
+            picker.enabled = allow_target_changes
+            picker.prop_search(target, "subtarget", con.id_data.data, "bones", text="", icon='BONE_DATA')
+            split.prop(target, "weight", text="Weight")
+            remove = row.row(align=True)
+            remove.enabled = allow_target_changes
+            remove.operator("constraint.remove_target", text="", icon='X').index = i
+
+        row = layout.row(align=True)
+        row.enabled = allow_target_changes
+        row.operator("constraint.add_target", icon='ADD')
+        row.operator("constraint.position_follow_add_selected", icon='BONE_DATA')
+        layout.operator("constraint.position_follow_rebind", icon='FILE_REFRESH')
+        self.draw_influence(layout, con)
+
+
 # Inverse Kinematic Constraint
 
 class OBJECT_PT_bKinematicConstraint(ObjectConstraintPanel, ConstraintButtonsPanel, Panel):
@@ -1791,6 +1818,7 @@ classes = (
     BONE_PT_bTransformCacheConstraint_layers,
     BONE_PT_bArmatureConstraint,
     BONE_PT_bArmatureConstraint_bones,
+    BONE_PT_bMultiBonePositionFollowConstraint,
     BONE_PT_bGeometryAttributeConstraint,
 )
 

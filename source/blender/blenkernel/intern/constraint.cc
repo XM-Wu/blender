@@ -26,10 +26,12 @@
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
 
@@ -2542,41 +2544,42 @@ static bConstraintTypeInfo CTI_SAMEVOL = {
 
 /* ----------- Armature Constraint -------------- */
 
-static void armdef_free(bConstraint *con)
+ListBaseT<bConstraintTarget> *BKE_constraint_persistent_targets(bConstraint *con)
 {
-  bArmatureConstraint *data = static_cast<bArmatureConstraint *>(con->data);
-
-  /* Target list. */
-  data->targets.free_no_destruct();
+  switch (con->type) {
+    case CONSTRAINT_TYPE_ARMATURE:
+      return &static_cast<bArmatureConstraint *>(con->data)->targets;
+    case CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW:
+      return &static_cast<bMultiBonePositionFollowConstraint *>(con->data)->targets;
+    default:
+      return nullptr;
+  }
 }
 
-static void armdef_copy(bConstraint *con, bConstraint *srccon)
+static void multitarget_free(bConstraint *con)
 {
-  bArmatureConstraint *pcon = static_cast<bArmatureConstraint *>(con->data);
-  bArmatureConstraint *opcon = static_cast<bArmatureConstraint *>(srccon->data);
-
-  BLI_duplicatelist(&pcon->targets, &opcon->targets);
+  BKE_constraint_persistent_targets(con)->free_no_destruct();
 }
 
-static int armdef_get_tars(bConstraint *con, ListBaseT<bConstraintTarget> *list)
+static void multitarget_copy(bConstraint *con, bConstraint *srccon)
+{
+  BLI_duplicatelist(BKE_constraint_persistent_targets(con),
+                    BKE_constraint_persistent_targets(srccon));
+}
+
+static int multitarget_get_tars(bConstraint *con, ListBaseT<bConstraintTarget> *list)
 {
   if (con && list) {
-    bArmatureConstraint *data = static_cast<bArmatureConstraint *>(con->data);
-
-    *list = data->targets;
-
-    return data->targets.count();
+    *list = *BKE_constraint_persistent_targets(con);
+    return list->count();
   }
 
   return 0;
 }
 
-static void armdef_id_looper(bConstraint *con, ConstraintIDFunc func, void *userdata)
+static void multitarget_id_looper(bConstraint *con, ConstraintIDFunc func, void *userdata)
 {
-  bArmatureConstraint *data = static_cast<bArmatureConstraint *>(con->data);
-
-  /* Target list. */
-  for (bConstraintTarget &ct : data->targets) {
+  for (bConstraintTarget &ct : *BKE_constraint_persistent_targets(con)) {
     func(con, reinterpret_cast<ID **>(&ct.tar), false, userdata);
   }
 }
@@ -2786,14 +2789,126 @@ static bConstraintTypeInfo CTI_ARMATURE = {
     /*size*/ sizeof(bArmatureConstraint),
     /*name*/ N_("Armature"),
     /*struct_name*/ "bArmatureConstraint",
-    /*free_data*/ armdef_free,
-    /*id_looper*/ armdef_id_looper,
-    /*copy_data*/ armdef_copy,
+    /*free_data*/ multitarget_free,
+    /*id_looper*/ multitarget_id_looper,
+    /*copy_data*/ multitarget_copy,
     /*new_data*/ nullptr,
-    /*get_constraint_targets*/ armdef_get_tars,
+    /*get_constraint_targets*/ multitarget_get_tars,
     /*flush_constraint_targets*/ nullptr,
     /*get_target_matrix*/ armdef_get_tarmat,
     /*evaluate_constraint*/ armdef_evaluate,
+};
+
+/* -------- Multi-Bone Position Follow Constraint ----------- */
+
+bool BKE_constraint_position_follow_can_target(Object *rig,
+                                               bPoseChannel *owner,
+                                               bPoseChannel *source)
+{
+  if (!owner || !source) {
+    return false;
+  }
+  Set<bPoseChannel *> visited;
+  Vector<bPoseChannel *> pending = {source};
+  while (!pending.is_empty()) {
+    bPoseChannel *bone = pending.pop_last();
+    if (bone == owner) {
+      return false;
+    }
+    if (!visited.add(bone)) {
+      continue;
+    }
+    if (bone->parent) {
+      pending.append(bone->parent);
+    }
+    for (bConstraint &con : bone->constraints) {
+      ListBaseT<bConstraintTarget> targets = {};
+      BKE_constraint_targets_get(&con, &targets);
+      for (const bConstraintTarget &ct : targets) {
+        if (ct.tar == rig && ct.subtarget[0]) {
+          if (bPoseChannel *dependency = BKE_pose_channel_find_name(rig->pose, ct.subtarget)) {
+            pending.append(dependency);
+          }
+        }
+      }
+      BKE_constraint_targets_flush(&con, &targets, true);
+    }
+  }
+  return true;
+}
+
+bool BKE_constraint_position_follow_bind(const Object *rig_eval,
+                                         const char *owner_name,
+                                         bConstraintTarget *target)
+{
+  const bPoseChannel *owner = BKE_pose_channel_find_name(rig_eval->pose, owner_name);
+  const bPoseChannel *source = BKE_pose_channel_find_name(rig_eval->pose, target->subtarget);
+  target->is_bound = false;
+  if (!owner || !source) {
+    return false;
+  }
+  if (owner->parent) {
+    float inverse[4][4];
+    if (!invert_m4_m4(inverse, owner->parent->pose_mat)) {
+      return false;
+    }
+    mul_v3_m4v3(target->bind_position, inverse, source->pose_mat[3]);
+  }
+  else {
+    copy_v3_v3(target->bind_position, source->pose_mat[3]);
+  }
+  target->is_bound = true;
+  return true;
+}
+
+static void position_follow_evaluate(bConstraint *con,
+                                     bConstraintOb *cob,
+                                     ListBaseT<bConstraintTarget> *targets)
+{
+  if (!cob->pchan || (cob->pchan_armbone && (cob->pchan_armbone->flag & BONE_CONNECTED))) {
+    return;
+  }
+  double3 sum(0.0);
+  double total = 0.0;
+  for (const bConstraintTarget &ct : *targets) {
+    if (!ct.is_bound || !(ct.weight > 0.0f) || !std::isfinite(ct.weight) || ct.tar != cob->ob) {
+      continue;
+    }
+    const bPoseChannel *source = BKE_pose_channel_find_name(ct.tar->pose, ct.subtarget);
+    if (!source) {
+      continue;
+    }
+    float3 bind_position(ct.bind_position);
+    if (cob->pchan->parent) {
+      mul_m4_v3(cob->pchan->parent->pose_mat, bind_position);
+    }
+    sum += (double3(float3(source->pose_mat[3])) - double3(bind_position)) * double(ct.weight);
+    total += ct.weight;
+  }
+  if (total > 0.0) {
+    float3 offset(sum / total);
+    mul_mat3_m4_v3(cob->ob->object_to_world().ptr(), offset);
+    BKE_constraint_mat_convertspace(
+        cob->ob, cob->pchan, cob, cob->matrix, con->ownspace, CONSTRAINT_SPACE_WORLD, false);
+    add_v3_v3(cob->matrix[3], offset);
+    BKE_constraint_mat_convertspace(
+        cob->ob, cob->pchan, cob, cob->matrix, CONSTRAINT_SPACE_WORLD, con->ownspace, false);
+  }
+}
+
+static bConstraintTypeInfo CTI_MULTI_BONE_POSITION_FOLLOW = {
+    /*type*/ CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW,
+    /*size*/ sizeof(bMultiBonePositionFollowConstraint),
+    /*name*/ N_("Multi-Bone Position Follow"),
+    /*struct_name*/ "bMultiBonePositionFollowConstraint",
+    /*free_data*/ multitarget_free,
+    /*id_looper*/ multitarget_id_looper,
+    /*copy_data*/ multitarget_copy,
+    /*new_data*/ nullptr,
+    /*get_constraint_targets*/ multitarget_get_tars,
+    /*flush_constraint_targets*/ nullptr,
+    /*get_target_matrix*/ armdef_get_tarmat,
+    /*evaluate_constraint*/ position_follow_evaluate,
 };
 
 /* -------- Action Constraint ----------- */
@@ -5896,6 +6011,7 @@ static void constraints_init_typeinfo()
   constraintsTypeInfo[29] = &CTI_TRANSFORM_CACHE; /* Transform Cache Constraint */
   constraintsTypeInfo[30] = &CTI_ARMATURE;        /* Armature Constraint */
   constraintsTypeInfo[31] = &CTI_ATTRIBUTE;       /* Attribute Transform Constraint */
+  constraintsTypeInfo[32] = &CTI_MULTI_BONE_POSITION_FOLLOW;
 }
 
 const bConstraintTypeInfo *BKE_constraint_typeinfo_from_type(int type)
@@ -6488,11 +6604,7 @@ static bConstraint *constraint_list_find_from_target(ListBaseT<bConstraint> *con
                                                      bConstraintTarget *tgt)
 {
   for (bConstraint &con : *constraints) {
-    ListBaseT<bConstraintTarget> *targets = nullptr;
-
-    if (con.type == CONSTRAINT_TYPE_ARMATURE) {
-      targets = &(static_cast<bArmatureConstraint *>(con.data))->targets;
-    }
+    ListBaseT<bConstraintTarget> *targets = BKE_constraint_persistent_targets(&con);
 
     if (targets && BLI_findindex(targets, tgt) != -1) {
       return &con;
@@ -6749,8 +6861,8 @@ void BKE_constraint_targets_for_solving_get(Depsgraph *depsgraph,
      */
     cti->get_constraint_targets(con, targets);
 
-    /* The Armature constraint doesn't need ct->matrix for evaluate at all. */
-    if (ELEM(cti->type, CONSTRAINT_TYPE_ARMATURE)) {
+    /* These constraints read the final bone pose directly. */
+    if (ELEM(cti->type, CONSTRAINT_TYPE_ARMATURE, CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW)) {
       return;
     }
 
@@ -6864,6 +6976,10 @@ void BKE_constraints_solve(Depsgraph *depsgraph,
     /* NOTE: all kind of stuff here before (caused trouble), much easier to just interpolate,
      * or did I miss something? -jahka (r.32105) */
     if (enf < 1.0f) {
+      if (con.type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+        interp_v3_v3v3(cob->matrix[3], oldmat[3], cob->matrix[3], enf);
+        continue;
+      }
       float solution[4][4];
       copy_m4_m4(solution, cob->matrix);
       interp_m4_m4m4(cob->matrix, oldmat, solution, enf);
@@ -6883,11 +6999,9 @@ void BKE_constraint_blend_write(BlendWriter *writer, ListBaseT<bConstraint> *con
 
       /* do any constraint specific stuff */
       switch (con.type) {
-        case CONSTRAINT_TYPE_ARMATURE: {
-          bArmatureConstraint *data = static_cast<bArmatureConstraint *>(con.data);
-
-          /* write targets */
-          for (bConstraintTarget &ct : data->targets) {
+        case CONSTRAINT_TYPE_ARMATURE:
+        case CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW: {
+          for (bConstraintTarget &ct : *BKE_constraint_persistent_targets(&con)) {
             writer->write_struct(&ct);
           }
 
@@ -6945,10 +7059,9 @@ void BKE_constraint_blend_read_data(BlendDataReader *reader,
     }
 
     switch (con.type) {
-      case CONSTRAINT_TYPE_ARMATURE: {
-        bArmatureConstraint *data = static_cast<bArmatureConstraint *>(con.data);
-
-        BLO_read_struct_list(reader, bConstraintTarget, &data->targets);
+      case CONSTRAINT_TYPE_ARMATURE:
+      case CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW: {
+        BLO_read_struct_list(reader, bConstraintTarget, BKE_constraint_persistent_targets(&con));
 
         break;
       }

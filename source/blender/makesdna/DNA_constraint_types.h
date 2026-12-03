@@ -133,6 +133,7 @@ enum eBConstraint_Types : short {
   CONSTRAINT_TYPE_TRANSFORM_CACHE = 29,
   CONSTRAINT_TYPE_ARMATURE = 30,
   CONSTRAINT_TYPE_GEOMETRY_ATTRIBUTE = 31,
+  CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW = 32,
 
   /* This should be the last entry in this list. */
   NUM_CONSTRAINT_TYPES,
@@ -723,7 +724,7 @@ struct bConstraintTarget {
 
   /** Space that target should be evaluated in (overrides bConstraint->tarspace). */
   eBConstraint_SpaceTypes space = CONSTRAINT_SPACE_WORLD;
-  char _pad1;
+  char is_bound = 0;
   /** Runtime settings (for editor, etc.). */
   eConstraintTargetFlag flag = {};
   /** Type of target. */
@@ -732,7 +733,8 @@ struct bConstraintTarget {
   short rotOrder = 0;
   /** Weight for armature deform. */
   float weight = 0;
-  char _pad[4] = {};
+  /** Target head at bind time in the driven bone's parent pose space (position follow only). */
+  float bind_position[3] = {};
 };
 
 /* Inverse-Kinematics (IK) constraint
@@ -818,6 +820,10 @@ struct bArmatureConstraint {
   char _pad[4] = {};
 
   /** A list of targets that this constraint has (bConstraintTarget-s). */
+  ListBaseT<bConstraintTarget> targets = {nullptr, nullptr};
+};
+
+struct bMultiBonePositionFollowConstraint {
   ListBaseT<bConstraintTarget> targets = {nullptr, nullptr};
 };
 
@@ -1027,7 +1033,9 @@ struct bTransformConstraint {
   eTransform_MixModeRot mix_mode_rot = TRANS_MIXROT_ADD;
   eTransform_MixModeScale mix_mode_scale = TRANS_MIXSCALE_REPLACE;
 
-  char _pad[3] = {};
+  /** Created or adopted by the multi-bone position follow editor. */
+  char is_xbone_position_follow = 0;
+  char _pad[2] = {};
 
   /** From_min/max defines range of target transform. */
   float from_min[3] = {};

@@ -1559,14 +1559,14 @@ def verify_backward_drift():
     print("PASS: backward drift follows the rotated mount, respects scale and permits forward motion")
 
 
-def verify_two_bone_position_follow():
+def verify_position_follow():
     from mathutils import Quaternion
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.object.xbone_add(enter_editmode=True)
     rig = bpy.context.object
     rig.data.edit_bones.active.name = "Torso"
-    for x, chain in ((0., "Scarf"), (-.25, "Left"), (.25, "Right")):
+    for x, chain in ((0., "Scarf"), (-.25, "Left"), (.25, "Right"), (.4, "Center")):
         parent = "Torso"
         names = ("Knot", "Scarf", "Scarf Tip") if chain == "Scarf" else (chain, chain + " Tip")
         for i, name in enumerate(names):
@@ -1574,14 +1574,20 @@ def verify_two_bone_position_follow():
             bone.parent = rig.data.edit_bones[parent]
             bone.head, bone.tail = (x, .15 * (i + 1), .2), (x, .15 * (i + 2), .2)
             parent = name
+    bone = rig.data.edit_bones.new("Animated Knot")
+    bone.parent = rig.data.edit_bones["Torso"]
+    bone.head, bone.tail = (0, .2, .5), (0, .3, .5)
     bpy.ops.object.mode_set(mode='POSE')
     layer = bpy.context.view_layer
     bones = rig.pose.bones
     follow = bpy.ops.xbone.add_position_follow
+    follow_type = 'MULTI_BONE_POSITION_FOLLOW'
     bind = dict(owner="Knot", target_a="Left Tip", target_b="Right Tip")
     start = bones["Knot"].head.copy()
     assert follow(**bind) == {'FINISHED'} and follow(**bind) == {'FINISHED'}
-    assert len(bones["Knot"].constraints) == 2
+    constraints = bones["Knot"].constraints
+    assert len(constraints) == 1 and constraints[0].type == follow_type
+    assert {r.subtarget for r in constraints[0].targets} == {"Left Tip", "Right Tip"}
     assert follow(owner="Knot", target_a="Scarf", target_b="Left") == {'CANCELLED'}
     layer.update()
     assert (bones["Knot"].head - start).length < 1e-6
@@ -1597,29 +1603,239 @@ def verify_two_bone_position_follow():
     torso_delta = bones["Torso"].matrix @ bones["Torso"].bone.matrix_local.inverted()
     assert (bones["Knot"].head - torso_delta @ start).length < 1e-5
 
+    # Upgrade a saved two-target binding after its sources have moved. New sources bind to
+    # their current position in the rotated parent frame. Existing sources keep their bind pose.
+    def round_trip(obj):
+        name = obj.name
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "follow.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+            bpy.ops.wm.open_mainfile(filepath=path)
+        return bpy.data.objects[name]
+
+    # Reconstruct the two native Transform mappings used by older .blend files, including
+    # their bind reference and weights. Loading this file must retain the original pose.
+    constraints.remove(constraints[0])
+    for name in ("Left Tip", "Right Tip"):
+        con = constraints.new('TRANSFORM')
+        con.name = "Position Follow · " + name
+        con.target, con.subtarget = rig, name
+        con.space_object, con.space_subtarget = rig, "Torso"
+        con.owner_space = con.target_space = 'CUSTOM'
+        con.mix_mode = 'ADD'
+        con.use_motion_extrapolate = True
+        con.influence = .5
+        offset = bones["Torso"].matrix.inverted() @ bones[name].head
+        for axis, value in zip("xyz", offset):
+            setattr(con, "from_min_" + axis, value)
+            setattr(con, "from_max_" + axis, value + 1.)
+            setattr(con, "to_max_" + axis, 1.)
+        animated = bones["Animated Knot"].constraints.copy(con)
+        if name == "Left Tip":
+            animated.keyframe_insert(data_path="influence", frame=1)
+    rig = round_trip(rig)
+    layer, bones = bpy.context.view_layer, rig.pose.bones
+    anchor = bones["Knot"]
+    assert [c.type for c in anchor.constraints] == [follow_type]
+    assert [c.type for c in bones["Animated Knot"].constraints] == ['TRANSFORM', 'TRANSFORM']
+    assert (anchor.head - torso_delta @ start).length < 1e-5
+    unrelated = anchor.constraints.new('TRANSFORM')
+    unrelated.name = "Authored offset"
+    unrelated.target, unrelated.subtarget, unrelated.influence = rig, "Torso", 0.
+    unrelated.space_object, unrelated.space_subtarget = rig, "Torso"
+    unrelated.target_space = unrelated.owner_space = 'CUSTOM'
+    unrelated.mix_mode = 'ADD'
+    targets = ("Left Tip", "Right Tip", "Center Tip")
+
+    def set_targets(names, weights):
+        return follow(owner="Knot", targets=[{"name": n, "weight": w} for n, w in zip(names, weights, strict=True)])
+
+    def check_head(names, weights):
+        layer.update()
+        displacement = sum(((bones[n].head - bind_heads[n]) * w for n, w in zip(names, weights, strict=True)),
+                           Vector()) / sum(weights)
+        assert (anchor.head - origin - displacement).length < 2e-5, (anchor.head, origin + displacement)
+
+    layer.update()
+    origin = anchor.head.copy()
+    bind_heads = {n: bones[n].head.copy() for n in targets}
+    bones["Left"].location.z = .06
+    bones["Center"].location = (.03, -.08, .12)
+    layer.update()
+    bind_heads["Center Tip"] = bones["Center Tip"].head.copy()
+    assert set_targets(targets, (1, 2, 3)) == {'FINISHED'}
+    check_head(targets, (1, 2, 3))
+    assert [c.type for c in anchor.constraints] == [follow_type, 'TRANSFORM']
+    native = anchor.constraints[0]
+    assert {t.subtarget for t in native.targets} == set(targets)
+    assert all(t.target == rig and t.is_bound for t in native.targets)
+    native.name = "Artist's follow label"
+    assert all(rig.path_resolve(t.path_from_id("weight")) == t.weight for t in native.targets)
+    for n, delta in (("Left", (.16, .02, 0)), ("Right", (-.02, .09, 0)), ("Center", (.03, .04, .08))):
+        bones[n].location += Vector(delta)
+    check_head(targets, (1, 2, 3))
+    # Reordering rows or multiplying all weights by a constant keeps the same result.
+    assert set_targets(targets[::-1], (30, 20, 10)) == {'FINISHED'}
+    check_head(targets, (1, 2, 3))
+    assert len(anchor.constraints) == 2 and anchor.constraints.get(unrelated.name) == unrelated
+    assert set_targets(targets, (0, 1, 0)) == {'FINISHED'}
+    check_head(targets, (0, 1, 0))
+    assert set_targets(targets, (1, 2, 3)) == {'FINISHED'}
+
+    def snapshot():
+        return [(t.target, t.subtarget, t.weight, tuple(t.bind_position), t.is_bound) for t in native.targets]
+
+    before = snapshot()
+    for invalid, weights in (((), ()), (("Left Tip", "Right Tip", "Left Tip"), (1, 2, 3)),
+                             (("Left Tip", "Right Tip", "Unknown"), (1, 2, 3)),
+                             (("Left Tip", "Right Tip", "Scarf"), (1, 2, 3)),
+                             (targets, (1, 2, -1)), (targets, (0, 0, 0))):
+        assert set_targets(invalid, weights) == {'CANCELLED'}
+        assert snapshot() == before
+    check_head(targets, (1, 2, 3))
+
+    assert set_targets(targets[1:], (3, 1)) == {'FINISHED'}
+    assert len(anchor.constraints) == 2 and anchor.constraints.get(unrelated.name) == unrelated
+    assert anchor.constraints["Artist's follow label"] == native
+    assert {t.subtarget for t in native.targets} == set(targets[1:])
+    check_head(targets[1:], (3, 1))
+    # Native constraint targets follow Blender bone renames. The edited list still owns them.
+    rig.data.bones["Center Tip"].name = "Center End"
+    bind_heads["Center End"] = bind_heads.pop("Center Tip")
+    targets = ("Left Tip", "Right Tip", "Center End")
+    layer.update()
+    bind_heads["Left Tip"] = bones["Left Tip"].head.copy()
+    assert set_targets(targets, (2, 3, 5)) == {'FINISHED'}
+    check_head(targets, (2, 3, 5))
+    assert len(anchor.constraints) == 2 and anchor.constraints.get(unrelated.name) == unrelated
+
+    rig = round_trip(rig)
+    layer, bones = bpy.context.view_layer, rig.pose.bones
+    anchor = bones["Knot"]
+    assert anchor.constraints["Artist's follow label"].type == follow_type
+    check_head(targets, (2, 3, 5))
+
     cfg = rig.xbone_dynamics
     cfg.enabled, cfg.gravity = True, 0.
-    for root in ("Scarf", "Left", "Right"):
+    for root, tip in zip(("Scarf", "Left", "Right", "Center"), ("Scarf Tip", *targets), strict=True):
         chain = cfg.chains.add()
-        chain.root, chain.tip = root, root + " Tip"
-    baseline = [bones[name].head.copy() for name in ("Knot", "Left Tip", "Right Tip")]
+        chain.root, chain.tip = root, tip
+    baseline = [bones[name].head.copy() for name in ("Knot", *targets)]
     p = dynamics.Preview(rig, bpy.context.scene, layer)
-    assert p.depths == [1, 0, 0]
+    assert p.depths == [1, 0, 0, 0]
     try:
         p.install()
         p.tick(1)
-        for state in p.chains[1:]:
-            state.previous[1].z -= .025
+        for i, state in enumerate(p.chains[1:], 1):
+            state.previous[1].z -= i * .015
         p.tick(3)
         evaluated = rig.evaluated_get(layer.depsgraph).pose.bones
-        displacement = ((evaluated["Left Tip"].head - baseline[1]) +
-                        (evaluated["Right Tip"].head - baseline[2])) * .5
+        displacement = sum(((evaluated[n].head - b) * w for n, b, w in zip(targets, baseline[1:], (.2, .3, .5))),
+                           Vector())
         assert displacement.length > .001
         assert (evaluated["Knot"].head - baseline[0] - displacement).length < 2e-5
         assert (evaluated["Scarf"].head - p.chains[0].positions[0]).length < 2e-5
     finally:
         p.close()
-    print("PASS: two-bone attachment follows current simulated targets and preserves the parent-relative bind")
+    # The same selection workflow is available on a regular armature in a non-neutral pose.
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.armature_add(enter_editmode=True)
+    rig = bpy.context.object
+    edits = rig.data.edit_bones
+    edits.active.name = "Torso"
+    for i, name in enumerate(("Anchor", "A", "B", "C")):
+        b = edits.new(name)
+        b.head, b.tail = (i, .2, 0), (i, .3, 0)
+        b.parent = edits["Torso"]
+    child = edits.new("Anchor Child")
+    child.head, child.tail, child.parent = (0, .4, 0), (0, .5, 0), edits["Anchor"]
+    bpy.ops.object.mode_set(mode='POSE')
+    bones = rig.pose.bones
+    rig.location = (.7, -.3, .4)
+    rig.rotation_euler.z = .38
+    rig.scale = (1.4, .8, 1.1)
+    bones["Torso"].rotation_quaternion = Quaternion((0., 0., 1.), .65)
+    bones["A"].location.y = .1
+    assert bpy.ops.pose.select_all(action='DESELECT') == {'FINISHED'}
+    for name in ("Anchor", "A", "B", "C"):
+        bones[name].select = True
+    rig.data.bones.active = rig.data.bones["Anchor"]
+    layer.update()
+    anchor_position = bones["Anchor"].head.copy()
+    anchor_axes = bones["Anchor"].matrix.to_3x3().copy()
+    source_position = bones["A"].head.copy()
+    # Use the same native operator and enum as the Add Bone Constraint menu.
+    assert bpy.ops.pose.constraint_add(type=follow_type) == {'FINISHED'}
+    layer.update()
+    constraints = bones["Anchor"].constraints
+    assert len(constraints) == 1 and constraints[0].type == follow_type
+    rows = constraints[0].targets
+    assert {t.subtarget for t in rows} == {"A", "B", "C"}
+    assert all(t.target == rig and t.is_bound for t in rows)
+    assert (bones["Anchor"].head - anchor_position).length < 1e-5
+    # Duplicating a card owns a separate editable target list.
+    duplicate = constraints.copy(constraints[0])
+    duplicate.targets[0].weight = 0.
+    assert len(duplicate.targets) == 3 and rows[0].weight > 0.
+    constraints.remove(duplicate)
+    bones["A"].location.z += .15
+    layer.update()
+    expected = anchor_position + (bones["A"].head - source_position) / 3
+    assert (bones["Anchor"].head - expected).length < 1e-5
+    # Editing weights and target rows directly in the stack must immediately update the pose.
+    next(t for t in rows if t.subtarget == "A").weight = 4
+    layer.update()
+    assert (bones["Anchor"].head - anchor_position - (bones["A"].head - source_position) * (4 / 6)).length < 1e-5
+    rows.remove(next(t for t in rows if t.subtarget == "B"))
+    rows.remove(next(t for t in rows if t.subtarget == "C"))
+    layer.update()
+    assert len(bones["Anchor"].constraints) == 1
+    assert (bones["Anchor"].head - anchor_position - (bones["A"].head - source_position)).length < 1e-5
+    # A source picked later captures its current evaluated location, even with a rotated parent.
+    bones["B"].location.z = .21
+    layer.update()
+    b_start = bones["B"].head.copy()
+    b_row = rows.new()
+    b_row.target = rig
+    b_row.subtarget = "B"
+    b_row.weight = 4
+    layer.update()
+    assert b_row.is_bound
+    bones["B"].location.z += .12
+    layer.update()
+    movement = (bones["A"].head - source_position + bones["B"].head - b_start) * .5
+    assert (bones["Anchor"].head - anchor_position - movement).length < 1e-5
+    assert all((a - b).length < 1e-5 for a, b in zip(anchor_axes, bones["Anchor"].matrix.to_3x3()))
+    with bpy.context.temp_override(constraint=constraints[0], pose_bone=bones["Anchor"], object=rig):
+        assert bpy.ops.constraint.position_follow_add_selected() == {'FINISHED'}
+        assert {t.subtarget for t in rows} == {"A", "B", "C"}
+        assert bpy.ops.constraint.add_target() == {'FINISHED'}
+        assert len(rows) == 4 and not rows[-1].is_bound
+        assert bpy.ops.constraint.remove_target(index=3) == {'FINISHED'}
+        assert bpy.ops.constraint.position_follow_rebind() == {'FINISHED'}
+    layer.update()
+    assert (bones["Anchor"].head - anchor_position).length < 1e-5
+    # Indexed animation must continue to address the same bone after deleting another row.
+    for row, value in zip(rows, (.75, .375, .25), strict=True):
+        row.weight = value
+        row.keyframe_insert(data_path="weight", frame=1)
+    keyed_targets = [t.subtarget for t in rows]
+    rows.remove(rows[0])
+    bpy.context.scene.frame_set(1)
+    assert [t.subtarget for t in rows] == keyed_targets[1:]
+    ad = rig.animation_data
+    curves = ad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves
+    assert {fc.data_path for fc in curves} == {t.path_from_id("weight") for t in rows}
+    assert [t.weight for t in rows] == [.375, .25]
+    second = constraints.new(follow_type)
+    with bpy.context.temp_override(constraint=second, pose_bone=bones["Anchor"], object=rig):
+        assert bpy.ops.constraint.position_follow_add_selected() == {'FINISHED'}
+    assert len(rows) == 2 and {t.subtarget for t in second.targets} == {"A", "B", "C"}
+    constraints.remove(second)
+    bones["Anchor Child"].select = True
+    assert bpy.ops.pose.constraint_add(type=follow_type) == {'CANCELLED'}
+    assert len(constraints) == 1
+    print("PASS: native multi-bone constraint stack, saved two-bone binds, target edits, rename and simulation order")
 
 
 if __name__ == "__main__":
@@ -1649,4 +1865,4 @@ if __name__ == "__main__":
             verify_lateral_constraints()
             verify_axial_elasticity()
             verify_backward_drift()
-            verify_two_bone_position_follow()
+            verify_position_follow()

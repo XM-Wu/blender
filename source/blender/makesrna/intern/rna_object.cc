@@ -1612,11 +1612,13 @@ static void rna_Object_active_constraint_set(PointerRNA *ptr,
   BKE_constraints_active_set(&ob->constraints, static_cast<bConstraint *>(value.data));
 }
 
-static bConstraint *rna_Object_constraints_new(Object *object,
-                                               Main *bmain,
-                                               int type,
-                                               const char *name)
+static bConstraint *rna_Object_constraints_new(
+    Object *object, Main *bmain, ReportList *reports, int type, const char *name)
 {
+  if (type == CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW) {
+    BKE_report(reports, RPT_ERROR, "Multi-Bone Position Follow requires a pose bone");
+    return nullptr;
+  }
   bConstraint *new_con = BKE_constraint_add_for_object(object, name, eBConstraint_Types(type));
 
   ed::object::constraint_tag_update(bmain, object, new_con);
@@ -2503,7 +2505,7 @@ static void rna_def_object_constraints(BlenderRNA *brna, PropertyRNA *cprop)
   /* Constraint collection */
   func = RNA_def_function(srna, "new", "rna_Object_constraints_new");
   RNA_def_function_ui_description(func, "Add a new constraint to this object");
-  RNA_def_function_flag(func, FUNC_USE_MAIN);
+  RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_REPORTS);
   /* object to add */
   parm = RNA_def_enum(
       func, "type", rna_enum_constraint_type_items, 1, "", "Constraint type to add");

@@ -166,6 +166,7 @@ bool visualkey_can_use(PointerRNA *ptr, PropertyRNA *prop)
         }
         break;
       case CONSTRAINT_TYPE_LOCLIKE:
+      case CONSTRAINT_TYPE_MULTI_BONE_POSITION_FOLLOW:
         if (searchtype == VISUALKEY_LOC) {
           return true;
         }

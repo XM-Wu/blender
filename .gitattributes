@@ -125,3 +125,6 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 
 # Small generated retopology toolbar icons are stored directly in this fork.
 /release/datafiles/icons/ops.retopology.*.dat -filter -diff -merge -text
+
+# Ship the Cracks sculpt brush directly in this public fork.
+/assets/brushes/orb_cracks.blend -filter -diff -merge -text

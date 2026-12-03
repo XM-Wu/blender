@@ -2,6 +2,8 @@
 """Native bones, layered skin and independent non-bone group painting."""
 import bpy
 import numpy as np
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from bl_operators import skin_layers as skin
 from bl_ui import space_weight_layers as panels
 
@@ -42,8 +44,11 @@ for name, value in (("Bone.L", 0.), ("Bone.R", 1.)):
 skin.composite(obj)
 layered_shape = shape(obj)
 assert not np.allclose(native_shape, layered_shape)
-assert bpy.ops.paint.skin_source(layered=False, other_groups=True) == {'FINISHED'}
+toggle_groups = bpy.ops.paint.skin_toggle_other_groups
+assert toggle_groups() == {'FINISHED'}
 assert groups.active.name == "Mask.L" and obj["_skin_deform_source"] == prefix
+assert bpy.ops.paint.skin_source(layered=False) == {'CANCELLED'}
+assert not bpy.ops.paint.skin_import_layers.poll() and not bpy.ops.paint.skin_convert_native.poll()
 assert panels.WEIGHT_LAYERS_PT_other_groups.poll(bpy.context)
 assert not panels.WEIGHT_LAYERS_PT_native_groups.poll(bpy.context)
 np.testing.assert_allclose(shape(obj), layered_shape)
@@ -53,12 +58,18 @@ assert "Mask.R" in groups
 assert all(left.weight(i) == 1 for i in range(4))
 np.testing.assert_allclose(shape(obj), layered_shape)
 obj.skin_layers.paint_group_index = groups["Mask.R"].index
+assert toggle_groups() == {'FINISHED'}
+assert "_paint_other_groups" not in obj and obj["_skin_source"] == prefix
+np.testing.assert_allclose(shape(obj), layered_shape)
 assert bpy.ops.paint.skin_source(layered=False) == {'FINISHED'}
 assert groups.active == left and "_skin_deform_source" not in obj
 np.testing.assert_allclose(shape(obj), native_shape)
-assert bpy.ops.paint.skin_source(layered=False, other_groups=True) == {'FINISHED'}
+assert toggle_groups() == {'FINISHED'}
 assert groups.active.name == "Mask.R"
+assert bpy.ops.paint.skin_source(layered=True) == {'CANCELLED'}
 np.testing.assert_allclose(shape(obj), native_shape)
+assert toggle_groups() == {'FINISHED'}
+assert "_skin_source" not in obj and groups.active == left
 assert bpy.ops.paint.skin_source(layered=True) == {'FINISHED'}
 assert obj["_skin_source"] == prefix and "_paint_other_groups" not in obj
 np.testing.assert_allclose(shape(obj), layered_shape)
@@ -75,4 +86,15 @@ assert bpy.ops.paint.skin_map_from_object(replace_existing=True) == {'FINISHED'}
 np.testing.assert_allclose([mask.weight(i) for i in range(4)], .375)
 np.testing.assert_allclose([left.weight(i) for i in range(4)], 1)
 np.testing.assert_allclose(shape(obj), layered_shape)
-print("PASS independent non-bone paint targets and evaluated native/layered deformation")
+with TemporaryDirectory() as folder:
+    path = str(Path(folder) / "paint-toggle.blend")
+    name = obj.name
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    obj = bpy.data.objects[name]
+    assert "_paint_other_groups" in obj and obj["_skin_deform_source"] == prefix
+    assert bpy.ops.paint.skin_source(layered=False) == {'CANCELLED'}
+    assert toggle_groups() == {'FINISHED'}
+    assert obj["_skin_source"] == prefix and "_paint_other_groups" not in obj
+    np.testing.assert_allclose(shape(obj), layered_shape)
+print("PASS independent non-bone paint toggle, source lock, reload and evaluated deformation")

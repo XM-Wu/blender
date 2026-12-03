@@ -2950,6 +2950,11 @@ void ED_area_newspace(bContext *C, ScrArea *area, int type, const bool skip_regi
     RegionTypeAlignInfo region_align_info[RGN_TYPE_NUM];
     if ((slold != nullptr) && (slold->link_flag & SPACE_FLAG_TYPE_TEMPORARY) == 0) {
       region_align_info_from_area(area, region_align_info);
+      if (slold->spacetype == SPACE_WEIGHT_LAYERS) {
+        /* Its in-panel editor selector is at the top; its own bottom header can be hidden.
+         * Keep the editor selector at the top when switching to a regular editor. */
+        region_align_info->by_type[RGN_TYPE_HEADER].alignment = RGN_ALIGN_TOP;
+      }
       sync_header_alignment = true;
     }
 

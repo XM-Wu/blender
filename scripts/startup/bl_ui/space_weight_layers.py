@@ -9,14 +9,15 @@ from bl_operators.skin_layers_storage import deform_bone_names, weight_rigs
 
 
 def draw_source(layout, obj):
-    enabled = "_skin_source" in obj
+    layered = "_skin_source" in obj or "_skin_deform_source" in obj
     other = "_paint_other_groups" in obj
-    row = layout.row(align=True)
+    row = layout.row()
     row.operator_context = 'INVOKE_DEFAULT'
-    row.operator("paint.skin_source", text="Native", depress=not enabled and not other).layered = False
-    row.operator("paint.skin_source", text="Skin Tools", depress=enabled).layered = True
-    props = row.operator("paint.skin_source", text="Non-Bone Groups", depress=other)
-    props.layered, props.other_groups = False, True
+    modes = row.row(align=True)
+    modes.enabled = not other
+    modes.operator("paint.skin_source", text="Native", depress=not layered).layered = False
+    modes.operator("paint.skin_source", text="Skin Tools", depress=layered).layered = True
+    row.operator("paint.skin_toggle_other_groups", text="Non-Bone Groups", depress=other, icon='GROUP_VERTEX')
 
 
 def draw_topology_recovery(layout):

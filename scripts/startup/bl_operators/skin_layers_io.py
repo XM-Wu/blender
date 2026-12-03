@@ -280,6 +280,8 @@ def layer_path(state, layer):
 
 
 def append_layers(context, obj, plan, *, replace=False, reset_mutes=False):
+    if "_paint_other_groups" in obj:
+        raise ValueError("Turn off Non-Bone Groups before changing skin layers")
     mod = check_binding(obj)
     state, mesh = obj.skin_layers, obj.data
     if not obj.is_editable or not mesh.is_editable or obj.mode == 'EDIT':
@@ -412,7 +414,7 @@ class PAINT_OT_skin_rebuild_layers(Operator):
     def poll(cls, context):
         obj = context.active_object
         return bool(skin.rig_modifier(obj) and obj.is_editable and obj.data.is_editable and
-                    obj.mode != 'EDIT' and obj.skin_layers.prefix)
+                    obj.mode != 'EDIT' and obj.skin_layers.prefix and "_paint_other_groups" not in obj)
 
     def execute(self, context):
         obj = context.active_object
@@ -533,7 +535,8 @@ class PAINT_OT_skin_import_layers(Operator, ImportHelper):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return skin.rig_modifier(obj) is not None and obj.is_editable and obj.data.is_editable and obj.mode != 'EDIT'
+        return (skin.rig_modifier(obj) is not None and obj.is_editable and obj.data.is_editable
+                and obj.mode != 'EDIT' and "_paint_other_groups" not in obj)
 
     def draw(self, context):
         obj = context.active_object

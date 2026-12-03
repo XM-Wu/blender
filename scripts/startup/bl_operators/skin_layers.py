@@ -453,6 +453,72 @@ def activate_paint_tool(context, obj, layered):
         bpy.ops.wm.tool_set_by_id(name=tool, space_type='VIEW_3D')
 
 
+def select_remembered_weight_group(obj, *, other):
+    state = obj.skin_layers
+    bones = deform_bone_names(obj)
+    candidates = {g.name: g for g in obj.vertex_groups if (g.name not in bones) == other}
+    preferred = state.other_group if other else state.native_group
+    group = candidates.get(preferred) or next(iter(candidates.values()), None)
+    if group is None:
+        if other:
+            group = new_other_group(obj)
+        elif bones:
+            group = obj.vertex_groups.new(name=next(b.name for r in weight_rigs(obj)
+                                                    for b in r.data.bones if b.use_deform))
+        else:
+            group = obj.vertex_groups.get(preferred)
+    if group:
+        obj.vertex_groups.active_index = group.index
+
+
+def set_other_group_paint(context, obj, enabled):
+    if enabled == ("_paint_other_groups" in obj):
+        return
+    state = obj.skin_layers
+    group = obj.vertex_groups.active
+    if enabled:
+        if "_skin_source" in obj:
+            obj["_skin_deform_source"] = obj["_skin_source"]
+        elif group:
+            state.native_group = group.name
+        obj["_paint_other_groups"] = True
+        for key in ("_skin_source", "_skin_preview", "_skin_active_channel"):
+            if key in obj:
+                del obj[key]
+        select_remembered_weight_group(obj, other=True)
+    else:
+        if group and group.name not in deform_bone_names(obj):
+            state.other_group = group.name
+        del obj["_paint_other_groups"]
+        if "_skin_deform_source" in obj:
+            obj["_skin_source"] = obj["_skin_deform_source"]
+            del obj["_skin_deform_source"]
+            if not topology_error(obj):
+                update_preview(state, context)
+        else:
+            select_remembered_weight_group(obj, other=False)
+    activate_paint_tool(context, obj, "_skin_source" in obj)
+    obj.data.update()
+    obj.update_tag(refresh={'DATA'})
+
+
+class PAINT_OT_skin_toggle_other_groups(Operator):
+    bl_idname = "paint.skin_toggle_other_groups"
+    bl_label = "Paint Non-Bone Groups"
+    bl_description = "Paint non-bone vertex groups while keeping the current skinning source"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == 'MESH' and obj.is_editable and obj.data.is_editable and obj.mode != 'EDIT')
+
+    def execute(self, context):
+        obj = context.active_object
+        set_other_group_paint(context, obj, "_paint_other_groups" not in obj)
+        return {'FINISHED'}
+
+
 class PAINT_OT_skin_source(Operator):
     bl_idname = "paint.skin_source"
     bl_label = "Weight Paint Source"
@@ -474,35 +540,22 @@ class PAINT_OT_skin_source(Operator):
     def switch_source(self, context, *, offer_recovery):
         obj = context.active_object
         state = obj.skin_layers
-        was_other = "_paint_other_groups" in obj
+        if self.other_groups:
+            if not obj.data.is_editable:
+                return {'CANCELLED'}
+            set_other_group_paint(context, obj, True)
+            return {'FINISHED'}
+        if "_paint_other_groups" in obj:
+            self.report({'WARNING'}, "Turn off Non-Bone Groups before switching the skinning source")
+            return {'CANCELLED'}
         group = obj.vertex_groups.active
         if group and "_skin_source" not in obj:
-            if was_other:
-                state.other_group = group.name
-            else:
-                state.native_group = group.name
-        if self.other_groups or not self.layered:
-            if self.other_groups:
-                if not obj.data.is_editable:
-                    return {'CANCELLED'}
-                if "_skin_source" in obj:
-                    obj["_skin_deform_source"] = obj["_skin_source"]
-                obj["_paint_other_groups"] = True
+            state.native_group = group.name
+        if not self.layered:
             for key in ("_skin_source", "_skin_preview", "_skin_active_channel"):
                 if key in obj:
                     del obj[key]
-            bones = deform_bone_names(obj)
-            if self.other_groups or was_other or bones:
-                candidates = {g.name: g for g in obj.vertex_groups if (g.name not in bones) == self.other_groups}
-                preferred = state.other_group if self.other_groups else state.native_group
-                chosen = candidates.get(preferred) or next(iter(candidates.values()), None)
-                if chosen is None and self.other_groups:
-                    chosen = new_other_group(obj)
-                elif chosen is None and bones:
-                    chosen = obj.vertex_groups.new(name=next(b.name for r in weight_rigs(obj)
-                                                            for b in r.data.bones if b.use_deform))
-                if chosen:
-                    obj.vertex_groups.active_index = chosen.index
+            select_remembered_weight_group(obj, other=False)
         else:
             mod = rig_modifier(obj)
             if not mod or not obj.data.is_editable:
@@ -522,11 +575,7 @@ class PAINT_OT_skin_source(Operator):
             obj["_skin_source"] = obj.skin_layers.prefix
             ensure_paint_influence(obj, channels(obj))
             composite(obj)
-        if not self.other_groups:
-            for key in ("_paint_other_groups", "_skin_deform_source"):
-                if key in obj:
-                    del obj[key]
-        activate_paint_tool(context, obj, self.layered and not self.other_groups)
+        activate_paint_tool(context, obj, self.layered)
         obj.data.update()
         obj.update_tag(refresh={'DATA'})
         return {'FINISHED'}
@@ -1576,7 +1625,7 @@ class PAINT_OT_skin_layer_stroke(Operator):
 
 
 classes = (
-    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_add_other_group, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
+    SkinWeightLayer, SkinWeightSettings, PAINT_OT_skin_preview_preset, PAINT_OT_skin_source, PAINT_OT_skin_toggle_other_groups, PAINT_OT_add_other_group, PAINT_OT_skin_layer_edit, PAINT_OT_skin_layer_drop,
     PAINT_OT_skin_influence, PAINT_OT_skin_bake, PAINT_OT_native_weight_mask_toggle, PAINT_OT_weight_brush_scale_size, PAINT_OT_skin_flood,
     PAINT_OT_skin_weight_edge, PAINT_OT_skin_box_fill, PAINT_OT_skin_layer_stroke,
 )

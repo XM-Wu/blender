@@ -499,6 +499,53 @@ class GRAPH_MT_key_snap(Menu):
         layout.operator("graph.snap_cursor_value", text="Cursor Value to Selection")
 
 
+class GRAPH_PT_animation_toolkit(Panel):
+    bl_space_type = 'GRAPH_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = "Animation"
+    bl_label = "Animation Toolkit"
+
+    @classmethod
+    def poll(cls, context):
+        return context.space_data.mode == 'FCURVES'
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Tweener")
+        row = layout.row(align=True)
+        row.operator_context = 'EXEC_REGION_WIN'
+        for label, factor in (("25%", -0.5), ("50%", 0.0), ("75%", 0.5)):
+            row.operator("graph.breakdown", text=label).factor = factor
+        layout.operator_context = 'INVOKE_REGION_WIN'
+        layout.operator("graph.breakdown", text="Adjust Tween")
+
+        layout.separator()
+        layout.label(text="Blend to Neighbors")
+        row = layout.row(align=True)
+        row.operator_context = 'EXEC_REGION_WIN'
+        for label, factor in (("Half to Left", -0.5), ("Half to Right", 0.5)):
+            row.operator("graph.blend_to_neighbor", text=label).factor = factor
+        layout.operator("graph.blend_to_neighbor", text="Adjust Blend")
+
+        layout.separator()
+        layout.label(text="Pull / Push")
+        row = layout.row(align=True)
+        row.operator_context = 'EXEC_REGION_WIN'
+        for label, factor in (("Soften", 0.5), ("Exaggerate", 1.5)):
+            row.operator("graph.push_pull", text=label).factor = factor
+        layout.operator("graph.push_pull", text="Adjust Strength")
+
+        layout.separator()
+        layout.label(text="Nudge Keys")
+        row = layout.row(align=True)
+        row.operator_context = 'EXEC_REGION_WIN'
+        for label, frames in (("-1 Frame", -1), ("+1 Frame", 1)):
+            op = row.operator("transform.translate", text=label)
+            op.value = (frames, 0, 0)
+            op.use_proportional_edit = False
+            op.snap = False
+
+
 class GRAPH_MT_view_pie(Menu):
     bl_label = "View"
 
@@ -594,6 +641,7 @@ classes = (
     GRAPH_HT_header,
     GRAPH_HT_playback_controls,
     GRAPH_PT_proportional_edit,
+    GRAPH_PT_animation_toolkit,
     GRAPH_MT_editor_menus,
     GRAPH_MT_view,
     GRAPH_MT_select,

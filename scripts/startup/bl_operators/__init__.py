@@ -44,6 +44,8 @@ _modules = [
     "paint_brush_popup",
     "sequencer",
     "spreadsheet",
+    "toolkit_character",
+    "toolkit_curves",
     "userpref",
     "uv_tools",
     "uv_tools_texel_pack",

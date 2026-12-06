@@ -89,9 +89,9 @@ class LateralLinks:
         return [(positions[a][i], positions[b][j]) for a, i, b, j in self.edge_list]
 
 
-def networks(cfg, chains, depths, bones):
+def networks(cfg, chains, depths, bones, settings=None):
     groups = {}
-    for i, chain in enumerate(cfg.chains):
+    for i, chain in enumerate(cfg.chains if settings is None else settings):
         group = cfg.groups.get(chain.group_id) if chain.group_id else None
         if group and group.lateral_mode != 'NONE':
             groups.setdefault((group.name, depths[i]), []).append(i)

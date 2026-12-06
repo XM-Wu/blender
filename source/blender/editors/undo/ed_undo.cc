@@ -737,7 +737,10 @@ static wmOperatorStatus ed_undo_push_exec(bContext *C, wmOperator *op)
   }
   char str[BKE_UNDO_STR_MAX];
   RNA_string_get(op->ptr, "message", str);
-  ED_undo_push(C, str);
+  const UndoEncodeHints hints = RNA_boolean_get(op->ptr, "use_id_changes") ?
+                                    undo_encode_hints_from_context(C, str) :
+                                    UndoEncodeHints::None;
+  ED_undo_push(C, str, hints);
   return OPERATOR_FINISHED;
 }
 
@@ -835,6 +838,8 @@ void ED_OT_undo_push(wmOperatorType *ot)
                  BKE_UNDO_STR_MAX,
                  "Undo Message",
                  "");
+  RNA_def_boolean(ot->srna, "use_id_changes", false, "Include ID Changes",
+                  "Include edited data-blocks outside the current mode, as an undoable operator does");
 }
 
 static bool ed_redo_poll(bContext *C)

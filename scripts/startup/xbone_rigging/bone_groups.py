@@ -11,13 +11,48 @@ BASE = "Skeleton"
 GUIDE_BASE = "Base Skeleton"
 CONTROL_GATE = "xbone_hidden_group_controls"
 CONTROL_COLLECTIONS = ("FK", "IK", "Biped Display", "Additional FK")
+BONES_WERE_VISIBLE = "xbone_visible_before_hide_bones"
+
+
+def skeleton_collections(arm):
+    return [c for c in arm.collections_all if c.name == BASE or c.get(GROUP)]
+
+
+def group_visible(collection):
+    # Group eyes also govern their controls, independently of the global skeleton switch.
+    return collection.get(BONES_WERE_VISIBLE, collection.is_visible)
+
+
+def set_group_visible(collection, visible):
+    if BONES_WERE_VISIBLE in collection:
+        collection[BONES_WERE_VISIBLE] = visible
+        collection.is_visible = False
+    else:
+        collection.is_visible = visible
+
+
+def toggle_skeleton(arm):
+    groups = skeleton_collections(arm)
+    if any(c.is_visible for c in groups):
+        for c in groups:
+            if BONES_WERE_VISIBLE not in c or c.is_visible:
+                c[BONES_WERE_VISIBLE] = c.is_visible
+            c.is_visible = False
+    elif any(BONES_WERE_VISIBLE in c for c in groups):
+        for c in groups:
+            if BONES_WERE_VISIBLE in c:
+                c.is_visible = c[BONES_WERE_VISIBLE]
+                del c[BONES_WERE_VISIBLE]
+    elif base := arm.collections_all.get(BASE):
+        # Older files and newly built rigs may start with the base skeleton hidden.
+        base.is_visible = True
 
 
 def sync_group_controls(rig):
     from . import biped_skeleton
     arm = rig.data
     bones = arm.edit_bones if arm.is_editmode else arm.bones
-    hidden = {c.name for c in arm.collections_all if c.get(GROUP) and not c.is_visible}
+    hidden = {c.name for c in arm.collections_all if c.get(GROUP) and not group_visible(c)}
     if arm.get("xbone_hide_base_controls"):
         hidden.add(BASE)
     guide = rig.get("rigging_guide")
@@ -88,11 +123,11 @@ class XBONE_OT_toggle_rig_group(Operator):
         if self.group == BASE:
             hide = not rig.data.get("xbone_hide_base_controls", False)
             if hide:
-                rig.data["xbone_base_bones_were_visible"] = collection.is_visible
-            collection.is_visible = False if hide else rig.data.get("xbone_base_bones_were_visible", True)
+                rig.data["xbone_base_bones_were_visible"] = group_visible(collection)
+            set_group_visible(collection, False if hide else rig.data.get("xbone_base_bones_were_visible", True))
             rig.data["xbone_hide_base_controls"] = hide
         else:
-            collection.is_visible = not collection.is_visible
+            set_group_visible(collection, not group_visible(collection))
         sync_group_controls(rig)
         return {'FINISHED'}
 
@@ -140,9 +175,13 @@ class XBONE_OT_new_bone_group(GroupOperator, Operator):
         if not name or name in {BASE, GUIDE_BASE, "FK", "IK", "Mechanism", "Biped Display", "Additional FK"} or arm.collections_all.get(name):
             self.report({'WARNING'}, "Choose an unused group name")
             return {'CANCELLED'}
-        arm.collections.new(name)[GROUP] = True
+        group = arm.collections.new(name)
+        group[GROUP] = True
         if context.object.get("rigging_role") == "GUIDE":
             guide_base(context.object)
+        elif any(BONES_WERE_VISIBLE in c for c in skeleton_collections(arm)):
+            group[BONES_WERE_VISIBLE] = True
+            group.is_visible = False
         return {'FINISHED'}
 
 
@@ -212,7 +251,7 @@ def draw(body, obj):
     for name in [base_name, *groups]:
         group = obj.data.collections_all.get(name)
         row = body.row(align=True)
-        eye = 'HIDE_OFF' if not group or group.is_visible else 'HIDE_ON'
+        eye = 'HIDE_OFF' if not group or group_visible(group) else 'HIDE_ON'
         if not guide and name == BASE:
             eye = 'HIDE_ON' if obj.data.get("xbone_hide_base_controls") else 'HIDE_OFF'
         if guide and name == base_name:
@@ -239,6 +278,11 @@ def copy_rig_groups(old_arm, new_arm):
         group = new_arm.collections_all.get(old.name) or new_arm.collections.new(old.name)
         group[GROUP] = True
         group.is_visible = old.is_visible
+    if any(BONES_WERE_VISIBLE in c for c in skeleton_collections(old_arm)):
+        for group in skeleton_collections(new_arm):
+            old = old_arm.collections_all.get(group.name)
+            group[BONES_WERE_VISIBLE] = group_visible(old) if old else group.is_visible
+            group.is_visible = False
     for previous in old_arm.bones:
         if "xbone_rig_group_override" in previous:
             bone = new_arm.bones.get(previous.name)

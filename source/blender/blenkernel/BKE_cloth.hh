@@ -58,6 +58,17 @@ struct ClothSolverResult {
   float max_error, min_error, avg_error;
 };
 
+struct ClothCapsule {
+  float3 a, b;
+  float ra, rb;
+  uint64_t key;
+};
+
+struct ClothCapsuleMotion {
+  Vector<ClothCapsule> previous, current;
+  float frame = -FLT_MAX;
+};
+
 /**
  * This structure describes a cloth object against which the
  * simulation can run.
@@ -86,6 +97,7 @@ struct Cloth {
   float average_acceleration[3];   /* Moving average of overall acceleration. */
   const int2 *edges;               /* Used for hair collisions. */
   Set<OrderedEdge> sew_edge_graph; /* Sewing edges. */
+  ClothCapsuleMotion capsule_motion;
 };
 
 /**
@@ -225,6 +237,10 @@ int cloth_bvh_collision(
 void cloth_free_modifier_extern(ClothModifierData *clmd);
 /** Frees all. */
 void cloth_free_modifier(ClothModifierData *clmd);
+void cloth_preview_request(ClothModifierData *clmd, int steps);
+void cloth_preview_free(void *runtime);
+float cloth_preview_time(const ClothModifierData *clmd, float scene_time);
+const Cloth *cloth_display_state(const ClothModifierData *clmd);
 void clothModifier_do(ClothModifierData *clmd,
                       Depsgraph *depsgraph,
                       Scene *scene,

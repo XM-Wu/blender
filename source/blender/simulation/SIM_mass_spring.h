@@ -18,6 +18,8 @@ struct EffectorCache;
 struct Implicit_Data;
 struct Object;
 
+enum ClothSolverMethod { CLOTH_SOLVER_IMPLICIT = 0, CLOTH_SOLVER_XPBD = 1 };
+
 enum eMassSpringSolverStatus {
   SIM_SOLVER_SUCCESS = (1 << 0),
   SIM_SOLVER_NUMERICAL_ISSUE = (1 << 1),

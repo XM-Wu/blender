@@ -19,9 +19,13 @@ from bpy.app.translations import (
 )
 
 
-def _selected_bones_dfs(context):
+def _hierarchy_rename_requests(context, base_name, side):
+    import re
     from collections import defaultdict
 
+    prefix = base_name.strip() + "_"
+    suffix = {'NONE': "", 'LEFT': "_L", 'RIGHT': "_R"}[side]
+    series = re.compile(re.escape(prefix) + r"([0-9]{3,})" + suffix)
     edit = context.mode == 'EDIT_ARMATURE'
     selected = defaultdict(set)
     if edit:
@@ -33,17 +37,23 @@ def _selected_bones_dfs(context):
         for pb in context.selected_pose_bones or ():
             selected[pb.id_data.data].add(pb.name)
 
+    last_number = 0
+    ordered = []
     for arm in sorted(selected, key=lambda arm: (arm != context.active_object.data, arm.name_full)):
         children = defaultdict(list)
         bones = arm.edit_bones if edit else arm.bones
         for bone in bones:
             children[bone.parent.name if bone.parent else None].append(bone)
+            # Selected names can be reused, including when renumbering a whole chain.
+            if bone.name not in selected[arm] and (match := series.fullmatch(bone.name)):
+                last_number = max(last_number, int(match[1]))
         pending = list(reversed(children[None]))
         while pending:
             bone = pending.pop()
             if bone.name in selected[arm]:
-                yield arm, bone
+                ordered.append(bone)
             pending.extend(reversed(children.get(bone.name, ())))
+    return [(bone, f"{prefix}{number:03d}{suffix}") for number, bone in enumerate(ordered, last_number + 1)]
 
 
 def _fit_bone_name(name, byte_limit=63):
@@ -187,7 +197,8 @@ def batch_rename_bones(requests, *, auto_number):
 class ARMATURE_OT_batch_rename_hierarchy(Operator):
     bl_idname = "armature.batch_rename_hierarchy"
     bl_label = "Batch Rename Bones"
-    bl_description = "Number selected bones in depth-first hierarchy order, parents before children"
+    bl_description = ("Number selected bones parent-first, continuing after unselected bones "
+                      "with the same base name and side")
     bl_options = {'REGISTER', 'UNDO'}
 
     base_name: StringProperty(name="Base Name", default="Bone")
@@ -201,10 +212,6 @@ class ARMATURE_OT_batch_rename_hierarchy(Operator):
             return bool(context.selected_bones)
         return context.mode == 'POSE' and bool(context.selected_pose_bones)
 
-    def bone_name(self, number):
-        suffix = {'NONE': "", 'LEFT': "_L", 'RIGHT': "_R"}[self.side]
-        return f"{self.base_name.strip()}_{number:03d}{suffix}"
-
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, confirm_text="Rename")
 
@@ -213,13 +220,16 @@ class ARMATURE_OT_batch_rename_hierarchy(Operator):
         layout.prop(self, "base_name")
         layout.row(align=True).prop(self, "side", expand=True)
         if self.base_name.strip():
-            layout.label(text=self.bone_name(1), icon='BONE_DATA')
+            requests = _hierarchy_rename_requests(context, self.base_name, self.side)
+            if requests:
+                preview = requests[0][1] if len(requests) == 1 else f"{requests[0][1]} → {requests[-1][1]}"
+                layout.label(text=preview, translate=False, icon='BONE_DATA')
 
     def execute(self, context):
         if not self.base_name.strip():
             self.report({'ERROR'}, "Enter a base name")
             return {'CANCELLED'}
-        requests = ((bone, self.bone_name(i)) for i, (_, bone) in enumerate(_selected_bones_dfs(context), 1))
+        requests = _hierarchy_rename_requests(context, self.base_name, self.side)
         try:
             count = batch_rename_bones(requests, auto_number=False)
         except (ValueError, RuntimeError, TypeError) as exc:

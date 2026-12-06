@@ -265,6 +265,9 @@ def build(context, guide):
         for name, frame in widget_frames.items():
             p = rig.pose.bones[name]
             p.custom_shape.data.transform(p.bone.matrix_local.inverted_safe() @ frame)
+        if guide.get("xbiped"):
+            from . import skin_axes
+            skin_axes.orient(context, rig)
     guide.hide_set(True)
     from . import bone_groups
     for collection in guide.data.collections_all:

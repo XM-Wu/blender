@@ -1403,6 +1403,11 @@ void SIM_mass_spring_force_gravity(Implicit_Data *data, int index, float mass, c
   add_v3_v3(data->F[index], f);
 }
 
+void SIM_mass_spring_get_force(Implicit_Data *data, int vertex, float force[3])
+{
+  root_to_world_v3(data, vertex, force, data->F[vertex]);
+}
+
 void SIM_mass_spring_force_drag(Implicit_Data *data, float drag)
 {
   int i, numverts = data->M[0].vcount;

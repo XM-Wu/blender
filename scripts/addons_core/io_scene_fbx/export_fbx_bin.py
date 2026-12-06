@@ -1809,6 +1809,19 @@ def fbx_data_video_elements(root, vid, scene_data):
         fbx_data_element_custom_properties(props, vid)
 
 
+def fbx_vertex_group_weights(ob, me, clusters):
+    groups = {vg.index: vg.name for bone in clusters if (vg := ob.vertex_groups.get(bone.bdata.name))}
+    weights = {name: ([], []) for name in groups.values()}
+    for vertex in me.vertices:
+        for membership in vertex.groups:
+            name = groups.get(membership.group)
+            if name is not None and membership.weight:
+                indices, values = weights[name]
+                indices.append(vertex.index)
+                values.append(membership.weight)
+    return weights
+
+
 def fbx_data_armature_elements(root, arm_obj, scene_data):
     """
     Write:
@@ -1865,24 +1878,19 @@ def fbx_data_armature_elements(root, arm_obj, scene_data):
             elem_data_single_int32(fbx_skin, b"Version", FBX_DEFORMER_SKIN_VERSION)
             elem_data_single_float64(fbx_skin, b"Link_DeformAcuracy", 50.0)  # Only vague idea what it is...
 
-            # Pre-process vertex weights so that the vertices only need to be iterated once.
             ob = ob_obj.bdata
-            bo_vg_idx = {bo_obj.bdata.name: ob.vertex_groups[bo_obj.bdata.name].index
-                         for bo_obj in clusters.keys() if bo_obj.bdata.name in ob.vertex_groups}
-            valid_idxs = set(bo_vg_idx.values())
-            vgroups = {vg.index: {} for vg in ob.vertex_groups}
-            for idx, v in enumerate(me.vertices):
-                for vg in v.groups:
-                    if (w := vg.weight) and (vg_idx := vg.group) in valid_idxs:
-                        vgroups[vg_idx][idx] = w
+            weights_by_bone = scene_data.settings.skin_weights.get(ob)
+            if callable(weights_by_bone):
+                weights_by_bone = weights_by_bone(me)
+            if weights_by_bone is None:
+                weights_by_bone = fbx_vertex_group_weights(ob, me, clusters)
 
             for bo_obj, clstr_key in clusters.items():
                 bo = bo_obj.bdata
                 # Find which vertices are affected by this bone/vgroup pair, and matching weights.
                 # Note we still write a cluster for bones not affecting the mesh, to get 'rest pose' data
                 # (the TransformBlah matrices).
-                vg_idx = bo_vg_idx.get(bo.name, None)
-                indices, weights = ((), ()) if vg_idx is None or not vgroups[vg_idx] else zip(*vgroups[vg_idx].items())
+                indices, weights = weights_by_bone.get(bo.name, ((), ()))
 
                 # Create the cluster.
                 fbx_clstr = elem_data_single_int64(root, b"Deformer", get_fbx_uuid_from_key(clstr_key))
@@ -1893,7 +1901,7 @@ def fbx_data_armature_elements(root, arm_obj, scene_data):
                 # No idea what that user data might be...
                 fbx_userdata = elem_data_single_string(fbx_clstr, b"UserData", b"")
                 fbx_userdata.add_string(b"")
-                if indices:
+                if len(indices):
                     elem_data_single_int32_array(fbx_clstr, b"Indexes", indices)
                     elem_data_single_float64_array(fbx_clstr, b"Weights", weights)
                 # Transform, TransformLink and TransformAssociateModel matrices...
@@ -2695,6 +2703,9 @@ def fbx_data_from_scene(scene, depsgraph, settings):
         #    converted to a mesh.
         # If multiple cases apply to an Object, then only the last applicable case is relevant.
         do_copy = any(ms.link == 'OBJECT' for ms in ob.material_slots) or settings.use_triangles
+        # Linked meshes can have different object-level skin stacks and bind transforms.
+        if ob in settings.skin_weights and ob.data.users > 1:
+            do_copy = True
         do_convert = ob.type in BLENDER_OTHER_OBJECT_TYPES
         do_evaluate = do_convert and settings.use_mesh_modifiers
 
@@ -2722,7 +2733,7 @@ def fbx_data_from_scene(scene, depsgraph, settings):
                         if armature.pose_position != 'REST':
                             backup_pose_positions.append((armature, armature.pose_position))
                             armature.pose_position = 'REST'
-                elif mod.show_render or mod.show_viewport:
+                elif mod.show_viewport or (mod.show_render and ob not in settings.skin_weights):
                     # If exporting with subsurf collect the last Catmull-Clark subsurf modifier
                     # and disable it. We can use the original data as long as this is the first
                     # found applicable subsurf modifier.
@@ -3528,6 +3539,7 @@ def save_single(operator, scene, depsgraph, filepath="",
                 armature_nodetype='NULL',
                 colors_type='SRGB',
                 prioritize_active_color=False,
+                skin_weights=None,
                 **kwargs
                 ):
 
@@ -3594,7 +3606,7 @@ def save_single(operator, scene, depsgraph, filepath="",
         add_leaf_bones, bone_correction_matrix, bone_correction_matrix_inv,
         bake_anim, bake_anim_use_all_bones, bake_anim_use_nla_strips, bake_anim_use_all_actions,
         bake_anim_step, bake_anim_simplify_factor, bake_anim_force_startend_keying,
-        False, media_settings, use_custom_props, colors_type, prioritize_active_color
+        False, media_settings, use_custom_props, colors_type, prioritize_active_color, skin_weights or {}
     )
 
     import bpy_extras.io_utils

@@ -39,6 +39,7 @@ namespace ed::transform {
 #define GIZMO_AXIS_LINE_WIDTH 2.0f
 
 void gizmo_prepare_mat(const bContext *C, RegionView3D *rv3d, const TransformBounds *tbounds);
+bool xbone_collider_frame(const bContext *C, int transform_flags, float frame[4][4]);
 void gizmo_xform_message_subscribe(wmGizmoGroup *gzgroup,
                                    wmMsgBus *mbus,
                                    Scene *scene,

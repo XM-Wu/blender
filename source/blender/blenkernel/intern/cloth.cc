@@ -23,11 +23,13 @@
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_rand_c.hh"
+#include "BLI_string.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
 #include "BKE_bvhutils.hh"
+#include "BKE_attribute.hh"
 #include "BKE_cloth.hh"
 #include "BKE_customdata.hh"
 #include "BKE_effect.h"
@@ -319,6 +321,90 @@ static int do_step_cloth(
   return ret;
 }
 
+struct ClothPreviewRuntime {
+  Cloth *cloth = nullptr;
+  ClothSolverResult *result = nullptr;
+  int tick = 0;
+  int pending_steps = 0;
+  float average_spring_length = 0;
+};
+
+void cloth_preview_free(void *data)
+{
+  if (auto *runtime = static_cast<ClothPreviewRuntime *>(data)) {
+    ClothModifierData tmp;
+    tmp.clothObject = runtime->cloth;
+    cloth_free_modifier(&tmp);
+    MEM_SAFE_DELETE(runtime->result);
+    MEM_delete(runtime);
+  }
+}
+
+void cloth_preview_request(ClothModifierData *clmd, int steps)
+{
+  if (steps < 0) {
+    cloth_preview_free(clmd->modifier.runtime);
+    clmd->modifier.runtime = nullptr;
+    return;
+  }
+  if (!clmd->modifier.runtime) {
+    clmd->modifier.runtime = MEM_new<ClothPreviewRuntime>(__func__);
+  }
+  auto &runtime = *static_cast<ClothPreviewRuntime *>(clmd->modifier.runtime);
+  runtime.pending_steps = std::min(4, runtime.pending_steps + steps);
+}
+
+float cloth_preview_time(const ClothModifierData *clmd, float scene_time)
+{
+  const auto *runtime = static_cast<const ClothPreviewRuntime *>(clmd->modifier.runtime);
+  return runtime ? float(runtime->tick) : scene_time;
+}
+
+const Cloth *cloth_display_state(const ClothModifierData *clmd)
+{
+  auto *live = static_cast<const ClothPreviewRuntime *>(clmd->modifier.runtime);
+  return live ? live->cloth : clmd->clothObject;
+}
+
+static void cloth_preview_evaluate(ClothModifierData *clmd, Depsgraph *depsgraph,
+                                   Object *ob, const Mesh *mesh, float (*vertex_cos)[3])
+{
+  auto &runtime = *static_cast<ClothPreviewRuntime *>(clmd->modifier.runtime);
+  /* Previous timeline frames and their cache belong to the timeline solver. */
+  ClothModifierData preview;
+  ClothSimSettings *settings = MEM_dupalloc(clmd->sim_parms);
+  PointCache private_cache{};
+  preview.modifier.type = eModifierType_Cloth;
+  preview.modifier.persistent_uid = clmd->modifier.persistent_uid;
+  STRNCPY(preview.modifier.name, clmd->modifier.name);
+  preview.modifier.runtime = &runtime;
+  preview.sim_parms = settings;
+  preview.coll_parms = clmd->coll_parms;
+  preview.point_cache = &private_cache;
+  preview.clothObject = runtime.cloth;
+  preview.solver_result = runtime.result;
+  settings->avg_spring_len = runtime.average_spring_length;
+  if (preview.clothObject && (preview.clothObject->mvert_num != mesh->verts_num ||
+                             preview.clothObject->old_solver_type != settings->solver_type)) {
+    cloth_free_modifier(&preview);
+  }
+  settings->timescale = settings->time_scale;
+  if (do_init_cloth(ob, &preview, mesh, runtime.tick)) {
+    settings->dt = 1.0f / std::max(1, int(settings->stepsPerFrame));
+    preview.clothObject->edges = mesh->edges().data();
+    for (int i = 0; i < runtime.pending_steps; i++) {
+      do_step_cloth(depsgraph, ob, &preview, mesh, ++runtime.tick);
+    }
+    cloth_to_object(ob, &preview, vertex_cos);
+  }
+  MEM_SAFE_DELETE(preview.modifier.error);
+  runtime.average_spring_length = settings->avg_spring_len;
+  MEM_delete(settings);
+  runtime.cloth = preview.clothObject;
+  runtime.result = preview.solver_result;
+  runtime.pending_steps = 0;
+}
+
 /**
  * Main Simulation Function
  *
@@ -340,12 +426,19 @@ void clothModifier_do(ClothModifierData *clmd,
   framenr = DEG_get_ctime(depsgraph);
   cache = clmd->point_cache;
 
+  if (clmd->modifier.runtime && DEG_get_mode(depsgraph) == DAG_EVAL_VIEWPORT &&
+      !(cache->flag & (PTCACHE_BAKED | PTCACHE_BAKING))) {
+    cloth_preview_evaluate(clmd, depsgraph, ob, mesh, vertexCos);
+    return;
+  }
+
   BKE_ptcache_id_from_cloth(&pid, ob, clmd);
   BKE_ptcache_id_time(&pid, scene, framenr, &startframe, &endframe, &timescale);
   clmd->sim_parms->timescale = timescale * clmd->sim_parms->time_scale;
 
   if (clmd->sim_parms->reset ||
-      (clmd->clothObject && mesh->verts_num != clmd->clothObject->mvert_num))
+      (clmd->clothObject && (mesh->verts_num != clmd->clothObject->mvert_num ||
+                             clmd->sim_parms->solver_type != clmd->clothObject->old_solver_type)))
   {
     clmd->sim_parms->reset = 0;
     cache->flag |= PTCACHE_OUTDATED;
@@ -622,6 +715,7 @@ static void cloth_apply_vgroup(ClothModifierData *clmd, const Mesh *mesh)
   ClothVertex *verts = clmd->clothObject->verts;
 
   const Span<MDeformVert> dverts = mesh->deform_verts();
+  const auto pins = mesh->attributes().lookup<float>(".proxy_cloth_pin", bke::AttrDomain::Point);
 
   if (cloth_uses_vgroup(clmd)) {
     for (int i = 0; i < mvert_num; i++, verts++) {
@@ -641,6 +735,12 @@ static void cloth_apply_vgroup(ClothModifierData *clmd, const Mesh *mesh)
       verts->flags &= ~(CLOTH_VERT_FLAG_PINNED | CLOTH_VERT_FLAG_NOSELFCOLL |
                         CLOTH_VERT_FLAG_NOOBJCOLL);
 
+      if (pins) {
+        verts->goal = pow4f(pins.varray[i]);
+        if (verts->goal >= SOFTGOALSNAP) {
+          verts->flags |= CLOTH_VERT_FLAG_PINNED;
+        }
+      }
       if (!dverts.is_empty()) {
         const MDeformVert *dvert = &dverts[i];
         for (int j = 0; j < dvert->totweight; j++) {
@@ -737,7 +837,7 @@ static bool cloth_from_object(
   /* Allocate a new cloth object. */
   clmd->clothObject = MEM_new<Cloth>(__func__);
   if (clmd->clothObject) {
-    clmd->clothObject->old_solver_type = 255;
+    clmd->clothObject->old_solver_type = clmd->sim_parms->solver_type;
   }
   else {
     BKE_modifier_set_error(ob, &(clmd->modifier), "Out of memory on allocating cloth object");

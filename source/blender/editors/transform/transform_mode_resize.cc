@@ -298,7 +298,7 @@ static void initResize(TransInfo *t, wmOperator *op)
     t->flag |= T_CLAMP_SCALE_NONNEGATIVE;
   }
 
-  float mouse_dir_constraint[3];
+  float mouse_dir_constraint[3] = {};
   if (op) {
     PropertyRNA *prop = RNA_struct_find_property(op->ptr, "mouse_dir_constraint");
     if (prop) {

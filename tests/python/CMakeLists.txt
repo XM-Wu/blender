@@ -861,6 +861,10 @@ if(WITH_IK_SOLVER AND WITH_IO_FBX)
     --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_rigging_editor.py
   )
   add_blender_test(
+    bl_xbone_retarget
+    --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_retarget.py
+  )
+  add_blender_test(
     bl_xbone_mesh_bindings
     --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_mesh_bindings.py
   )
@@ -885,7 +889,7 @@ if(WITH_IK_SOLVER AND WITH_IO_FBX)
     --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_custom_attachment.py
   )
   set_tests_properties(
-    bl_xbone_rigging bl_xbone_selector bl_xbone_rigging_editor bl_xbone_guide_rig_switch bl_xbone_mesh_bindings bl_xbone_landmarks bl_xbone_xbiped bl_xbone_hand_grip bl_xbone_guide_chains bl_xbone_custom_attachment
+    bl_xbone_rigging bl_xbone_selector bl_xbone_rigging_editor bl_xbone_retarget bl_xbone_guide_rig_switch bl_xbone_mesh_bindings bl_xbone_landmarks bl_xbone_xbiped bl_xbone_hand_grip bl_xbone_guide_chains bl_xbone_custom_attachment
     PROPERTIES LABELS "xblender"
   )
 endif()
@@ -920,6 +924,10 @@ add_blender_test(
   bl_xbone_dynamics
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_dynamics.py
 )
+  add_blender_test(
+    bl_ssdr_bake
+    --python ${CMAKE_CURRENT_LIST_DIR}/bl_ssdr_bake.py
+  )
 add_blender_test(
   bl_pose_driver
   --disable-autoexec --python ${CMAKE_CURRENT_LIST_DIR}/bl_pose_driver.py
@@ -929,6 +937,11 @@ add_blender_test(
   bl_volumetric_gel
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_volumetric_gel.py
 )
+add_blender_test(
+  bl_proxy_cloth
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_proxy_cloth.py
+)
+set_tests_properties(bl_proxy_cloth PROPERTIES LABELS "xblender")
 add_blender_test(
   bl_volumetric_gel_region_kernels
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_volumetric_gel_region_kernels.py

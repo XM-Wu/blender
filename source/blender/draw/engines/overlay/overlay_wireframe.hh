@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "BKE_idprop.hh"
 #include "BKE_paint.hh"
 #include "DNA_volume_types.h"
 
@@ -32,6 +33,7 @@ namespace blender::draw::overlay {
 class Wireframe : Overlay {
  private:
   PassMain wireframe_ps_ = {"Wireframe"};
+  PassMain::Sub *proxy_wire_ps_ = nullptr;
   struct ColoringPass {
     PassMain::Sub *curves_ps_ = nullptr;
     PassMain::Sub *mesh_ps_ = nullptr;
@@ -82,23 +84,28 @@ class Wireframe : Overlay {
                      state.clipping_plane_count);
       res.select_bind(pass);
 
-      auto shader_pass =
-          [&](gpu::Shader *shader, const char *name, bool use_coloring, float wire_threshold) {
-            auto &sub = pass.sub(name);
-            if (res.shaders->wireframe_mesh.get() == shader) {
-              sub.specialize_constant(shader, "use_custom_depth_bias", do_smooth_lines);
-            }
-            sub.shader_set(shader);
-            sub.bind_texture("depth_tx", depth_tex);
-            sub.push_constant("wire_opacity", state.overlay.wireframe_opacity);
-            sub.push_constant("is_transform", is_transform);
-            sub.push_constant("color_type", state.v3d->shading.wire_color_type);
-            sub.push_constant("use_coloring", use_coloring);
-            sub.push_constant("wire_step_param", wire_threshold);
-            sub.push_constant("ndc_offset_factor", &state.ndc_offset_factor);
-            sub.push_constant("is_hair", false);
-            return &sub;
-          };
+      auto shader_pass = [&](gpu::Shader *shader,
+                             const char *name,
+                             bool use_coloring,
+                             float wire_threshold,
+                             bool use_object_color = false) {
+        auto &sub = pass.sub(name);
+        if (res.shaders->wireframe_mesh.get() == shader) {
+          sub.specialize_constant(shader, "use_custom_depth_bias", do_smooth_lines);
+        }
+        sub.shader_set(shader);
+        sub.bind_texture("depth_tx", depth_tex);
+        sub.push_constant("wire_opacity", state.overlay.wireframe_opacity);
+        sub.push_constant("is_transform", is_transform);
+        sub.push_constant("color_type",
+                          use_object_color ? int(V3D_SHADING_OBJECT_COLOR) :
+                                             int(state.v3d->shading.wire_color_type));
+        sub.push_constant("use_coloring", use_coloring);
+        sub.push_constant("wire_step_param", wire_threshold);
+        sub.push_constant("ndc_offset_factor", &state.ndc_offset_factor);
+        sub.push_constant("is_hair", false);
+        return &sub;
+      };
 
       auto coloring_pass = [&](ColoringPass &ps, bool use_color) {
         overlay::ShaderModule &sh = *res.shaders;
@@ -113,6 +120,8 @@ class Wireframe : Overlay {
 
       coloring_pass(non_colored, false);
       coloring_pass(colored, true);
+      proxy_wire_ps_ = shader_pass(
+          res.shaders->wireframe_mesh.get(), "Cloth Proxy", false, 1.0f, true);
     }
   }
 
@@ -193,8 +202,15 @@ class Wireframe : Overlay {
              * Otherwise the wireframe will conflict with the edit cage drawing and produce
              * unpleasant aliasing. */
             gpu::Batch *geom = DRW_cache_mesh_face_wireframe_get(ob_ref.object);
-            (all_edges ? coloring.mesh_all_edges_ps_ : coloring.mesh_ps_)
-                ->draw(geom, manager.unique_handle(ob_ref), res.select_id(ob_ref).get());
+            auto *pass = all_edges ? coloring.mesh_all_edges_ps_ : coloring.mesh_ps_;
+            if (ob_ref.object->dt == OB_WIRE) {
+              const IDProperty *tag = IDP_GetPropertyFromGroup_null(ob_ref.object->id.properties,
+                                                                    "_xblender_proxy_cloth");
+              if (tag && tag->type == IDP_STRING && STREQ(IDP_string_get(tag), "proxy")) {
+                pass = proxy_wire_ps_;
+              }
+            }
+            pass->draw(geom, manager.unique_handle(ob_ref), res.select_id(ob_ref).get());
           }
         }
 

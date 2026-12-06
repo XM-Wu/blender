@@ -35,20 +35,54 @@ def mirror_geometry(mesh):
     pairs = np.full(n, -1, dtype=np.int32)
     if not n:
         return positions[:, 0], pairs
-    tree = KDTree(n)
-    for i, p in enumerate(positions):
+    # Search distinct positions first. Coincident vertices on separate hair cards must
+    # not compete for a single arbitrarily chosen KD-tree vertex.
+    coords, first, group, counts = np.unique(positions, axis=0, return_index=True,
+                                             return_inverse=True, return_counts=True)
+    group = group.reshape(-1)
+    tree = KDTree(len(coords))
+    for i, p in enumerate(coords):
         tree.insert(p, i)
     tree.balance()
     tol = max(1e-6, np.linalg.norm(np.ptp(positions, axis=0)) * 1e-4)
-    for i, (x, y, z) in enumerate(positions):
+    opposite = np.full(len(coords), -1, dtype=np.int32)
+    for i, (x, y, z) in enumerate(coords):
         if abs(x) <= tol * 0.5:
-            pairs[i] = i
+            opposite[i] = i
         else:
             _, j, d = tree.find((-x, y, z))
             if d <= tol:
-                pairs[i] = j
-    matched = np.flatnonzero(pairs >= 0)
-    pairs[matched[pairs[pairs[matched]] != matched]] = -1
+                opposite[i] = j
+    matched = np.flatnonzero(opposite >= 0)
+    opposite[matched[opposite[opposite[matched]] != matched]] = -1
+    targets = opposite[group]
+    seam = np.flatnonzero(targets == group)
+    pairs[seam] = seam
+    off_axis = np.flatnonzero((targets >= 0) & (targets != group))
+    single = (counts[group[off_axis]] == 1) & (counts[targets[off_axis]] == 1)
+    pairs[off_axis[single]] = first[targets[off_axis[single]]]
+
+    ambiguous = off_axis[~single]
+    if len(ambiguous):
+        # Reflected neighbor positions share a label, independent of vertex ordering.
+        labels = np.arange(len(coords))
+        valid = opposite >= 0
+        labels[valid] = np.minimum(labels[valid], opposite[valid])
+        neighbors = {i: [] for i in ambiguous}
+        for edge in mesh.edges:
+            a, b = edge.vertices
+            if a in neighbors:
+                neighbors[a].append(labels[group[b]])
+            if b in neighbors:
+                neighbors[b].append(labels[group[a]])
+        buckets = {}
+        for i, adjacent in neighbors.items():
+            key = (group[i], tuple(sorted(adjacent)))
+            buckets.setdefault(key, []).append(i)
+        for (g, signature), vertices in buckets.items():
+            candidates = buckets.get((opposite[g], signature), ())
+            if len(vertices) == len(candidates) == 1:
+                pairs[vertices[0]] = candidates[0]
     return positions[:, 0], pairs
 
 

@@ -16,9 +16,10 @@ from bpy.props import (
 )
 from bpy.types import Operator, PropertyGroup
 
+from .skin_layers_surface import BrushSurface, adjacency
 from .skin_layers_storage import (
     active_topology_error, channels, clear_topology_check, copy_marker, deform_bone_names, invalidate_mesh_topology,
-    layer_key, original_vertex_order, read_values, rig_modifier,
+    layer_key, read_values, rig_modifier,
     token, topology_error, unique_storage, weight_rigs, write_values,
 )
 
@@ -917,23 +918,6 @@ def paintable_vertices(mesh):
     return allowed
 
 
-def brush_surface_matches(obj, depsgraph):
-    surface = obj.evaluated_get(depsgraph).data
-    marker = surface.attributes.get(obj.skin_layers.prefix)
-    count = len(obj.data.vertices)
-    if len(surface.vertices) == count:
-        return original_vertex_order(marker, count)
-    # Subsurf retains the coarse vertices first. Only use that prefix when
-    # every source ID verifies; interpolated subdivision samples are never written.
-    mods = [m for m in obj.modifiers if m.show_viewport]
-    if (len(mods) < 2 or mods[0] != rig_modifier(obj) or any(m.type != 'SUBSURF' for m in mods[1:])
-            or marker is None or marker.domain != 'POINT' or marker.data_type != 'INT' or len(marker.data) < count):
-        return False
-    ids = np.empty(len(marker.data), dtype=np.int32)
-    marker.data.foreach_get("value", ids)
-    return np.array_equal(ids[:count], np.arange(1, count + 1, dtype=np.int32))
-
-
 class SkinBrush:
     def __init__(self, obj, *, stroke=False):
         self.obj = obj
@@ -1012,18 +996,14 @@ class SkinBrush:
         self.output = {}
         self.edge_offsets = None
         self.adjacent = None
+        self.surface = None
 
     def build_adjacency(self):
         if self.edge_offsets is not None:
             return
         edges = np.empty(len(self.mesh.edges) * 2, dtype=np.int32)
         self.mesh.edges.foreach_get("vertices", edges)
-        a, b = edges.reshape(-1, 2).T
-        origins = np.concatenate((a, b))
-        destinations = np.concatenate((b, a))
-        counts = np.bincount(origins, minlength=len(self.mesh.vertices))
-        self.edge_offsets = np.concatenate(([0], np.cumsum(counts)))
-        self.adjacent = destinations[np.argsort(origins, kind='stable')]
+        self.edge_offsets, self.adjacent = adjacency(edges.reshape(-1, 2), len(self.mesh.vertices))
 
     def neighbors(self, i):
         return self.adjacent[self.edge_offsets[i]:self.edge_offsets[i + 1]]
@@ -1127,41 +1107,6 @@ class SkinBrush:
                 self.mesh.attributes.remove(self.mesh.attributes[key])
         composite(self.obj)
 
-    def surface_vertices(self, evaluated, face, world, radius):
-        vertices = evaluated.data.vertices
-        matrix = evaluated.matrix_world
-        queue = list(self.mesh.polygons[face].vertices)
-        # Walk along the hit surface. Disconnected or overlapping shells stay independent.
-        self.build_adjacency()
-        visited = set()
-        picked, distances = [], []
-        while queue:
-            i = int(queue.pop())
-            if i in visited:
-                continue
-            visited.add(i)
-            if not self.allowed[i]:
-                continue
-            distance = (matrix @ vertices[i].co - world).length
-            if distance >= radius:
-                continue
-            picked.append(i)
-            distances.append(distance)
-            queue.extend(self.neighbors(i))
-        return np.asarray(picked, dtype=np.intp), np.asarray(distances)
-
-    def volume_vertices(self, evaluated, location, radius):
-        # A dab can change the deformed mesh. Read current positions each time and
-        # measure world distances so a scaled object still has a spherical brush.
-        vertices = evaluated.data.vertices
-        coordinates = np.empty(len(vertices) * 3, dtype=np.float32)
-        vertices.foreach_get("co", coordinates)
-        coarse = coordinates.reshape(-1, 3)[:len(self.allowed)]
-        delta = (coarse - np.asarray(location)) @ np.asarray(evaluated.matrix_world.to_3x3()).T
-        squared = np.einsum('ij,ij->i', delta, delta)
-        picked = np.flatnonzero(self.allowed & (squared < radius * radius))
-        return picked, np.sqrt(squared[picked])
-
     def dab(self, context, event):
         from bpy_extras.view3d_utils import (
             region_2d_to_location_3d, region_2d_to_origin_3d, region_2d_to_vector_3d,
@@ -1173,29 +1118,22 @@ class SkinBrush:
         mouse = (event.mouse_region_x, event.mouse_region_y)
         origin = region_2d_to_origin_3d(region, view, mouse)
         direction = region_2d_to_vector_3d(region, view, mouse)
+        direct = not any(m.show_viewport and m.type != 'ARMATURE' for m in self.obj.modifiers)
+        if self.surface is None or self.surface.direct != direct:
+            self.surface = BrushSurface(self.obj, direct=direct)
         evaluated = self.obj.evaluated_get(context.evaluated_depsgraph_get())
         matrix = evaluated.matrix_world
         inv = matrix.inverted_safe()
         ray = inv @ origin, inv.to_3x3() @ direction
-        # Object.ray_cast reports the source face index, including on a subdivided surface.
-        hit, location, _, face = evaluated.ray_cast(*ray)
-        if not hit or not 0 <= face < len(self.mesh.polygons):
+        hit, location, _, face = evaluated.ray_cast(*ray, original_index=False)
+        if not hit:
             return False
         world = matrix @ location
         state = self.obj.skin_layers
         edge_world = region_2d_to_location_3d(region, view, (mouse[0] + state.radius, mouse[1]), world)
         radius = max((edge_world - world).length, 1e-10)
-        if state.brush_area == 'VOLUME':
-            picked, distances = self.volume_vertices(evaluated, location, radius)
-        else:
-            picked, distances = self.surface_vertices(evaluated, face, world, radius)
-            if not len(picked):
-                # On a coarse polygon a small brush can hit the surface without
-                # containing a vertex. Use its nearest corner, respecting paint masks.
-                corners = self.mesh.polygons[face].vertices
-                closest = min(corners, key=lambda i: (matrix @ evaluated.data.vertices[i].co - world).length_squared)
-                if self.allowed[closest]:
-                    picked, distances = np.array([closest]), np.zeros(1)
+        picked, distances = self.surface.sample(evaluated, face, location, radius, self.allowed,
+                                               state.brush_area == 'VOLUME')
         t = 1 - distances / radius
         falloff = t * t * (3 - 2 * t)
         mode = 'SMOOTH' if event.shift else state.brush
@@ -1420,8 +1358,6 @@ def box_fill(context, rect):
     if error := fill_target_error(obj):
         raise ValueError(error)
     layered = "_skin_source" in obj
-    if layered and not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
-        raise ValueError("Painting requires a viewport mesh with original vertex correspondence")
 
     face_mask = mesh.use_paint_mask
     vertex_mask = mesh.use_paint_mask_vertex
@@ -1590,9 +1526,6 @@ class PAINT_OT_skin_layer_stroke(Operator):
             return {'CANCELLED'}
         if (error := brush_error(obj)):
             self.report({'WARNING'}, error)
-            return {'CANCELLED'}
-        if not brush_surface_matches(obj, context.evaluated_depsgraph_get()):
-            self.report({'WARNING'}, "Painting requires a viewport mesh with original vertex correspondence")
             return {'CANCELLED'}
         unique_storage(obj)
         try:

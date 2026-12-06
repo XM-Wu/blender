@@ -282,6 +282,14 @@ static int rna_MeshVertex_index_get(PointerRNA *ptr)
   return index;
 }
 
+static int rna_MeshVertex_original_index_get(PointerRNA *ptr)
+{
+  const Mesh *mesh = rna_mesh(ptr);
+  const int *indices = static_cast<const int *>(
+      CustomData_get_layer(&mesh->vert_data, CD_ORIGINDEX));
+  return indices ? indices[rna_MeshVertex_index_get(ptr)] : -1;
+}
+
 static int rna_MeshEdge_index_get(PointerRNA *ptr)
 {
   const Mesh *mesh = rna_mesh(ptr);
@@ -2113,6 +2121,12 @@ static void rna_def_mvert(BlenderRNA *brna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_int_funcs(prop, "rna_MeshVertex_index_get", nullptr, nullptr);
   RNA_def_property_ui_text(prop, "Index", "Index of this vertex");
+
+  prop = RNA_def_property(srna, "original_index", PROP_INT, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_int_funcs(prop, "rna_MeshVertex_original_index_get", nullptr, nullptr);
+  RNA_def_property_ui_text(
+      prop, "Original Index", "Source vertex of an evaluated vertex, or -1 if unavailable");
 
   prop = RNA_def_property(srna, "undeformed_co", PROP_FLOAT, PROP_TRANSLATION);
   RNA_def_property_array(prop, 3);

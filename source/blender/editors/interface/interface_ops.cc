@@ -61,6 +61,7 @@
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
 #include "UI_tree_view.hh"
+#include "UI_xbone_dynamics_tree.hh"
 
 #include "interface_intern.hh"
 
@@ -3172,6 +3173,37 @@ static void UI_OT_view_item_focus(wmOperatorType *ot)
 
   ot->flag = OPTYPE_INTERNAL;
 }
+
+static void UI_OT_xbone_chain_focus(wmOperatorType *ot)
+{
+  ot->name = "Find Active Bone's Dynamics Chain";
+  ot->idname = "UI_OT_xbone_chain_focus";
+  ot->description = "Reveal the active bone's chain in the dynamics tree";
+  ot->exec = [](bContext *C, wmOperator *op) -> wmOperatorStatus {
+    ARegion *region = CTX_wm_region(C);
+    if (!region) {
+      return OPERATOR_PASS_THROUGH;
+    }
+    int xy[2];
+    region_to_window(region, RNA_int_get(op->ptr, "mouse_x"), RNA_int_get(op->ptr, "mouse_y"),
+                     &xy[0], &xy[1]);
+    if (!focus_xbone_chain_from_bone(C, region_view_find_at(region, xy, 0))) {
+      return OPERATOR_PASS_THROUGH;
+    }
+    ED_region_tag_redraw(region);
+    return OPERATOR_FINISHED;
+  };
+  ot->invoke = [](bContext *C, wmOperator *op, const wmEvent *event) -> wmOperatorStatus {
+    RNA_int_set(op->ptr, "mouse_x", event->mval[0]);
+    RNA_int_set(op->ptr, "mouse_y", event->mval[1]);
+    return op->type->exec(C, op);
+  };
+  for (const char *name : {"mouse_x", "mouse_y"}) {
+    PropertyRNA *prop = RNA_def_int(ot->srna, name, 0, INT_MIN, INT_MAX, name, "", 0, INT_MAX);
+    RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+  }
+  ot->flag = OPTYPE_INTERNAL;
+}
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -3389,6 +3421,7 @@ void operatortypes_ui()
   WM_operatortype_append(UI_OT_view_item_delete);
   WM_operatortype_append(UI_OT_view_item_navigate);
   WM_operatortype_append(UI_OT_view_item_focus);
+  WM_operatortype_append(UI_OT_xbone_chain_focus);
   WM_operatortype_append(UI_OT_view_item_page_scroll);
 
   WM_operatortype_append(UI_OT_override_add_button);

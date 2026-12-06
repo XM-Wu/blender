@@ -17,10 +17,8 @@
 
 #include "BKE_action.hh"
 #include "BKE_context.hh"
-#ifdef WITH_XR_OPENXR
-#  include "BKE_idprop.hh"
-#endif
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
@@ -53,6 +51,8 @@
 #include "view3d_workplane.hh" /* own include */
 
 #include "DNA_camera_types.h"
+#include "DNA_modifier_types.h"
+#include "DNA_node_types.h"
 
 namespace blender {
 
@@ -943,6 +943,33 @@ static bool view3d_localview_init(const Depsgraph *depsgraph,
         }
         else {
           base.local_view_bits &= ~local_view_bit;
+        }
+      }
+    }
+
+    /* A cloth wire is a display companion of the isolated garment. Include only its
+     * proxy, not the hidden skinning input, binding table or unrelated garments. */
+    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+      if (!(base.local_view_bits & local_view_bit)) {
+        continue;
+      }
+      for (const ModifierData &md : base.object->modifiers) {
+        if (md.type != eModifierType_Nodes) {
+          continue;
+        }
+        const auto *tree = reinterpret_cast<const NodesModifierData &>(md).node_group;
+        const IDProperty *props = tree ? tree->id.properties : nullptr;
+        const IDProperty *tag = IDP_GetPropertyFromGroup_null(props, "_xblender_proxy_cloth");
+        if (!tag || tag->type != IDP_STRING || !STREQ(IDP_string_get(tag), "bind")) {
+          continue;
+        }
+        const IDProperty *ref = IDP_GetPropertyFromGroup_null(props, "proxy");
+        if (ref && ref->type == IDP_ID && IDP_ID_get(ref) && GS(IDP_ID_get(ref)->name) == ID_OB) {
+          if (Base *proxy = BKE_view_layer_base_find(view_layer,
+                                                     id_cast<Object *>(IDP_ID_get(ref))))
+          {
+            proxy->local_view_bits |= local_view_bit;
+          }
         }
       }
     }

@@ -2,6 +2,7 @@
 """Real-time secondary motion preview for XBone joint chains."""
 
 import math
+import json
 import traceback
 import uuid
 from contextlib import contextmanager
@@ -14,13 +15,15 @@ from bpy.app.translations import pgettext_data as data_, pgettext_iface as iface
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Matrix, Quaternion, Vector
 
-from _xblender_live import PreviewClock, publish_sample, redraw_preview_controls
+from _xblender_live import PreviewClock, indented, publish_sample, redraw_preview_controls
 from _xblender_mesh_collision import SceneContacts
 import _xbone_collision as collision
 import _xbone_collision_view as collision_view
 import _xbone_native as native
 import _xbone_lateral as lateral
 import _xbone_position_follow as position_follow
+import _xbone_presets as presets
+import _xbone_timeline as timeline
 
 
 STEP = 1.0 / 60.0
@@ -43,6 +46,7 @@ PARAMETERS = (
     ('radius', "Bone Radius", ""),
 )
 PROFILE_TAG = "_xbone_depth_curves"
+SWING_AXES = {'X': ('Y', 'Z'), 'Y': ('X', 'Z'), 'Z': ('X', 'Y')}
 
 
 class XBD_JointOverride(bpy.types.PropertyGroup):
@@ -63,7 +67,34 @@ class XBD_TerminalJoint(bpy.types.PropertyGroup):
                          description="Include this joint and leave its outgoing links unsimulated by this chain")
 
 
+class XBD_ColliderLink(bpy.types.PropertyGroup):
+    """The collection key references an attached collider independently of its bone or list index."""
+    # Older custom sets could explicitly include a collider omitted by their parent group.
+    allow_local_assignment: BoolProperty(options={'HIDDEN'})
+
+
+def sync_collider_selection(item, context):
+    cfg = item.id_data.xbone_dynamics
+    if cfg.filter_colliders_by_selection:
+        indices = selected_collider_indices(cfg)
+        editor = collision_view.editing()
+        if (editor and editor.rig == item.id_data and not editor.traversing_history and
+                not any(cfg.colliders[i] == editor.collider for i in indices)):
+            collision_view.finish_editor()
+        if indices and cfg.collider_index not in indices:
+            cfg.collider_index = indices[0]
+    redraw_colliders(item, context)
+
+
+def initialize_root_swing(owner, _context):
+    if owner.root_swing_mode == 'DIRECTIONAL' and not owner.is_property_set("root_swing_angles"):
+        owner.root_swing_angles = (owner.root_angle,) * 4
+
+
 class _ChainParameters:
+    use_custom_colliders: BoolProperty(options={'HIDDEN'})  # Read old .blend assignments on load.
+    collider_links: CollectionProperty(type=XBD_ColliderLink)
+    excluded_colliders: CollectionProperty(type=XBD_ColliderLink)
     depth_curves: PointerProperty(type=bpy.types.NodeTree, options={'HIDDEN'})
     curve_parameter: EnumProperty(name="Parameter", items=PARAMETERS, options=set())
     use_custom_gravity: BoolProperty(name="Override Gravity", default=False)
@@ -73,6 +104,12 @@ class _ChainParameters:
                                   description="Resistance to changes in the angle between adjacent segments")
     damping: FloatProperty(name="Damping", default=5, min=0, max=60)
     root_angle: FloatProperty(name="Root Swing Limit", subtype='ANGLE', default=math.radians(65), min=0, max=math.pi)
+    root_swing_mode: EnumProperty(name="Root Swing Limit", items=(
+        ('UNIFORM', "Uniform Swing", "Use the same root swing angle in every direction"),
+        ('DIRECTIONAL', "Directional Swing", "Limit swing toward each side of the rig's primary axis")),
+        default='UNIFORM', update=initialize_root_swing)
+    root_swing_angles: FloatVectorProperty(name="Directional Swing Angles", size=4, unit='ROTATION',
+                                           min=0, max=math.pi, default=(math.radians(65),) * 4)
     tip_angle: FloatProperty(name="Tip Swing Limit", subtype='ANGLE', default=math.radians(85), min=0, max=math.pi)
     tip_stiffness: FloatProperty(name="Tip Stiffness Factor", default=0.4, min=0, max=2)
     radius: FloatProperty(name="Bone Radius", subtype='DISTANCE', default=0.025, min=0)
@@ -101,11 +138,60 @@ CHAIN_FIELDS = (
 
 
 def redraw_colliders(_self, _context):
+    if collision.CLOTH_CAPSULE in _self.id_data:
+        from _xcloth_capsule import sync_shape
+        sync_shape(_self.id_data)
     if not bpy.app.background:
         redraw_preview_controls()
 
 
+def update_separate_radii(col, context):
+    if col.separate_radii and "radius_b" not in col:
+        col["radius_b"] = col.radius
+    redraw_colliders(col, context)
+
+
+def chain_enabled(chain):
+    group = chain_group(chain)
+    return chain.enabled and (group is None or group.enabled)
+
+
+def update_chain_enabled(item, context):
+    rig = item.id_data
+    old = _session if _session and _session.rig == rig else None
+    if old:
+        stop_preview()
+    cfg = rig.xbone_dynamics
+    if cfg.baked_target:
+        disabled = set()
+        children = bone_children(rig.pose.bones)
+        for chain in cfg.chains:
+            if not chain_enabled(chain):
+                try:
+                    state = chain_state(rig, chain, children=children)
+                except ValueError:
+                    continue
+                disabled.update(state.names[i] for i in state.drivers)
+        timeline.update_bake_mutes(rig, disabled)
+    if old:
+        try:
+            preview = type(old)(rig, old.scene, old.layer)
+            if not isinstance(old, TimelinePreview):
+                prior = {tuple(c.names): c for c in old.chains}
+                for c in preview.chains:
+                    previous = prior.get(tuple(c.names))
+                    if previous and previous.parents == c.parents:
+                        c.positions, c.previous = previous.positions, previous.previous
+                        c.anchor, c.previous_dt = previous.anchor, previous.previous_dt
+            start_preview(preview)
+        except ValueError as error:
+            print("XBone preview stopped:", error)
+    sync_collider_selection(item, context)
+
+
 class XBD_ChainGroup(_ChainParameters, bpy.types.PropertyGroup):
+    enabled: BoolProperty(name="Enable Dynamics Group", description="Simulate the enabled chains in this group",
+                          default=True, options=set(), update=update_chain_enabled)
     # 'name' is a stable collection key, independent of the editable display name.
     label: StringProperty(name="Group Name")
     expanded: BoolProperty(name="Show Chains", default=True, options=set())
@@ -121,24 +207,38 @@ class XBD_ChainGroup(_ChainParameters, bpy.types.PropertyGroup):
 
 
 class XBD_Chain(_ChainParameters, bpy.types.PropertyGroup):
-    group_id: StringProperty(options={'HIDDEN'})
+    enabled: BoolProperty(name="Enable Bone Chain", description="Include this bone chain in dynamics",
+                          default=True, options=set(), update=update_chain_enabled)
+    group_id: StringProperty(options={'HIDDEN'}, update=update_chain_enabled)
     overrides: EnumProperty(items=[(*item, 1 << i) for i, item in enumerate(CHAIN_FIELDS)],
                             options={'ENUM_FLAG', 'HIDDEN'})
     terminal_joints: CollectionProperty(type=XBD_TerminalJoint, name="Terminal Joints")
     tuning_joint: StringProperty(name="Joint", options=set(),
                                  description="Leave empty to follow the active joint in the viewport")
     all_descendants: BoolProperty(name="Include All Descendants", default=False,
-                                  description="Simulate every branch below the root bone")
+                                  description="Simulate descendant joints, skipping rig controls and mechanism bones")
     root: StringProperty(name="Root Bone")
     tip: StringProperty(name="Tip Bone")
 
 
 class XBD_Collider(bpy.types.PropertyGroup):
-    bone: StringProperty(name="Attachment Bone", update=redraw_colliders)
-    end: StringProperty(name="End Bone", update=redraw_colliders)
+    collider_id: StringProperty(options={'HIDDEN'})
+    use_globally: BoolProperty(name="Global", description="Share this collider with all groups and chains",
+                               default=True, update=sync_collider_selection)
+    bone: StringProperty(name="Attachment Bone", description="Change the attachment while keeping the current world placement",
+                         set_transform=collision.rebind_bone, update=redraw_colliders)
+    end: StringProperty(name="End Bone", description="Leave empty to use the attachment bone's own tail",
+                        update=redraw_colliders)
     shape: EnumProperty(name="Shape", items=(('SPHERE', "Sphere", ""), ('CAPSULE', "Capsule", "")),
                         update=redraw_colliders)
     radius: FloatProperty(name="Radius", subtype='DISTANCE', default=0.15, min=0.0001, update=redraw_colliders)
+    fill_color: FloatVectorProperty(name="Fill Color", description="Capsule viewport fill and opacity",
+                                    subtype='COLOR_GAMMA', size=4, min=0., max=1.,
+                                    default=(.08, .84, .68, .36), update=redraw_colliders)
+    separate_radii: BoolProperty(name="Separate End Radii", update=update_separate_radii)
+    end_radius: FloatProperty(name="End Radius", subtype='DISTANCE', min=.0001,
+                              get=lambda self: self.get("radius_b", self.radius),
+                              set=lambda self, v: self.__setitem__("radius_b", v), update=redraw_colliders)
     offset: FloatVectorProperty(size=3, subtype='TRANSLATION', options={'HIDDEN'})
     axis_rotation: FloatVectorProperty(size=4, subtype='QUATERNION', default=(1, 0, 0, 0), options={'HIDDEN'})
     height: FloatProperty(name="Cylinder Height", description="Distance between the two cap centers",
@@ -156,17 +256,22 @@ def select_chain(settings, _context):
 
 class XBD_Settings(bpy.types.PropertyGroup):
     enabled: BoolProperty(default=False)
+    baked_target: PointerProperty(type=bpy.types.Object)
     chains: CollectionProperty(type=XBD_Chain)
     groups: CollectionProperty(type=XBD_ChainGroup)
     active_item_type: EnumProperty(items=(('CHAIN', "Bone Chain", "", 0), ('GROUP', "Group", "", 1)),
-                                   default='CHAIN', options={'HIDDEN'})
+                                   default='CHAIN', options={'HIDDEN'}, update=sync_collider_selection)
     group_index: IntProperty(min=0, options=set(), update=select_group)
     colliders: CollectionProperty(type=XBD_Collider)
     use_scene_collision: BoolProperty(name="Scene Collision Meshes", default=True)
     show_bone_colliders: BoolProperty(name="Show Bone Colliders", default=True, update=redraw_colliders)
     show_colliders: BoolProperty(name="Show Attached Colliders", default=True, update=redraw_colliders)
     chain_index: IntProperty(min=0, options=set(), update=select_chain)
-    collider_index: IntProperty(min=0, options=set())
+    collider_index: IntProperty(min=0, options=set(), update=redraw_colliders)
+    filter_colliders_by_selection: BoolProperty(
+        name="Filter by Selected Chain or Group",
+        description="Show global colliders and those assigned to this group or chain",
+        default=True, options=set(), update=sync_collider_selection)
     gravity: FloatProperty(name="Gravity Strength", default=9.81, min=0, max=100)
 
 
@@ -201,6 +306,101 @@ def parameter_owner(chain, field):
     return chain if field in chain.overrides else chain_group(chain) or chain
 
 
+def copy_collider_set(source, dest):
+    for src, dst in ((source.collider_links, dest.collider_links),
+                     (source.excluded_colliders, dest.excluded_colliders)):
+        dst.clear()
+        for link in src:
+            copy = dst.add()
+            copy.name, copy.allow_local_assignment = link.name, link.allow_local_assignment
+
+
+def migrate_collider_sets(cfg):
+    owners = (*cfg.groups, *cfg.chains)
+    if not any(owner.is_property_set("use_custom_colliders") for owner in owners):
+        return
+    for col in cfg.colliders:
+        if not col.collider_id:
+            col.collider_id = uuid.uuid4().hex
+    global_ids = {col.collider_id for col in cfg.colliders if col.use_globally}
+    for owner in owners:
+        if not owner.use_custom_colliders:
+            owner.collider_links.clear()
+            owner.property_unset("use_custom_colliders")
+    group_sets = {g.name: set(g.collider_links.keys()) for g in cfg.groups if g.use_custom_colliders}
+    for owner in owners:
+        if owner.use_custom_colliders:
+            inherited = group_sets.get(getattr(owner, "group_id", ""), global_ids)
+            for key in inherited.difference(owner.collider_links.keys()):
+                link = owner.excluded_colliders.add()
+                link.name = key
+                link.allow_local_assignment = isinstance(owner, XBD_ChainGroup)
+            owner.property_unset("use_custom_colliders")
+
+
+@persistent
+def migrate_collider_sets_on_load(_unused):
+    for rig in bpy.data.objects:
+        if is_xbone(rig) and rig.is_property_set("xbone_dynamics"):
+            cfg = rig.xbone_dynamics
+            migrate_collider_sets(cfg)
+            if cfg.filter_colliders_by_selection:
+                visible = selected_collider_indices(cfg)
+                if visible and cfg.collider_index not in visible:
+                    cfg.collider_index = visible[0]
+
+
+def collider_routes(cfg, chains=None):
+    """Resolve collision inputs in catalog order, independently of UI filtering."""
+    global_set = {i for i, col in enumerate(cfg.colliders) if col.use_globally}
+    catalog = {c.collider_id: i for i, c in enumerate(cfg.colliders) if c.collider_id}
+
+    def indices(links):
+        return {catalog[link.name] for link in links if link.name in catalog}
+
+    default_route = tuple(sorted(global_set)), set()
+    groups = {}
+    for group in cfg.groups:
+        excluded = group.excluded_colliders
+        active = (global_set | indices(group.collider_links)) - indices(excluded)
+        groups[group.name] = tuple(sorted(active)), indices(link for link in excluded if not link.allow_local_assignment)
+    routes = []
+    for chain in cfg.chains if chains is None else chains:
+        inherited, blocked = groups.get(chain.group_id, default_route)
+        if chain.collider_links or chain.excluded_colliders:
+            active = (set(inherited) | indices(chain.collider_links)) - blocked - indices(chain.excluded_colliders)
+            inherited = tuple(sorted(active))
+        routes.append(inherited)
+    return routes
+
+
+def selected_collider_owner(cfg):
+    if selected_item_type(cfg) == 'GROUP':
+        return active_group(cfg)
+    if cfg.chain_index < len(cfg.chains):
+        return cfg.chains[cfg.chain_index]
+
+
+def selected_collider_indices(cfg):
+    """Keep excluded rows available so the same checkbox can restore them."""
+    owner = selected_collider_owner(cfg)
+    assigned = set(owner.collider_links.keys()) if owner else set()
+    if isinstance(owner, XBD_Chain) and (group := chain_group(owner)):
+        assigned.update(group.collider_links.keys())
+    return tuple(i for i, col in enumerate(cfg.colliders) if col.use_globally or col.collider_id in assigned)
+
+
+def collider_excluded_by_group(owner, key):
+    group = chain_group(owner) if isinstance(owner, XBD_Chain) else None
+    link = group.excluded_colliders.get(key) if group and key else None
+    return bool(link and not (link.allow_local_assignment and key in owner.collider_links))
+
+
+def collider_in_list(cfg, index):
+    return (0 <= index < len(cfg.colliders) and
+            (not cfg.filter_colliders_by_selection or index in selected_collider_indices(cfg)))
+
+
 def axial_limits(chain):
     if parameter_owner(chain, 'use_axial_elasticity').use_axial_elasticity:
         stretch = parameter_owner(chain, 'max_stretch').max_stretch
@@ -223,6 +423,12 @@ def copy_parameter(src, dst, field):
             bpy.data.node_groups.remove(old)
     else:
         setattr(dst, field, getattr(src, field))
+    if field == 'root_angle':
+        dst.root_swing_mode = src.root_swing_mode
+        if src.is_property_set("root_swing_angles"):
+            dst.root_swing_angles = src.root_swing_angles
+        else:
+            dst.property_unset("root_swing_angles")
 
 
 def detach_chain(chain):
@@ -271,11 +477,97 @@ def selected_root_bones(rig):
     return [b for b in bones if not b.collections or any(c.is_visible_effectively for c in b.collections)]
 
 
+def is_rig_control(rig, bone):
+    from xbone_rigging.bone_groups import CONTROL_COLLECTIONS, CONTROL_GATE
+
+    data = getattr(bone, "bone", bone)  # PoseBone, Bone or EditBone.
+    if any(c.name in CONTROL_COLLECTIONS or c.name == "Mechanism" or c.get(CONTROL_GATE) for c in data.collections):
+        return True
+    if data.use_deform:
+        return False
+    # Non-deforming tips are valid simulation joints. Look for a control widget or a
+    # generated controller name when the bone has been moved out of its rig collection.
+    pose = rig.pose.bones.get(data.name)
+    return bool((pose and pose.custom_shape) or data.name.startswith(("FK.", "IK.", "Pole.", "MCH.", "Display.")))
+
+
+def bone_children(bones):
+    children = {}
+    for bone in bones:
+        if bone.parent:
+            children.setdefault(bone.parent.name, []).append(bone.name)
+    return children
+
+
+def joint_children(rig, bones, children, name, stops=()):
+    """The next simulated joints on each branch, in bone order."""
+    pending = list(reversed(children.get(name, ())))
+    joints = []
+    while pending:
+        child = pending.pop()
+        if not is_rig_control(rig, bones[child]):
+            joints.append(child)
+        elif child not in stops:
+            pending.extend(reversed(children.get(child, ())))
+    return joints
+
+
+def subtree_tip(rig, bones, children, root):
+    name = root
+    while len(joints := joint_children(rig, bones, children, name)) == 1:
+        name = joints[0]
+    return name
+
+
+def capsule_end_bone(rig, joint, selected):
+    # An explicitly selected child can disambiguate a joint with several outgoing links.
+    selected_names = {b.name for b in selected}
+    children = [b for b in joint.children if not is_rig_control(rig, b)]
+    chosen = [b for b in children if b.name in selected_names]
+    if len(chosen) == 1:
+        return chosen[0].name
+    if len(children) == 1:
+        return children[0].name
+    connected = [b for b in children if b.use_connect]
+    return connected[0].name if len(connected) == 1 else ""
+
+
+def initialize_capsule(rig, col, bone_name=""):
+    col.shape = 'CAPSULE'
+    if not rig:
+        return
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    joint = bones.get(bone_name) if bone_name else bones.active
+    selected = selected_root_bones(rig)
+    if not bone_name and selected and joint not in selected:
+        joint = selected[0]
+    if joint:
+        col.bone = joint.name
+        col.end = capsule_end_bone(rig, joint, selected)
+        frame = collision.attachment(rig, col)
+        if frame and frame[2] > EPS:
+            col.radius = max(.0001, frame[2] * .2)
+
+
+def duplicate_collider(colliders, index):
+    dest = colliders.add()
+    source = colliders[index]
+    for prop in source.bl_rna.properties:
+        key = prop.identifier
+        if not prop.is_readonly and key not in {'collider_id', 'height', 'end_radius'} and source.is_property_set(key):
+            setattr(dest, key, getattr(source, key))
+    for key, value in source.items():
+        dest[key] = value
+    dest.collider_id = uuid.uuid4().hex
+    return source, dest
+
+
 def add_selected_roots(rig, roots, *, ensure_group):
     cfg = rig.xbone_dynamics
     by_root = {chain.root: i for i, chain in enumerate(cfg.chains) if chain.root}
     # An explicit root-to-tip chain keeps ownership of its interior links.
     bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    children = bone_children(bones)
     occupied = set()
     for chain in cfg.chains:
         if chain.all_descendants or not chain.tip:
@@ -286,7 +578,8 @@ def add_selected_roots(rig, roots, *, ensure_group):
                 if ancestor.name == chain.root:
                     break
                 occupied.add(ancestor.name)
-    valid = [b for b in roots if b.name in by_root or (b.children and b.name not in occupied)]
+    valid = [b for b in roots if b.name in by_root or
+             (b.name not in occupied and joint_children(rig, bones, children, b.name))]
     if not valid:
         return 0
     active = bones.active
@@ -303,10 +596,7 @@ def add_selected_roots(rig, roots, *, ensure_group):
             chain = cfg.chains.add() if index == len(cfg.chains) else cfg.chains[index]
             chain.root = bone.name
             chain.all_descendants = True
-            tip = bone
-            while len(tip.children) == 1:
-                tip = tip.children[0]
-            chain.tip = tip.name
+            chain.tip = subtree_tip(rig, bones, children, bone.name)
         if group:
             assign_chain_group(cfg.chains[index], group)
         by_root[bone.name] = index
@@ -351,10 +641,7 @@ def topology_state(rig, topology, bones=None, children=None, roots=None):
     if not root:
         raise ValueError("Choose a root bone for the simulated subtree")
     if children is None:
-        children = {}
-        for bone in bones:
-            if bone.parent:
-                children.setdefault(bone.parent.name, []).append(bone.name)
+        children = bone_children(bones)
     names, parents = [], []
     # A nested chain owns the outgoing links at its root. Its attachment
     # remains a terminal particle in the parent chain.
@@ -372,7 +659,7 @@ def topology_state(rig, topology, bones=None, children=None, roots=None):
         names.append(name)
         parents.append(parent)
         if parent == -1 or name not in roots:
-            stack.extend((child, index) for child in reversed(children.get(name, ())))
+            stack.extend((child, index) for child in reversed(joint_children(rig, bones, children, name, roots)))
     if len(names) < 2:
         raise ValueError("The root needs at least one child joint")
     return ChainState(names, parents)
@@ -393,17 +680,25 @@ def inherited_values(cfg, depths):
             node = tree.nodes.get(key)
             if node and node.bl_idname == 'ShaderNodeFloatCurve' and not node.mute:
                 mappings.append((i, node.mapping))
-    root, tip = value('root_angle'), value('tip_angle')
+    swing_owner = parameter_owner(cfg, 'root_angle')
+    root, tip = swing_owner.root_angle, value('tip_angle')
+    directional = tuple(swing_owner.root_swing_angles) if swing_owner.root_swing_mode == 'DIRECTIONAL' else ()
     stiffness, taper = value('stiffness'), value('tip_stiffness')
     bend, damping, radius = value('bend_stiffness'), value('damping'), value('radius')
     values = {}
     for x in set(depths):
         v = [stiffness * (1 + x * (taper - 1)), bend, damping, root + x * (tip - root), radius]
+        swing_factor = 1.
         for i, mapping in mappings:
-            factor = mapping.evaluate(mapping.curves[0], x)
-            v[i] *= max(0., min(2., factor))
+            factor = max(0., min(2., mapping.evaluate(mapping.curves[0], x)))
+            v[i] *= factor
+            if i == 3:
+                swing_factor = factor
         v[1] = min(1., v[1])
         v[3] = min(math.pi, v[3])
+        if directional:
+            angles = tuple(min(math.pi, (a + x * (tip - a)) * swing_factor) for a in directional)
+            v[3] = angles[0] if min(angles) == max(angles) else angles
         values[x] = tuple(v)
     return values
 
@@ -430,11 +725,67 @@ def closest_pair(a, b, c, d):
 
 
 def direction_limited(direction, axis, limit):
+    if isinstance(limit, DirectionalSwing):
+        return limit.project(direction, axis)
     angle = axis.angle(direction, 0.0)
     if angle <= limit:
         return direction
     rotation = axis.rotation_difference(direction)
     return Quaternion(rotation.axis, limit) @ axis
+
+
+class DirectionalSwing(NamedTuple):
+    u: Vector
+    v: Vector
+    angles: tuple
+
+    @classmethod
+    def from_bone(cls, axis, basis, angles, primary):
+        aim = basis.col["XYZ".index(primary)].normalized()
+        if not aim.length_squared or not axis.length_squared:
+            return 0.
+        first, second = (basis.col["XYZ".index(a)] for a in SWING_AXES[primary])
+        u = first - aim * first.dot(aim)
+        u = u.normalized() if u.length > EPS else aim.orthogonal().normalized()
+        v = aim.cross(u)
+        if v.dot(second) < 0:
+            v.negate()
+        # Mirrored chains can extend along the negative primary axis. Carry both
+        # signed transverse directions to the outgoing link without a 180-degree flip.
+        turn = (-aim if aim.dot(axis) < 0 else aim).rotation_difference(axis)
+        return cls(turn @ u, turn @ v, angles)
+
+    def project(self, direction, axis):
+        # Express swing as an angular displacement in the tangent plane. Each
+        # quadrant is an ellipse with its own two radii, including zero-width axes.
+        x, z = direction.dot(self.u), direction.dot(self.v)
+        radial = math.hypot(x, z)
+        dot = direction.dot(axis)
+        if radial <= EPS:
+            if dot >= 0:
+                return direction
+            # At 180 degrees the azimuth is undefined. Choose the widest allowed arc.
+            i = max(range(4), key=self.angles.__getitem__)
+            tangent = (self.u, -self.u, self.v, -self.v)[i]
+            return axis * math.cos(self.angles[i]) + tangent * math.sin(self.angles[i])
+        angle = math.atan2(radial, dot)
+        x, z = x * angle / radial, z * angle / radial
+        lx = self.angles[0 if x >= 0 else 1]
+        lz = self.angles[2 if z >= 0 else 3]
+        clipped = (not lx and x != 0.) or (not lz and z != 0.)
+        if not lx:
+            x = 0.
+        if not lz:
+            z = 0.
+        scale = math.hypot(x / lx if lx else 0., z / lz if lz else 0.)
+        if scale <= 1. and not clipped:
+            return direction
+        if scale > 1.:
+            x, z = x / scale, z / scale
+        angle = math.hypot(x, z)
+        if angle <= EPS:
+            return axis.copy()
+        return axis * math.cos(angle) + (self.u * x + self.v * z) * (math.sin(angle) / angle)
 
 
 def project_chain_lengths(points, lengths, axes):
@@ -507,10 +858,15 @@ def project_bend(points, grandparent, parent, child, rest_angle, rest_normal, re
 def segment_contact(direction, parent, length, axis, limit, colliders, bone_radius, planes=()):
     for _ in range(6):
         corrected = False
-        for c, d, radius in colliders:
-            t, point, center = closest_pair(parent, parent + direction * length, c, d)
-            normal = point - center
-            depth = radius + bone_radius - normal.length
+        for shape in colliders:
+            c, d, radius = shape[:3]
+            if shape[-1] != radius:
+                t, normal, depth = collision.tapered_contact(direction * length, parent - c, d - c,
+                                                            radius + bone_radius, shape[-1] - radius)
+            else:
+                t, point, center = closest_pair(parent, parent + direction * length, c, d)
+                normal = point - center
+                depth = radius + bone_radius - normal.length
             if depth <= EPS or t < EPS:
                 continue
             tangent = normal - direction * normal.dot(direction)
@@ -590,6 +946,10 @@ class ChainInput(NamedTuple):
     rear_limit: object = None
 
 
+def uniform_swing(values):
+    return all(not isinstance(v[3], tuple) for v in values[1:])
+
+
 def backward_plane(settings, root, world, mount=None):
     owner = parameter_owner(settings, 'backward_distance')
     if not owner.limit_backward_drift:
@@ -665,7 +1025,7 @@ class ChainState:
 
     def advance(self, pose, cfg, gravity, colliders, space=None, values=None, meshes=(), phase=(0., 1.),
                 packed_capsules=None, frame_dt=STEP, repeats=1, previous_colliders=None, previous_packed=None,
-                elastic=None, rear_limit=None):
+                elastic=None, rear_limit=None, matrices=None):
         rest = [Vector()] + [pose[j] - pose[p] for j, p in enumerate(self.parents[1:], 1)]
         lengths = [v.length for v in rest]
         substeps = step_count(lengths, gravity, frame_dt)
@@ -676,7 +1036,7 @@ class ChainState:
             elastic = axial_limits(cfg)
         # Spread the nominal step's constraint work and bend relaxation across substeps.
         passes = max(1, math.ceil(8 * frame_dt / (STEP * substeps)))
-        if (packed_capsules is not None and not meshes and rear_limit is None and
+        if (packed_capsules is not None and not meshes and rear_limit is None and uniform_swing(values) and
                 (self.is_linear or (not elastic and not len(packed_capsules) and not previous_colliders
                                     and not gravity.x and not gravity.y and native.fork_kernel()))):
             if previous_packed is None and previous_colliders is not None:
@@ -685,16 +1045,22 @@ class ChainState:
                            packed_capsules if previous_packed is None else previous_packed, elastic)
             return
         for _ in self.constraint_sweeps(pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                                        space, meshes, phase, dt, substeps, passes, repeats, elastic, rear_limit):
+                                        space, meshes, phase, dt, substeps, passes, repeats, elastic, rear_limit,
+                                        matrices, cfg.id_data.data.xbone_primary_axis):
             pass
 
     def constraint_sweeps(self, pose, rest, lengths, gravity, values, colliders, previous_colliders,
-                          space, meshes, phase, dt, substeps, passes, repeats, elastic=None, rear_limit=None):
+                          space, meshes, phase, dt, substeps, passes, repeats, elastic=None, rear_limit=None,
+                          matrices=None, primary='X'):
         axes = [v.normalized() for v in rest]
         normals = [axes[p].cross(axes[j]) for j, p in enumerate(self.parents)]
         angles = [math.atan2(normals[j].length, axes[p].dot(axes[j])) for j, p in enumerate(self.parents)]
         relaxation = [0.] + [1 - (1 - v[1]) ** (dt / (STEP * passes)) for v in values[1:]]
         limits = [0.] + [v[3] for v in values[1:]]
+        for j, limit in enumerate(limits):
+            if isinstance(limit, tuple):
+                basis = matrices[self.parents[j]].to_3x3() if matrices else Matrix.Identity(3)
+                limits[j] = DirectionalSwing.from_bone(axes[j], space[0] @ basis if space else basis, limit, primary)
         decay = [0.] + [math.exp(-v[2] * dt) for v in values[1:]]
         start = self.positions[0]
         total_steps = repeats * substeps
@@ -826,7 +1192,11 @@ class ChainState:
                     for j, v in zip(kids, local):
                         if lengths[j] > EPS:
                             edge = space[0] @ (rotation @ v) if space else rotation @ v
-                            if axes[j].angle(edge, 0.) > limits[j] + 1e-5:
+                            if isinstance(limits[j], DirectionalSwing):
+                                direction = edge.normalized()
+                                if (limits[j].project(direction, axes[j]) - direction).length_squared > 1e-10:
+                                    return False
+                            elif axes[j].angle(edge, 0.) > limits[j] + 1e-5:
                                 return False
                             if rear and (parent - predicted[0] + edge).dot(rear[0]) > rear[1][j] + EPS:
                                 return False
@@ -850,7 +1220,7 @@ class ChainState:
                 predicted[j] = parent + (space[0] @ (turn @ v) if space else turn @ v)
 
 
-def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, steps):
+def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, steps, primary='X'):
     rest, lengths = [], []
     substeps = 1
     for s in inputs:
@@ -865,14 +1235,15 @@ def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, ste
     targets = np.ascontiguousarray(links.rest @ np.asarray(space[0]).T)
     first = inputs[0]
     if (not meshes and first.packed is not None and native.lateral_kernel() and
-            all(s.rear_limit is None and s.chain.is_linear and s.packed is first.packed and
+            all(s.rear_limit is None and uniform_swing(s.values) and s.chain.is_linear and s.packed is first.packed and
                 s.prior_packed is first.prior_packed for s in inputs)):
         native.advance_lateral(inputs, links.edges, targets, factor, substeps, passes, dt, steps)
         return
     vectors = [Vector(row) for row in targets]
     distances = [v.length for v in vectors]
     solvers = [s.chain.constraint_sweeps(s.pose, edges, sizes, s.gravity, s.values, s.colliders,
-                                         s.prior, space, meshes, phase, dt, substeps, passes, steps, s.elastic, s.rear_limit)
+                                         s.prior, space, meshes, phase, dt, substeps, passes, steps,
+                                         s.elastic, s.rear_limit, s.matrices, primary)
                for s, edges, sizes in zip(inputs, rest, lengths)]
     for _ in range(steps * substeps):
         for sweep in range(passes):
@@ -897,9 +1268,15 @@ class Preview:
         self.clock = PreviewClock(STEP, 4)
         self.frame = self.scene.frame_current
         cfg = rig.xbone_dynamics
+        baked = cfg.baked_target
+        self.bake_driver_paths = {con.path_from_id("influence") for _, con in timeline.constraints(rig, baked)}
         if not cfg.chains:
             raise ValueError("Add a bone chain before starting the simulation")
-        self.chains = chain_states if chain_states is not None else [chain_state(rig, chain) for chain in cfg.chains]
+        self.chain_settings = [c for c in cfg.chains if chain_states is not None or chain_enabled(c)]
+        if chain_states is None:
+            children = bone_children(rig.pose.bones)
+            chain_states = [chain_state(rig, chain, children=children) for chain in self.chain_settings]
+        self.chains = chain_states
         # Group independent chains in one evaluation pass, regardless of list order.
         moving, depths, self.parent_chains = lateral.dependencies(self.chains, rig.pose.bones)
         depths, self.has_follow_dependency = position_follow.simulation_depths(
@@ -908,10 +1285,16 @@ class Preview:
         # Only complete, unconstrained FK twigs can reconstruct the authored
         # pose while their displayed rotations remain applied.
         parents = {b.parent.name for b in rig.pose.bones if b.parent}
-        self.fk_input = (not any(depths) and all(c.is_linear and rig.pose.bones[c.names[0]].parent
+        # A simulated link can span an animated control. Such links need the evaluated
+        # joint matrices, since the FK shortcuts compose only the simulated bones.
+        self.direct_links = all(rig.pose.bones[c.names[j]].parent.name == c.names[p]
+                                for c in self.chains for j, p in enumerate(c.parents) if p >= 0)
+        self.fk_input = (self.direct_links and not any(depths) and all(c.is_linear and rig.pose.bones[c.names[0]].parent
                          and c.names[-1] not in parents for c in self.chains))
         if self.fk_input:
-            self.fk_input = all(len(rig.pose.bones[n].children) == 1 and not rig.pose.bones[n].constraints
+            self.fk_input = all(len(rig.pose.bones[n].children) == 1 and
+                                not any(not (baked and con.type == 'COPY_TRANSFORMS' and con.target == baked)
+                                        for con in rig.pose.bones[n].constraints)
                                 for c in self.chains for n in c.names[:-1])
         self.moving = moving
         self.fk_signature = None
@@ -920,7 +1303,8 @@ class Preview:
                            if i + 1 == len(self.order) or depths[index] != depths[self.order[i + 1]]}
         self.lateral_signature = None
         self.lateral_networks = []
-        for col in cfg.colliders:
+        for index in set().union(*collider_routes(cfg, self.chain_settings)):
+            col = cfg.colliders[index]
             for name in ([col.bone, col.end] if col.shape == 'CAPSULE' and col.end else [col.bone]):
                 bone = rig.pose.bones.get(name)
                 if not bone or any(b.name in moving for b in bone.parent_recursive):
@@ -1011,7 +1395,7 @@ class Preview:
                 if name in relative:
                     continue
                 b = bones[name]
-                constraints = list(b.constraints)
+                constraints = [con for con in b.constraints if not con.mute]
                 if name in self.moving:
                     if not constraints or constraints[-1].type != 'COPY_ROTATION':
                         return None
@@ -1045,7 +1429,7 @@ class Preview:
         anim = evaluated.animation_data
         if anim and anim.drivers:
             paths = tuple(bones[n].path_from_id() for n in controls)
-            if any(fc.data_path.startswith(paths) for fc in anim.drivers):
+            if any(fc.data_path not in self.bake_driver_paths and fc.data_path.startswith(paths) for fc in anim.drivers):
                 return None
         return relative, mounts
 
@@ -1067,29 +1451,43 @@ class Preview:
         return matrices
 
     def tick(self, steps, frame_dt=STEP, *, defer_output=False, _batch=None):
+        if not self.chains:
+            return
         rig = self.rig
         if rig.mode == 'EDIT' or self.layer.objects.get(rig.name) != rig:
             raise ValueError("The armature is no longer available for preview")
         cfg = rig.xbone_dynamics
-        index_in_batch, batch_size, snapped, base, local = _batch or (0, 1, set(), None, None)
-        if (_batch is None and self.depths[self.order[-1]] and not self.has_follow_dependency
+        index_in_batch, batch_size, snapped, base, local, sampled_input = _batch or (0, 1, set(), None, None, False)
+        routes = collider_routes(cfg, self.chain_settings)
+        active_cols = {i: cfg.colliders[i] for i in sorted(set().union(*routes))}
+        if (_batch is None and self.direct_links and self.depths[self.order[-1]] and not self.has_follow_dependency
                 and rig.data.pose_position == 'POSE'
-                and not cfg.colliders and not cfg.use_scene_collision
-                and not any(axial_limits(c) for c in cfg.chains)):
-            if not defer_output:
+                and not cfg.use_scene_collision
+                and not any(axial_limits(c) for c in self.chain_settings)):
+            if active_cols:
+                # A collider can follow a solved bone indirectly through constraints.
+                # Sample its authored pose once, then keep that graph active while
+                # the local FK solve advances every depth and interpolates contacts.
+                self.state["_xbone_enabled_depth"] = -1
+                publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                sampled_input = True
+            elif not defer_output:
                 self.layer.update()
             local = self._local_pose_inputs(rig.evaluated_get(self.layer.depsgraph))
         if steps > 1 and self.depths[self.order[-1]]:
             snapped = set()
-            # All substeps see one authored animation sample. Keep the base pose
-            # for this batch only. Collision sampling still needs the live graph.
-            base = {} if not cfg.colliders and not cfg.use_scene_collision else None
+            # Reuse the evaluated root matrices when the graph has supplied an
+            # authored input. The staged collision fallback still resets the
+            # graph on every substep to read the collider attachments.
+            base = {} if (sampled_input and local is not None or
+                          not active_cols and not cfg.use_scene_collision) else None
             for i in range(steps):
-                self.tick(1, frame_dt, _batch=(i, steps, snapped, base, local), defer_output=defer_output)
+                self.tick(1, frame_dt, _batch=(i, steps, snapped, base, local, sampled_input and i == 0),
+                          defer_output=defer_output)
             return
         phase = (index_in_batch / batch_size, 1. / batch_size)
         fk = self.fk_input and rig.data.pose_position == 'POSE' and not any(
-            c.bone in self.moving or c.end in self.moving for c in cfg.colliders)
+            c.bone in self.moving or c.end in self.moving for c in active_cols.values())
         if fk and cfg.use_scene_collision:
             fk = not any(obj.type == 'MESH' and obj.collision and obj.collision.use and
                          any(m.type == 'COLLISION' and m.show_viewport for m in obj.modifiers)
@@ -1101,7 +1499,7 @@ class Preview:
             if not defer_output:
                 self.layer.update()
             bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
-            fk = all(len(bones[n].constraints) == (j < len(c.names) - 1)
+            fk = all(sum(not con.mute for con in bones[n].constraints) == (j < len(c.names) - 1)
                      for c in self.chains for j, n in enumerate(c.names))
         if index_in_batch == 0:
             partial = fk
@@ -1113,7 +1511,7 @@ class Preview:
                               for n in self.local_consumers)
             self.state["_xbone_fk_rig_uid"] = rig.session_uid if partial else 0
         graph_at_input = local is None and not fk and not base
-        if graph_at_input:
+        if graph_at_input and not sampled_input:
             self.state["_xbone_enabled_depth"] = -1
             publish_sample(self.state, self.layer, redraw=False, transform_only=True)
         evaluated = rig.evaluated_get(self.layer.depsgraph)
@@ -1121,29 +1519,28 @@ class Preview:
         world = evaluated.matrix_world.copy()
         inverse = world.to_3x3().inverted_safe()
         bones = evaluated.pose.bones
-        if local is None and base is not None and not base:
+        if (graph_at_input or sampled_input) and base is not None and not base:
             for index in self.order:
                 if self.depths[index]:
                     break
                 base[index] = [bones[n].matrix.copy() for n in self.chains[index].names]
         # Match samples by attachment, never by collection position alone: an
         # edited or replaced collider must start from its own current geometry.
-        current_sample = {(c.as_pointer(), c.bone, c.end, c.shape): shape for c in cfg.colliders
-                          if (shape := collision.capsule(evaluated, c))}
-        end_colliders = list(current_sample.values())
-        colliders = end_colliders
+        current_sample = {}
+        keys = {}
+        for i, col in active_cols.items():
+            shape = collision.capsule(evaluated, col)
+            if shape:
+                key = (col.as_pointer(), col.bone, col.end, col.shape)
+                keys[i] = key
+                current_sample[key] = shape
         jumped = abs(self.scene.frame_current - self.frame) > 1
         if jumped:
             self.collider_sample.clear()
-        prior = [self.collider_sample.get(key, shape) for key, shape in current_sample.items()]
-        if prior == colliders:
-            prior = None
-        if _batch and prior is not None:
-            prior, colliders = (collision.interpolate_capsules(prior, colliders, phase[0]),
-                                collision.interpolate_capsules(prior, colliders, phase[0] + phase[1]))
+        previous_sample = self.collider_sample
         if index_in_batch + 1 == batch_size:
             self.collider_sample = current_sample
-        parameters = ([chain.segment_values(c, rig) for chain, c in zip(self.chains, cfg.chains)]
+        parameters = ([chain.segment_values(c, rig) for chain, c in zip(self.chains, self.chain_settings)]
                       if steps or cfg.show_bone_colliders else [])
         if cfg.use_scene_collision and index_in_batch == 0:
             max_radius = max((v[4] for values in parameters for v in values[1:]), default=0.)
@@ -1156,31 +1553,24 @@ class Preview:
         scale = linear.to_scale()
         # Only for similarity transforms do world-space link projections agree
         # with the armature-space rotation fit for a single child.
-        packed = None
-        prior_packed = None
-        if (not meshes and native.chain_kernel() and linear.is_orthogonal_axis_vectors
-                and min(scale) > EPS and max(scale) - min(scale) < 1e-6 * max(scale)):
-            if steps:
-                packed = native.pack_capsules(colliders)
-                if prior is not None:
-                    prior_packed = native.pack_capsules(prior)
-            high_rate = fk and all(chain.is_linear for chain in self.chains)
-        else:
-            high_rate = False
+        can_pack = (not meshes and native.chain_kernel() and linear.is_orthogonal_axis_vectors
+                    and min(scale) > EPS and max(scale) - min(scale) < 1e-6 * max(scale))
+        high_rate = can_pack and fk and all(chain.is_linear for chain in self.chains)
         self.clock.step = STEP / 2 if high_rate else STEP
         self.clock.max_steps = 8 if high_rate else 4
         self.frame = self.scene.frame_current
         depth = 0
         samples = self.state["_xbone_pose_samples_v1"]
         self.overlay_links = []
-        signature = (tuple(c.group_id for c in cfg.chains), tuple((g.name, g.lateral_mode) for g in cfg.groups))
+        signature = (tuple(c.group_id for c in self.chain_settings), tuple((g.name, g.lateral_mode) for g in cfg.groups))
         if signature != self.lateral_signature:
-            self.lateral_networks = lateral.networks(cfg, self.chains, self.depths, rig.data.bones)
+            self.lateral_networks = lateral.networks(cfg, self.chains, self.depths, rig.data.bones, self.chain_settings)
             self.lateral_signature = signature
         pending = {}
         offsets = {}
         stage_changed = True
         attachments = {}
+        contacts_by_set = {}
         for index in self.order:
             if self.depths[index] != depth:
                 if local is None and stage_changed:
@@ -1188,12 +1578,15 @@ class Preview:
                     publish_sample(self.state, self.layer, redraw=False, transform_only=True)
                     bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
                 depth = self.depths[index]
-            chain, settings = self.chains[index], cfg.chains[index]
+            chain, settings = self.chains[index], self.chain_settings[index]
             if local is not None:
                 relative, mounts = local
                 parent_name, parent_pose = mounts[index]
                 mount = attachments.get(parent_name, parent_pose)
-                matrices = self._local_chain_pose(chain, relative, mount)
+                if depth == 0 and (sampled_input or base):
+                    matrices = base[index] if base else [bones[n].matrix for n in chain.names]
+                else:
+                    matrices = self._local_chain_pose(chain, relative, mount)
             elif base and depth == 0:
                 matrices = base[index]
             else:
@@ -1223,14 +1616,22 @@ class Preview:
             owner = parameter_owner(settings, 'gravity')
             gravity = Vector((0, 0, -(owner.gravity if owner.use_custom_gravity else cfg.gravity)))
             snap = index in snapped
-            targets = end_colliders if snap else colliders
-            packed_targets = packed
-            if packed is not None and targets is not colliders:
-                packed_targets = native.pack_capsules(targets)
+            route = routes[index]
+            if (route, snap) not in contacts_by_set:
+                subset = [keys[i] for i in route if i in keys]
+                targets = [current_sample[k] for k in subset]
+                prior = None if snap else [previous_sample.get(k, current_sample[k]) for k in subset]
+                if prior == targets:
+                    prior = None
+                if _batch and prior is not None:
+                    prior, targets = (collision.interpolate_capsules(prior, targets, phase[0]),
+                                      collision.interpolate_capsules(prior, targets, phase[0] + phase[1]))
+                packed = native.pack_capsules(targets) if steps and can_pack else None
+                prior_packed = native.pack_capsules(prior) if packed is not None and prior is not None else None
+                contacts_by_set[route, snap] = targets, prior, packed, prior_packed
             rear_limit = backward_plane(settings, bones[chain.names[0]], world, mount if local is not None else None)
             pending[index] = ChainInput(chain, matrices, pose, parameters[index] if parameters else None,
-                                        gravity, targets, None if snap else prior, packed_targets,
-                                        None if snap else prior_packed, axial_limits(settings), rear_limit)
+                                        gravity, *contacts_by_set[route, snap], axial_limits(settings), rear_limit)
             if index in self.stage_ends:
                 check_rest = graph_at_input and depth == 0 and self.depths[self.order[-1]] > 0
                 stage_changed = self._solve_stage(pending, (linear, inverse), meshes, phase, frame_dt,
@@ -1244,11 +1645,10 @@ class Preview:
                 pending.clear()
         if index_in_batch + 1 == batch_size:
             self.state["_xbone_enabled_depth"] = depth
-            # Only these paths have left the last published graph sample active
-            # throughout this batch. Other paths temporarily disable the output
-            # or publish an intermediate depth, and must always restore it.
+            # Reading authored collider attachments disables the last published
+            # pose, so even an identical final sample must be published again.
             signature = None
-            if local is not None or fk:
+            if (local is not None and not active_cols) or fk:
                 signature = (depth, self.state["_xbone_fk_rig_uid"],
                              tuple((name, tuple(value)) for name, value in samples.items()))
             if signature is None or signature != self.published_pose:
@@ -1266,13 +1666,14 @@ class Preview:
                 strength = cfg.groups[key].lateral_stiffness
                 if strength > 0 and links.members[0] in inputs:
                     peers = [inputs[i] for i in links.members]
-                    advance_lateral(peers, links, strength, space, meshes, phase, frame_dt, steps)
+                    advance_lateral(peers, links, strength, space, meshes, phase, frame_dt, steps,
+                                    self.rig.data.xbone_primary_axis)
                     coupled.update(links.members)
         for index, s in inputs.items():
             c = s.chain
             if steps and index not in coupled:
-                c.advance(s.pose, cfg.chains[index], s.gravity, s.colliders, space, s.values, meshes, phase,
-                          s.packed, frame_dt, steps, s.prior, s.prior_packed, s.elastic, s.rear_limit)
+                c.advance(s.pose, self.chain_settings[index], s.gravity, s.colliders, space, s.values, meshes, phase,
+                          s.packed, frame_dt, steps, s.prior, s.prior_packed, s.elastic, s.rear_limit, s.matrices)
             c.anchor = s.pose[0].copy()
             if cfg.show_bone_colliders:
                 self.overlay_links.extend((c.positions[p], c.positions[j], s.values[j][4])
@@ -1344,6 +1745,72 @@ def advance_timer():
         return None
 
 
+def frame_range(scene):
+    if scene.use_preview_range:
+        return scene.frame_preview_start, scene.frame_preview_end
+    return scene.frame_start, scene.frame_end
+
+
+class TimelinePreview(Preview):
+    """Advance by scene time, replaying skipped input poses in chronological order."""
+
+    def __init__(self, rig, scene, layer):
+        super().__init__(rig, scene, layer)
+        self.last_frame = None
+        self.timing = None
+        self.seeking = False
+
+    def seek(self, target):
+        if not self.chains:
+            self.last_frame = target
+            return
+        if self.seeking:
+            return
+        scene = self.scene
+        first = min(frame_range(scene)[0], target)
+        fps = scene.render.fps / scene.render.fps_base
+        reset = self.timing != (first, fps) or self.last_frame is None or target < self.last_frame
+        if target == self.last_frame and not reset:
+            return
+        self.seeking = True
+        try:
+            if reset:
+                self.timing = first, fps
+                if scene.frame_current != first or scene.frame_subframe:
+                    scene.frame_set(first)
+                self.state["_xbone_enabled_depth"] = -1
+                publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                self.published_pose = None
+                self.collider_sample.clear()
+                self.scene_contacts.meshes.clear()
+                for chain in self.chains:
+                    chain.positions.clear()
+                self.tick(0)
+                self.last_frame = first
+            for frame in range(self.last_frame + 1, target + 1):
+                if scene.frame_current != frame:
+                    scene.frame_set(frame)
+                steps = max(1, math.ceil(1. / (fps * self.clock.step) - 1.e-9))
+                self.tick(steps, 1. / (fps * steps))
+                self.last_frame = frame
+        finally:
+            self.seeking = False
+
+
+@persistent
+def timeline_frame(scene, depsgraph=None):
+    p = _session
+    if not isinstance(p, TimelinePreview) or p.seeking or scene != p.scene:
+        return
+    if depsgraph and (depsgraph.mode != 'VIEWPORT' or depsgraph.view_layer != p.layer):
+        return
+    try:
+        p.seek(scene.frame_current)
+    except Exception:
+        traceback.print_exc()
+        stop_preview()
+
+
 def stop_preview(*, from_timer=False):
     global _session
     preview, _session = _session, None
@@ -1353,6 +1820,7 @@ def stop_preview(*, from_timer=False):
         try:
             preview.close()
         finally:
+            timeline.restore_bake(preview)
             redraw_preview_controls()
 
 
@@ -1360,7 +1828,12 @@ def start_preview(preview):
     global _session
     _session = preview
     try:
+        timeline.suspend_bake(preview)
         preview.install()
+        if isinstance(preview, TimelinePreview):
+            preview.seek(preview.scene.frame_current)
+            redraw_preview_controls()
+            return
         preview.tick(0)
         # Application timers keep the solver running during other modal tools.
         # A window timer also gives the event loop a deadline, avoiding its
@@ -1386,7 +1859,7 @@ def pause_for_bone_rename(armatures):
     try:
         yield
     finally:
-        preview = Preview(old.rig, old.scene, old.layer)
+        preview = type(old)(old.rig, old.scene, old.layer)
         for chain, previous in zip(preview.chains, old.chains, strict=True):
             # Renaming preserves the topology and the rig's chain collection order.
             chain.positions, chain.previous = previous.positions, previous.previous
@@ -1406,13 +1879,15 @@ def before_change(*_):
 def before_undo(*_):
     global _undo_preview
     _undo_preview = None
-    collision_view.finish_editor()
+    editor = collision_view.editing()
+    if editor and not editor.traversing_history:
+        collision_view.finish_editor(checkpoint=False)
     if _session:
         # Undo may replace every RNA object. Keep only IDs and solver-owned vectors.
         particles = {(tuple(c.names), tuple(c.parents)): (c.positions, c.previous, c.anchor, c.previous_dt)
                      for c in _session.chains}
         _undo_preview = (_session.rig.session_uid, _session.scene.session_uid, _session.layer.name,
-                         _session.frame, particles, _session.had_animation_data)
+                         _session.frame, particles, _session.had_animation_data, type(_session))
         stop_preview()
 
 
@@ -1441,14 +1916,14 @@ def after_undo(*_):
     clean_restored_targets()
     if not saved:
         return
-    rig_uid, scene_uid, layer_name, frame, particles, had_anim = saved
+    rig_uid, scene_uid, layer_name, frame, particles, had_anim, preview_type = saved
     scene = next((s for s in bpy.data.scenes if s.session_uid == scene_uid), None)
     layer = scene.view_layers.get(layer_name) if scene else None
     rig = next((o for o in layer.objects if o.session_uid == rig_uid), None) if layer else None
     if not is_xbone(rig) or rig.mode == 'EDIT' or not rig.xbone_dynamics.enabled:
         return
     try:
-        preview = Preview(rig, scene, layer)
+        preview = preview_type(rig, scene, layer)
         if scene.frame_current == frame:
             for chain in preview.chains:
                 state = particles.get((tuple(chain.names), tuple(chain.parents)))
@@ -1487,6 +1962,10 @@ class XBD_OT_edit(bpy.types.Operator):
         ('COLLIDER', "Add Capsule from Active Joint", ""), ('REMOVE_COLLIDER', "Remove Collider", ""),
         ('AUTO_HEIGHT', "Follow Joint Distance", ""),
         ('ASSIGN_GROUP', "Move Chain to Group", ""),
+        ('ALIGN_CAPSULE', "Fit to Attachment Bone", "Place the capsule from the bone's head to its tail and keep its radius"),
+        ('SCOPED_COLLIDER', "Add Dedicated Collider", "Create a collider for the selected group or chain"),
+        ('TOGGLE_COLLIDER', "Exclude Collider", "Toggle exclusion for the selected group or chain"),
+        ('DUPLICATE_COLLIDER', "Duplicate Collider", "Copy the selected collider and its group and chain assignments"),
     ])
     index: IntProperty()
     group_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -1494,7 +1973,8 @@ class XBD_OT_edit(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         items = bpy.ops.xbone.dynamics_edit.get_rna_type().properties["action"].enum_items
-        return bpy.app.translations.pgettext_tip(items[properties.action].name)
+        item = items[properties.action]
+        return bpy.app.translations.pgettext_tip(item.description or item.name)
 
     @classmethod
     def poll(cls, context):
@@ -1527,9 +2007,8 @@ class XBD_OT_edit(bpy.types.Operator):
                 bone = rig.data.bones.active
                 if bone:
                     chain.root = bone.name
-                    while len(bone.children) == 1:
-                        bone = bone.children[0]
-                    chain.tip = bone.name
+                    bones = rig.data.bones
+                    chain.tip = subtree_tip(rig, bones, bone_children(bones), bone.name)
         elif self.action == 'GROUP':
             new_group(cfg, current_chain(context))
         elif self.action == 'REMOVE_GROUP':
@@ -1576,21 +2055,29 @@ class XBD_OT_edit(bpy.types.Operator):
                 entry = entries.add()
                 if root and bone and root in bone.parent_recursive and bone.name not in used:
                     entry.bone = bone.name
-        elif self.action == 'COLLIDER':
+        elif self.action in {'COLLIDER', 'SCOPED_COLLIDER', 'TOGGLE_COLLIDER'}:
+            owner = selected_collider_owner(cfg)
+            if self.action != 'COLLIDER' and not owner:
+                return {'CANCELLED'}
+            if self.action == 'TOGGLE_COLLIDER':
+                if self.index not in selected_collider_indices(cfg):
+                    return {'CANCELLED'}
+                col = cfg.colliders[self.index]
+                if not col.collider_id:
+                    col.collider_id = uuid.uuid4().hex
+                index = owner.excluded_colliders.find(col.collider_id)
+                if index < 0:
+                    owner.excluded_colliders.add().name = col.collider_id
+                else:
+                    owner.excluded_colliders.remove(index)
+                sync_collider_selection(cfg, context)
+                return {'FINISHED'}
             col = cfg.colliders.add()
-            bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
-            joint = bones.active
-            selected = selected_root_bones(rig)
-            if selected and joint not in selected:
-                joint = selected[0]
-            col.shape = 'CAPSULE'
-            if joint:
-                col.bone = joint.name
-                if joint.children:
-                    col.end = joint.children[0].name
-                frame = collision.attachment(rig, col)
-                if frame and frame[2] > EPS:
-                    col.radius = max(.0001, frame[2] * .2)
+            col.collider_id = uuid.uuid4().hex
+            if owner:
+                col.use_globally = False
+                owner.collider_links.add().name = col.collider_id
+            initialize_capsule(rig, col)
             cfg.show_colliders = True
             cfg.collider_index = len(cfg.colliders) - 1
         elif self.action in {'CHAIN_UP', 'CHAIN_DOWN'}:
@@ -1621,18 +2108,54 @@ class XBD_OT_edit(bpy.types.Operator):
                 cfg.group_index = cfg.groups.find(group.name)
             else:
                 cfg.chain_index = max(0, min(self.index, len(cfg.chains) - 1))
-        elif self.action == 'REMOVE_COLLIDER':
-            if not 0 <= self.index < len(cfg.colliders):
+        elif self.action == 'DUPLICATE_COLLIDER':
+            index = cfg.collider_index
+            if not collider_in_list(cfg, index):
                 return {'CANCELLED'}
+            source, dest = duplicate_collider(cfg.colliders, index)
+            if source.collider_id:
+                for owner in (*cfg.groups, *cfg.chains):
+                    for links in (owner.collider_links, owner.excluded_colliders):
+                        if source.collider_id in links:
+                            allow_local = links[source.collider_id].allow_local_assignment
+                            link = links.add()
+                            link.name, link.allow_local_assignment = dest.collider_id, allow_local
+            cfg.colliders.move(len(cfg.colliders) - 1, index + 1)
+            cfg.collider_index = index + 1
+            redraw_preview_controls()
+        elif self.action == 'REMOVE_COLLIDER':
+            if not collider_in_list(cfg, self.index):
+                return {'CANCELLED'}
+            key = cfg.colliders[self.index].collider_id
+            if key:
+                for owner in (*cfg.groups, *cfg.chains):
+                    for links in (owner.collider_links, owner.excluded_colliders):
+                        index = links.find(key)
+                        if index >= 0:
+                            links.remove(index)
             cfg.colliders.remove(self.index)
             cfg.collider_index = max(0, min(self.index, len(cfg.colliders) - 1))
+            redraw_preview_controls()
         elif self.action == 'AUTO_HEIGHT':
-            if cfg.collider_index >= len(cfg.colliders):
+            if not collider_in_list(cfg, cfg.collider_index):
                 return {'CANCELLED'}
             col = cfg.colliders[cfg.collider_index]
+            collision.set_height(col, None)
+            redraw_preview_controls()
+        elif self.action == 'ALIGN_CAPSULE':
+            if not collider_in_list(cfg, cfg.collider_index):
+                return {'CANCELLED'}
+            col = cfg.colliders[cfg.collider_index]
+            bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+            if col.shape != 'CAPSULE' or col.bone not in bones:
+                return {'CANCELLED'}
+            col.end = ""
+            col.property_unset("offset")
+            col.property_unset("axis_rotation")
             if "cylinder_height" in col:
                 del col["cylinder_height"]
             redraw_preview_controls()
+        sync_collider_selection(cfg, context)
         return {'FINISHED'}
 
 
@@ -1643,6 +2166,10 @@ CHAIN_PRESETS = {
                   root_angle=math.radians(95), tip_angle=math.radians(110), radius=.008, gravity=8),
     'TAIL': dict(stiffness=65, bend_stiffness=.82, damping=10, tip_stiffness=.65,
                  root_angle=math.radians(23), tip_angle=math.radians(38), radius=.015, gravity=0),
+    'RUN_CHEST': dict(stiffness=165, tip_stiffness=.86, damping=20, bend_stiffness=.85,
+                      root_angle=math.radians(8), tip_angle=math.radians(13)),
+    'RUN_CLOTHING': dict(stiffness=150, tip_stiffness=.80, damping=16, bend_stiffness=.86,
+                         root_angle=math.radians(6), tip_angle=math.radians(12)),
 }
 
 
@@ -1656,6 +2183,8 @@ class XBD_OT_chain_preset(bpy.types.Operator):
         ('CHEST', "Segmented Chest Rebound", ""),
         ('SKIRT', "Front Skirt Drape", ""),
         ('TAIL', "Tail Follow", ""),
+        ('RUN_CHEST', "Run · Chest Support", ""),
+        ('RUN_CLOTHING', "Run · Chest Clothing Follow", ""),
     ))
 
     @classmethod
@@ -1673,10 +2202,90 @@ class XBD_OT_chain_preset(bpy.types.Operator):
             return {'CANCELLED'}
         if not self.for_group and chain.group_id:
             chain.overrides = chain.overrides | CHAIN_PRESETS[self.preset].keys()
-        chain.use_custom_gravity = True
+        if 'gravity' in CHAIN_PRESETS[self.preset]:
+            chain.use_custom_gravity = True
+        if 'root_angle' in CHAIN_PRESETS[self.preset]:
+            chain.root_swing_mode = 'UNIFORM'
         for name, value in CHAIN_PRESETS[self.preset].items():
             setattr(chain, name, value)
         return {'FINISHED'}
+
+
+def preset_owner(context):
+    cfg = context.object.xbone_dynamics
+    return active_group(cfg) if selected_item_type(cfg) == 'GROUP' else current_chain(context)
+
+
+class XBD_OT_parameters(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_parameters"
+    bl_label = "Dynamics Parameters"
+    bl_options = {'UNDO'}
+
+    operation: EnumProperty(items=(('COPY', "Copy", ""), ('PASTE', "Paste", ""),
+                                   ('SAVE', "Add Preset", ""), ('LOAD', "Apply Preset", "")),
+                            options={'HIDDEN', 'SKIP_SAVE'})
+    name: StringProperty(name="Preset Name", options={'SKIP_SAVE'})
+    preset_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return {"COPY": "Copy effective dynamics parameters and depth curves to the clipboard",
+                "PASTE": "Apply copied parameters to the active chain or group",
+                "SAVE": "Save current parameters as a named preset for other Blender files",
+                "LOAD": "Apply this user preset to the active chain or group"}.get(properties.operation, "")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(is_xbone(context.object) and context.object.is_editable and preset_owner(context))
+
+    def invoke(self, context, event):
+        if self.operation == 'SAVE':
+            return context.window_manager.invoke_props_dialog(self, title=iface_("Add Dynamics Preset"))
+        return self.execute(context)
+
+    def execute(self, context):
+        owner = preset_owner(context)
+        try:
+            if self.operation == 'COPY':
+                context.window_manager.clipboard = json.dumps(presets.capture(owner), indent=2)
+                self.report({'INFO'}, "Copied dynamics parameters")
+            elif self.operation == 'SAVE':
+                presets.save(self.name, presets.capture(owner))
+                self.report({'INFO'}, self.name.strip())
+            else:
+                data = (json.loads(context.window_manager.clipboard) if self.operation == 'PASTE' else
+                        presets.load(self.preset_id))
+                presets.apply(owner, data)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class XBD_MT_parameter_presets(bpy.types.Menu):
+    bl_label = "Dynamics Presets"
+
+    def draw(self, context):
+        group = selected_item_type(context.object.xbone_dynamics) == 'GROUP'
+        items = bpy.ops.xbone.dynamics_chain_preset.get_rna_type()
+        for item in items.properties['preset'].enum_items:
+            op = self.layout.operator("xbone.dynamics_chain_preset", text=item.name)
+            op.for_group, op.preset = group, item.identifier
+        custom = presets.library()
+        if custom:
+            self.layout.separator()
+        for label, identifier in custom:
+            op = self.layout.operator("xbone.dynamics_parameters", text=label, translate=False)
+            op.operation, op.preset_id = 'LOAD', identifier
+
+
+def draw_presets(layout, label):
+    indented(layout).menu("XBD_MT_parameter_presets", text=label, icon='PRESET')
+    row = layout.row(align=True)
+    for operation, title, icon in (('COPY', "Copy Parameters", 'COPYDOWN'),
+                                   ('PASTE', "Paste Parameters", 'PASTEDOWN'),
+                                   ('SAVE', "Add Preset", 'ADD')):
+        row.operator("xbone.dynamics_parameters", text=title, icon=icon).operation = operation
 
 
 class XBD_OT_chain_override(bpy.types.Operator):
@@ -1735,12 +2344,13 @@ class XBD_OT_copy_to_roots(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def mirrored_joints(rig, state, terminal_joints=(), tip=""):
+def mirrored_joints(rig, state, terminal_joints=(), tip="", *, children=None):
     from xbone_rigging.guide_symmetry import counterpart
 
     bones = rig.data.bones
     pairs = {}
     names = dict.fromkeys(state.names, True)
+    joint_parents = {state.names[j]: state.names[p] for j, p in enumerate(state.parents) if p >= 0}
     # An explicit stop or the saved tip can lie beyond the current nested-chain boundary.
     # A dormant tip is optional when mirroring an all-descendants chain.
     endpoints = [(entry.bone, True) for entry in terminal_joints]
@@ -1755,18 +2365,25 @@ def mirrored_joints(rig, state, terminal_joints=(), tip=""):
             names.update(dict.fromkeys(reversed(path), required))
     for name, required in names.items():
         src = bones[name]
-        parent = bones[pairs[src.parent.name]] if src.parent and src.parent.name in pairs else None
+        parent_name = src.parent.name if src.parent else None
+        if children is not None and name in joint_parents:
+            parent_name = joint_parents[name]
+        parent = bones[pairs[parent_name]] if parent_name in pairs else None
+        siblings = None
+        if parent:
+            siblings = (joint_children(rig, bones, children, parent.name)
+                        if children is not None and name in joint_parents else [b.name for b in parent.children])
         flipped = counterpart(name, 'L') or counterpart(name, 'R') or bpy.utils.flip_name(name)
         dst = bones.get(flipped) if flipped != name else None
         if dst is None:
             # Guide extrusion can give the two sides unrelated numbered joint names.
             reflected = src.head_local.copy()
             reflected.x *= -1
-            candidates = parent.children if parent else bones
+            candidates = bones if siblings is None else (bones[n] for n in siblings)
             matches = [b for b in candidates if b != src and b.use_deform == src.use_deform
                        and (b.head_local - reflected).length < 1e-5]
             dst = matches[0] if len(matches) == 1 else None
-        if dst is None or (parent and dst.parent != parent) or dst.name in pairs.values():
+        if dst is None or (siblings is not None and dst.name not in siblings) or dst.name in pairs.values():
             if not required:
                 break
             raise ValueError(f"No unique matching joint on the opposite side for {name}")
@@ -1788,10 +2405,7 @@ def plan_chain_mirrors(context, sources):
     by_root = {entry.root: i for i, entry in enumerate(topology)}
     if len(by_root) != len(topology):
         raise ValueError("Multiple chains use the same root")
-    children = {}
-    for bone in rig.pose.bones:
-        if bone.parent:
-            children.setdefault(bone.parent.name, []).append(bone.name)
+    children = bone_children(rig.pose.bones)
     handled = set()
     plans = []
     for index in sources:
@@ -1801,7 +2415,7 @@ def plan_chain_mirrors(context, sources):
             continue
         state = chain_state(rig, src, children=children)
         stops = src.terminal_joints if src.all_descendants else ()
-        pairs = mirrored_joints(rig, state, stops, src.tip)
+        pairs = mirrored_joints(rig, state, stops, src.tip, children=children if src.all_descendants else None)
         root = pairs[src.root]
         if root in handled:
             raise ValueError("Multiple chains use the opposite root")
@@ -1847,6 +2461,8 @@ def apply_chain_mirrors(rig, plans, topology):
         for name in entry.terminals:
             dst.terminal_joints.add().bone = name
         dst.group_id, dst.overrides = src.group_id, src.overrides
+        dst.enabled = src.enabled
+        copy_collider_set(src, dst)
         dst.curve_parameter = src.curve_parameter
         for field, _, _ in CHAIN_FIELDS:
             copy_parameter(src, dst, field)
@@ -2019,6 +2635,52 @@ class XBD_OT_position_follow_rebind(PositionFollowCardOperator, bpy.types.Operat
         return {'FINISHED'}
 
 
+class XBD_OT_find_bone_chain(bpy.types.Operator):
+    bl_idname = "xbone.find_bone_chain"
+    bl_label = "Find Active Bone's Dynamics Chain"
+
+    @classmethod
+    def poll(cls, context):
+        return is_xbone(context.object) and bool(context.object.xbone_dynamics.chains)
+
+    def execute(self, context):
+        rig = context.object
+        cfg = rig.xbone_dynamics
+        bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.pose.bones
+        active = bones.active if rig.mode == 'EDIT' else rig.data.bones.active
+        bone = bones.get(active.name) if active else None
+        if not bone or not bone.select:
+            selected = [b for b in bones if b.select]
+            bone = selected[0] if len(selected) == 1 else None
+        if not bone:
+            self.report({'INFO'}, "Select a bone on this armature")
+            return {'CANCELLED'}
+        # A nested root can also be the last particle of the parent chain.
+        index = next((i for i, c in enumerate(cfg.chains) if c.root == bone.name), None)
+        if index is None:
+            children = bone_children(bones)
+            for i, chain in enumerate(cfg.chains):
+                try:
+                    state = chain_state(rig, chain, bones, children)
+                except ValueError:
+                    continue
+                if bone.name in state.names:
+                    if state.names.index(bone.name) in state.drivers:
+                        index = i
+                        break
+                    if index is None:
+                        index = i
+        if index is None:
+            self.report({'INFO'}, f"{bone.name} is not in a dynamics chain")
+            return {'CANCELLED'}
+        group = chain_group(cfg.chains[index])
+        if group:
+            group.expanded = True
+            cfg.group_index = cfg.groups.find(group.name)
+        cfg.chain_index = index
+        return {'FINISHED'}
+
+
 class XBD_OT_start(bpy.types.Operator):
     bl_idname = "xbone.dynamics_start"
     bl_label = "Start Live Simulation"
@@ -2027,7 +2689,7 @@ class XBD_OT_start(bpy.types.Operator):
     def poll(cls, context):
         rig = context.object
         return bool(is_xbone(rig) and rig.mode != 'EDIT' and rig.xbone_dynamics.enabled and _session is None
-                    and not collision_view.editing())
+                    and not collision_view.editing() and any(chain_enabled(c) for c in rig.xbone_dynamics.chains))
 
     def execute(self, context):
         try:
@@ -2049,6 +2711,116 @@ class XBD_OT_stop(bpy.types.Operator):
 
     def execute(self, context):
         stop_preview()
+        return {'FINISHED'}
+
+
+class XBD_OT_timeline_preview(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_timeline_preview"
+    bl_label = "Timeline Preview"
+    bl_description = "Simulate on frame changes using the scene FPS and playback range"
+
+    @classmethod
+    def poll(cls, context):
+        return XBD_OT_start.poll(context)
+
+    def execute(self, context):
+        try:
+            start_preview(TimelinePreview(context.object, context.scene, context.view_layer))
+        except (ValueError, RuntimeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class XBD_OT_timeline_bake(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_timeline_bake"
+    bl_label = "Bake Timeline to Action"
+    bl_description = "Bake the playback range to editable bone keys and play them on this rig"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rig = context.object
+        return bool(is_xbone(rig) and rig.is_editable and rig.mode in {'POSE', 'OBJECT'} and
+                    rig.xbone_dynamics.enabled and any(chain_enabled(c) for c in rig.xbone_dynamics.chains) and
+                    not collision_view.editing() and (_session is None or _session.rig == rig))
+
+    def execute(self, context):
+        scene, rig, layer = context.scene, context.object, context.view_layer
+        frame, subframe = scene.frame_current, scene.frame_subframe
+        first, last = frame_range(scene)
+        frames = range(first, last + 1)
+        if context.screen and context.screen.is_animation_playing:
+            bpy.ops.screen.animation_cancel(restore_frame=False)
+        stop_preview()
+        wm = context.window_manager
+        wm.progress_begin(0, len(frames))
+        try:
+            scene.frame_set(first)
+            p = TimelinePreview(rig, scene, layer)
+            names = list(p.moving)
+            if not names:
+                raise ValueError("Add a chain with a driven bone")
+            poses = np.empty((len(frames), len(names), 4, 4), dtype=np.float64)
+            try:
+                timeline.suspend_bake(p)
+                p.install()
+                for i, current in enumerate(frames):
+                    p.seek(current)
+                    bones = rig.evaluated_get(layer.depsgraph).pose.bones
+                    poses[i] = [np.asarray(bones[name].matrix) for name in names]
+                    wm.progress_update(i + 1)
+            finally:
+                p.close()
+                timeline.restore_bake(p)
+            action = timeline.write_action(context, rig, names, poses, frames)
+        except (RuntimeError, ValueError, MemoryError, np.linalg.LinAlgError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            scene.frame_set(frame, subframe=subframe)
+            wm.progress_end()
+        self.report({'INFO'}, f"{action.name} · {len(frames)} frames · {len(names)} bones")
+        return {'FINISHED'}
+
+
+class XBD_OT_clear_bake(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_clear_bake"
+    bl_label = "Unbind Baked Action"
+    bl_description = "Restore the source rig and retain the baked Action in the file"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rig = context.object
+        return bool(_session is None and is_xbone(rig) and rig.is_editable and rig.xbone_dynamics.baked_target)
+
+    def execute(self, context):
+        rig = context.object
+        timeline.remove_target(rig, rig.xbone_dynamics.baked_target)
+        context.view_layer.update()
+        return {'FINISHED'}
+
+
+class XBD_OT_edit_bake(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_edit_bake"
+    bl_label = "Edit Baked Bone Keys"
+    bl_description = "Select the baked armature and expose its action keys in the timeline"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return XBD_OT_clear_bake.poll(context) and context.mode in {'OBJECT', 'POSE'}
+
+    def execute(self, context):
+        target = context.object.xbone_dynamics.baked_target
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        target.hide_set(False)
+        target.select_set(True)
+        context.view_layer.objects.active = target
         return {'FINISHED'}
 
 
@@ -2074,6 +2846,14 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
             layout.operator("xbone.dynamics_stop", icon='PAUSE')
         else:
             layout.operator("xbone.dynamics_start", icon='PLAY')
+            layout.operator("xbone.dynamics_timeline_preview", icon='TIME')
+        layout.operator("xbone.dynamics_timeline_bake", icon='ACTION')
+        target = rig.xbone_dynamics.baked_target
+        if target:
+            if target.animation_data and target.animation_data.action:
+                layout.label(text=target.animation_data.action.name, icon='ACTION', translate=False)
+            layout.operator("xbone.dynamics_edit_bake", icon='KEY_HLT')
+            layout.operator("xbone.dynamics_clear_bake", icon='UNLINKED')
         layout.prop(rig.xbone_dynamics, "gravity")
 
 
@@ -2086,11 +2866,44 @@ class XBD_MT_add(bpy.types.Menu):
         layout.operator("xbone.dynamics_edit", text="New Dynamics Group", icon='GROUP_BONE').action = 'GROUP'
 
 
+def collider_label(col, index):
+    return f"{index + 1} · {col.bone or iface_('Attachment Bone')}"
+
+
 class XBD_UL_colliders(bpy.types.UIList):
+    def filter_items(self, context, data, propname):
+        items = getattr(data, propname)
+        helper = bpy.types.UI_UL_list
+        flags = helper.filter_items_by_name(self.filter_name, self.bitflag_filter_item, items, "bone",
+                                            reverse=self.use_filter_invert)
+        if data.filter_colliders_by_selection:
+            indices = set(selected_collider_indices(data))
+            if not flags:
+                flags = [self.bitflag_filter_item] * len(items)
+            for i in range(len(items)):
+                if i not in indices:
+                    flags[i] = self.bitflag_item_never_show
+        order = helper.sort_items_by_name(items, "bone") if self.use_filter_sort_alpha else []
+        return flags, order
+
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        label = item.bone or iface_("Collider {index}").format(index=index + 1)
-        layout.label(text=label, icon='MESH_UVSPHERE' if item.shape == 'SPHERE' else 'MESH_CAPSULE',
-                     translate=False)
+        row = layout.row(align=True)
+        row.label(text=collider_label(item, index), icon='MESH_UVSPHERE' if item.shape == 'SPHERE' else 'MESH_CAPSULE',
+                  translate=False)
+        controls = row.row(align=True)
+        controls.enabled = _session is None and data.id_data.is_editable
+        controls.prop(item, "use_globally")
+        owner = selected_collider_owner(data)
+        if owner:
+            key = item.collider_id
+            group = chain_group(owner) if isinstance(owner, XBD_Chain) else None
+            inherited = collider_excluded_by_group(owner, key)
+            toggle = controls.row(align=True)
+            toggle.enabled = item.use_globally or key in owner.collider_links or bool(group and key in group.collider_links)
+            excluded = key in owner.excluded_colliders
+            op = toggle.operator("xbone.dynamics_edit", text="Exclude (Group Excluded)" if inherited else "Exclude",
+                                 icon='CHECKBOX_HLT' if excluded else 'CHECKBOX_DEHLT', emboss=False)
+            op.action, op.index = 'TOGGLE_COLLIDER', index
 
 
 def draw_parameters(layout, owner, group=None):
@@ -2118,6 +2931,16 @@ def draw_parameters(layout, owner, group=None):
             row.prop(target, "limit_backward_drift")
             if target.limit_backward_drift:
                 row.prop(target, field)
+        elif field == 'root_angle':
+            controls = indented(row)
+            controls.prop(target, "root_swing_mode")
+            controls = indented(controls)
+            if target.root_swing_mode == 'UNIFORM':
+                controls.prop(target, field, text="Angle")
+            else:
+                for i, axis in enumerate(SWING_AXES[owner.id_data.data.xbone_primary_axis]):
+                    for offset, sign in enumerate(("+", "-")):
+                        controls.prop(target, "root_swing_angles", index=2 * i + offset, text=f"Toward {sign}{axis}")
         else:
             row.prop(target, field)
 
@@ -2126,19 +2949,18 @@ def draw_group_settings(layout, context, group):
     row = layout.row()
     row.enabled = context.object.mode in {'POSE', 'EDIT'}
     row.operator("xbone.dynamics_edit", text="Add Selected Roots to Group", icon='ADD').action = 'ADD_ROOTS'
-    layout.operator_menu_enum("xbone.dynamics_chain_preset", "preset", text="Group Presets",
-                              icon='PRESET').for_group = True
+    draw_presets(layout, "Group Presets")
     layout.operator(XBD_OT_mirror_chain.bl_idname, text="Mirror Group Chains", icon='MOD_MIRROR')
     layout.use_property_split = True
     layout.prop(group, "label")
-    layout.prop(group, "lateral_mode")
+    indented(layout).prop(group, "lateral_mode")
     if group.lateral_mode != 'NONE':
-        layout.prop(group, "lateral_stiffness")
+        indented(indented(layout)).prop(group, "lateral_stiffness")
     draw_parameters(layout, group)
     header, body = layout.panel("xbone_group_depth_curves", default_closed=True)
     header.label(text="Depth Curves")
     if body:
-        draw_depth_curves(body, group, for_group=True)
+        draw_depth_curves(indented(body), group, for_group=True)
 
 
 class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
@@ -2171,22 +2993,22 @@ class XBD_PT_chains(DynamicsPanel, bpy.types.Panel):
             move = buttons.row(align=True)
             move.enabled = adjacent_chain_index(cfg, direction) is not None
             move.operator("xbone.dynamics_edit", text="", icon=icon).action = action
-        layout.operator_menu_enum(XBD_OT_chain_preset.bl_idname, "preset", text="Chain Presets", icon='PRESET')
-        layout.operator_menu_enum("xbone.dynamics_copy_to_roots", "parameter", text="Apply to Selected Roots")
+        draw_presets(layout, "Chain Presets")
+        indented(layout).operator_menu_enum("xbone.dynamics_copy_to_roots", "parameter", text="Apply to Selected Roots")
         layout.operator(XBD_OT_mirror_chain.bl_idname, icon='MOD_MIRROR')
         layout.use_property_split = True
-        anchors = layout.column()
+        anchors = indented(layout)
         anchors.enabled = _session is None
         anchors.prop_search(chain, "root", rig.data, "bones")
         anchors.prop(chain, "all_descendants")
         if not chain.all_descendants:
-            anchors.prop_search(chain, "tip", rig.data, "bones")
+            indented(anchors).prop_search(chain, "tip", rig.data, "bones")
         else:
             header = anchors.row(align=True)
             header.label(text="Terminal Joints")
             header.operator("xbone.dynamics_edit", text="", icon='ADD').action = 'TERMINAL'
             for index, entry in enumerate(chain.terminal_joints):
-                row = anchors.row(align=True)
+                row = indented(anchors).row(align=True)
                 row.prop_search(entry, "bone", rig.data, "bones", text="")
                 remove = row.operator("xbone.dynamics_edit", text="", icon='REMOVE')
                 remove.action, remove.index = 'REMOVE_TERMINAL', index
@@ -2217,7 +3039,9 @@ def tuning_target(context, chain):
     if bone is None:
         return None, None
     if _session and _session.rig == rig:
-        state = _session.chains[rig.xbone_dynamics.chain_index]
+        state = next((s for c, s in zip(_session.chain_settings, _session.chains) if c == chain), None)
+        if state is None:
+            return bone, None
     else:
         try:
             state = chain_state(rig, chain)
@@ -2298,7 +3122,8 @@ class XBD_OT_joint_override(bpy.types.Operator):
         flag = "use_" + key
         if not getattr(override, flag) and not override.is_property_set(key):
             index = next(i for i, p in enumerate(PARAMETERS) if p[0] == key)
-            setattr(override, key, inherited_values(chain, [depth])[depth][index])
+            value = inherited_values(chain, [depth])[depth][index]
+            setattr(override, key, max(value) if isinstance(value, tuple) else value)
         setattr(override, flag, not getattr(override, flag))
         return {'FINISHED'}
 
@@ -2313,7 +3138,7 @@ class ChainTuningPanel(DynamicsPanel):
 
 
 def draw_depth_curves(layout, owner, *, for_group=False):
-    layout.prop(owner, "curve_parameter")
+    indented(layout).prop(owner, "curve_parameter")
     tree = owner.depth_curves
     node = tree.nodes.get(owner.curve_parameter) if tree else None
     enabled = node is not None and not node.mute
@@ -2355,7 +3180,7 @@ class XBD_PT_joint_overrides(ChainTuningPanel, bpy.types.Panel):
     def draw(self, context):
         chain = current_chain(context)
         layout = self.layout
-        layout.prop_search(chain, "tuning_joint", context.object.data, "bones")
+        indented(layout).prop_search(chain, "tuning_joint", context.object.data, "bones")
         bone, depth = tuning_target(context, chain)
         if bone is None:
             layout.label(text="Choose a joint or select one in the viewport")
@@ -2376,13 +3201,65 @@ class XBD_PT_joint_overrides(ChainTuningPanel, bpy.types.Panel):
                 row.prop(override, key, text=label)
             else:
                 if key == 'swing':
-                    value = f"{math.degrees(value):.1f}°"
+                    value = iface_("Directional Swing") if isinstance(value, tuple) else f"{math.degrees(value):.1f}°"
                 elif key == 'radius' and context.scene.unit_settings.system != 'NONE':
                     units = context.scene.unit_settings
                     value = bpy.utils.units.to_string(units.system, 'LENGTH', value * units.scale_length, precision=3)
                 else:
                     value = f"{value:.3g}"
                 row.label(text=f"{iface_(label)}   {value}", translate=False)
+
+
+def draw_collider_adjustment(layout, context, editor):
+    draft = context.window_manager.xbone_capsule_draft
+    tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
+    row = layout.row(align=True)
+    for name, label, icon in (('builtin.move', "Move", 'ORIENTATION_GLOBAL'),
+                              ('builtin.rotate', "Rotate", 'DRIVER_ROTATIONAL_DIFFERENCE'),
+                              ('builtin.scale', "Scale", 'FULLSCREEN_ENTER')):
+        selected = bool(tool and tool.idname == name)
+        if name == 'builtin.move' and not editor.sphere:
+            row.operator("xbone.dynamics_collider_move_target", text=label, icon=icon,
+                         depress=selected and editor.target == 'WHOLE').target = 'WHOLE'
+        else:
+            op = row.operator("wm.tool_set_by_id", text=label, icon=icon, depress=selected)
+            op.name, op.space_type = name, 'VIEW_3D'
+    slot = {'builtin.move': 1, 'builtin.rotate': 2, 'builtin.scale': 3}.get(tool.idname if tool else "", 0)
+    indented(layout).prop(context.scene.transform_orientation_slots[slot], "type", text="Orientation")
+    target = editor.move_target(context)
+    if not editor.sphere:
+        row = layout.row(align=True)
+        for part, label, _ in collision_view.MOVE_TARGETS:
+            row.operator("xbone.dynamics_collider_move_target", text=label,
+                         depress=part == target).target = part
+    layout.prop(draft, "move_position")
+    if not editor.sphere and tool and tool.idname in {'builtin.rotate', 'builtin.transform'}:
+        layout.prop(draft, "world_rotation")
+    if tool and tool.idname in {'builtin.scale', 'builtin.transform'}:
+        layout.label(text="Scale from Edit Start")
+        grid = layout.grid_flow(row_major=True, even_columns=True, align=True)
+        for label, ratio in editor.shape_scale():
+            grid.label(text=f"{bpy.app.translations.pgettext_iface(label)}  ×{ratio:.4f}", translate=False)
+    if editor.feedback:
+        label, components = collision_view.feedback_display(context.scene, editor.feedback)
+        layout.label(text=label, translate=False)
+        grid = layout.grid_flow(row_major=True, even_columns=True, align=True)
+        for component in components:
+            grid.label(text=component, translate=False)
+    if not editor.sphere:
+        layout.prop(draft, "fill_color")
+        layout.prop(draft, "height")
+        layout.prop(draft, "separate")
+    layout.prop(draft, "radius", text="Start Radius" if editor.separate else "Radius")
+    if editor.separate:
+        layout.prop(draft, "end_radius")
+    row = layout.row(align=True)
+    for redo, steps, label, icon in ((False, editor.history, "Undo", 'LOOP_BACK'),
+                                     (True, editor.future, "Redo", 'LOOP_FORWARDS')):
+        button = row.row(align=True)
+        button.enabled = bool(steps)
+        button.operator("xbone.dynamics_collider_history", text=label, icon=icon).redo = redo
+    layout.operator("xbone.dynamics_finish_collider", text="Exit Adjust", icon='X')
 
 
 class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
@@ -2396,36 +3273,45 @@ class XBD_PT_colliders(DynamicsPanel, bpy.types.Panel):
         cfg = rig.xbone_dynamics
         layout.prop(cfg, "use_scene_collision")
         editor = collision_view.editing()
-        if editor and editor.rig == rig:
-            draft = context.window_manager.xbone_capsule_draft
-            layout.prop(draft, "height")
-            layout.prop(draft, "radius")
-            layout.label(text="Right-click to confirm, Esc to cancel")
+        if editor and editor.rig == rig and editor.window == context.window:
+            draw_collider_adjustment(layout, context, editor)
             return
+        layout.prop(cfg, "filter_colliders_by_selection", icon='FILTER', toggle=True)
         row = layout.row()
         row.template_list("XBD_UL_colliders", "", cfg, "colliders", cfg, "collider_index", rows=2)
         buttons = row.column(align=True)
         buttons.operator("xbone.dynamics_edit", text="", icon='ADD').action = 'COLLIDER'
-        remove = buttons.row(align=True)
-        remove.enabled = cfg.collider_index < len(cfg.colliders)
-        op = remove.operator("xbone.dynamics_edit", text="", icon='REMOVE')
+        selected = buttons.column(align=True)
+        visible_selection = collider_in_list(cfg, cfg.collider_index)
+        selected.enabled = visible_selection
+        selected.operator("xbone.dynamics_edit", text="", icon='DUPLICATE').action = 'DUPLICATE_COLLIDER'
+        op = selected.operator("xbone.dynamics_edit", text="", icon='REMOVE')
         op.action, op.index = 'REMOVE_COLLIDER', cfg.collider_index
-        if cfg.collider_index >= len(cfg.colliders):
+        if not visible_selection:
+            if cfg.filter_colliders_by_selection and not selected_collider_indices(cfg):
+                layout.label(text="No colliders assigned to this selection", icon='INFO')
             return
         collider = cfg.colliders[cfg.collider_index]
         layout.use_property_split = True
-        anchors = layout.column()
+        anchors = indented(layout)
         anchors.enabled = _session is None
         anchors.prop(collider, "shape")
         anchors.prop_search(collider, "bone", rig.data, "bones")
         if collider.shape == 'CAPSULE':
-            anchors.prop_search(collider, "end", rig.data, "bones")
+            layout.prop(collider, "fill_color")
+            indented(anchors).prop_search(collider, "end", rig.data, "bones")
+            anchors.operator("xbone.dynamics_edit", text="Fit to Attachment Bone",
+                             icon='BONE_DATA').action = 'ALIGN_CAPSULE'
             row = layout.row(align=True)
             row.prop(collider, "height")
             row.operator("xbone.dynamics_edit", text="", icon='FILE_REFRESH').action = 'AUTO_HEIGHT'
-        layout.prop(collider, "radius")
-        if collider.shape == 'CAPSULE':
-            layout.operator("xbone.dynamics_adjust_capsule", icon='GIZMO')
+            layout.prop(collider, "separate_radii")
+        separate = collider.shape == 'CAPSULE' and collider.separate_radii
+        layout.prop(collider, "radius", text="Start Radius" if separate else "Radius")
+        if separate:
+            layout.prop(collider, "end_radius")
+        label = "Adjust Capsule" if collider.shape == 'CAPSULE' else "Adjust Sphere"
+        layout.operator("xbone.dynamics_adjust_capsule", text=label, icon='GIZMO')
 
 
 class XBD_PT_debug(DynamicsPanel, bpy.types.Panel):
@@ -2453,40 +3339,90 @@ def header_stop(self, context):
         self.layout.operator("xbone.dynamics_stop", icon='PAUSE')
 
 
-classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ChainGroup, XBD_Chain, XBD_Collider, XBD_Settings,
-           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_PositionFollowTarget,
+def timeline_header(self, context):
+    if context.space_data.mode != 'TIMELINE':
+        return
+    if isinstance(_session, TimelinePreview) and context.scene == _session.scene:
+        self.layout.operator("xbone.dynamics_stop", text="", icon='PAUSE', depress=True)
+    elif XBD_OT_timeline_preview.poll(context):
+        self.layout.operator("xbone.dynamics_timeline_preview", text="", icon='PHYSICS')
+    if XBD_OT_timeline_bake.poll(context):
+        self.layout.operator("xbone.dynamics_timeline_bake", text="", icon='ACTION')
+
+
+classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ColliderLink, XBD_ChainGroup, XBD_Chain, XBD_Collider, XBD_Settings,
+           XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_parameters, XBD_MT_parameter_presets,
+           XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_PositionFollowTarget,
            XBD_OT_position_follow, XBD_OT_position_follow_add_selected, XBD_OT_position_follow_rebind,
-           XBD_OT_start, XBD_OT_stop,
+           XBD_OT_find_bone_chain, XBD_OT_start, XBD_OT_stop, XBD_OT_timeline_preview,
+           XBD_OT_timeline_bake, XBD_OT_clear_bake, XBD_OT_edit_bake,
            XBD_MT_add, XBD_UL_colliders,
            XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
            XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders, XBD_PT_debug, *collision_view.classes)
-handlers = ((bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
+handlers = ((bpy.app.handlers.frame_change_post, timeline_frame),
+            (bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.load_post, position_follow.migrate_on_load),
+            (bpy.app.handlers.load_post, migrate_collider_sets_on_load),
+            (bpy.app.handlers.blend_import_post, migrate_collider_sets_on_load),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))
 
 
+_find_keymap = []
+
+
 def register():
+    labels = {"Timeline Preview": "时间线预览", "Bake Timeline to Action": "烘焙时间线到动作",
+              "Unbind Baked Action": "解除烘焙绑定", "Edit Baked Bone Keys": "编辑烘焙骨骼关键帧",
+              "Run · Chest Support": "跑步 · 胸部主链支撑", "Run · Chest Clothing Follow": "跑步 · 胸前衣料跟随",
+              "Copy Parameters": "复制参数", "Paste Parameters": "粘贴参数", "Add Preset": "新增预设",
+              "Preset Name": "预设名称", "Add Dynamics Preset": "新增动骨预设",
+              "Filter by Selected Chain or Group": "仅显示所选骨链或组的碰撞体",
+              "Directional Swing": "分方向限制", "Uniform Swing": "统一限制",
+              **{f"Toward {sign}{axis}": f"朝局部 {sign}{axis}" for axis in "XYZ" for sign in "+-"},
+              "Use the same root swing angle in every direction": "所有方向共用一个根部摆角上限",
+              "Limit swing toward each side of the rig's primary axis": "分别限制骨链朝主轴两侧各个方向的摆动角度",
+              "Exclude (Group Excluded)": "排除（组已排除）", "Exclude Collider": "排除碰撞体",
+              "Toggle exclusion for the selected group or chain": "切换当前组或骨链对此碰撞体的排除状态",
+              "Share this collider with all groups and chains": "与所有动骨组和骨链共用此碰撞体",
+              "Show global colliders and those assigned to this group or chain": "显示公共碰撞体和当前组或骨链关联的碰撞体",
+              "No colliders assigned to this selection": "当前骨链或组没有关联碰撞体"}
+    bpy.app.translations.register(__name__, {"zh_HANS": {
+        (ctx, k): v for ctx in ("*", "Operator") for k, v in labels.items()}})
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Object.proxy_cloth_capsule = PointerProperty(type=XBD_Collider)
+    bpy.types.Object.proxy_cloth_capsules = CollectionProperty(type=XBD_Collider)
     bpy.types.Object.xbone_dynamics = PointerProperty(type=XBD_Settings)
     bpy.types.PoseBone.xbone_dynamics_override = PointerProperty(type=XBD_JointOverride)
     collision_view.register()
     for callbacks, fn in handlers:
         callbacks.append(fn)
     bpy.types.VIEW3D_HT_header.prepend(header_stop)
+    bpy.types.DOPESHEET_HT_header.append(timeline_header)
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc:
+        km = kc.keymaps.new(name="Property Editor", space_type='PROPERTIES')
+        _find_keymap.append((km, km.keymap_items.new("ui.xbone_chain_focus", 'F', 'PRESS')))
 
 
 def unregister():
     stop_preview()
+    for km, item in _find_keymap:
+        km.keymap_items.remove(item)
+    _find_keymap.clear()
     collision_view.unregister()
     bpy.types.VIEW3D_HT_header.remove(header_stop)
+    bpy.types.DOPESHEET_HT_header.remove(timeline_header)
     for callbacks, fn in handlers:
         callbacks.remove(fn)
     del bpy.types.PoseBone.xbone_dynamics_override
+    del bpy.types.Object.proxy_cloth_capsule
+    del bpy.types.Object.proxy_cloth_capsules
     del bpy.types.Object.xbone_dynamics
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    bpy.app.translations.unregister(__name__)
 
 
 if __name__ == "__main__" and not hasattr(bpy.types.Object, "xbone_dynamics"):

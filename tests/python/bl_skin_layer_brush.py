@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import bpy
 import numpy as np
 from bpy_extras.view3d_utils import location_3d_to_region_2d
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from bl_operators import skin_layers as skin
 
 
@@ -167,7 +167,8 @@ with bpy.context.temp_override(area=area, region=region):
         state.value, state.strength, event.is_tablet = 1., 1., False
 
     from bl_operators.skin_layers_tools import PAINT_OT_skin_pick
-    sample = SimpleNamespace(sample_weight=True, poll=lambda ctx: True, cancel=lambda ctx: None)
+    sample = SimpleNamespace(sample_weight=True, poll=lambda ctx: True, cancel=lambda ctx: None,
+                             report=lambda kind, msg: None)
     click = SimpleNamespace(type='LEFTMOUSE', value='PRESS', mouse_x=region.x + round(mouse.x),
                             mouse_y=region.y + round(mouse.y))
     for value in (0., .375, 1.):
@@ -196,4 +197,124 @@ with bpy.context.temp_override(area=area, region=region):
     assert mouse_brush.event_dab(c, event)
     assert 0.49 < skin.read_values(depth_mesh, key)[touched[0]] < 0.51
     assert not mouse_brush.event_dab(c, event)
-print("XBone brush passed: empty bind, direct and mirrored dabs, unpaired bone, posed subdivision cage")
+
+def check_modifier_strokes():
+    bpy.ops.object.mode_set(mode='OBJECT')
+    data = bpy.data.meshes.new("Interleaved disconnected faces")
+    # In-between values of the near face's source IDs can name vertices on the far face.
+    data.from_pydata([(1, -1, 0), (4, -1, 0), (6, -1, 0), (3, -1, 0), (4, 1, 0), (1, 1, 0)],
+                     [], [(0, 3, 5), (1, 2, 4)])
+    target = bpy.data.objects.new("Layered modifier strokes", data)
+    bpy.context.collection.objects.link(target)
+    bpy.ops.object.select_all(action='DESELECT')
+    bpy.context.view_layer.objects.active = target
+    target.select_set(True)
+    target.modifiers.new("Bind", 'ARMATURE').object = rig
+    assert bpy.ops.paint.skin_source() == {'FINISHED'}
+    assert bpy.ops.paint.skin_layer_edit(action='ADD') == {'FINISHED'}
+    bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+    context = bpy.context
+    layer = context.view_layer
+    settings = target.skin_layers
+    target.use_mesh_mirror_x = False
+    settings.brush, settings.value, settings.strength = 'HARD', .625, 1.
+    weight_key = skin.layer_key(settings, skin.current_layer(settings)) + "_" + str(settings.influence)
+    orient = context.region_data.view_rotation.to_matrix().to_4x4()
+    target.matrix_world = orient
+    op_context = SimpleNamespace(active_object=target, mode=context.mode, region=context.region,
+                                 region_data=context.region_data, area=context.area,
+                                 evaluated_depsgraph_get=context.evaluated_depsgraph_get,
+                                 window_manager=SimpleNamespace(modal_handler_add=lambda operator: None))
+
+    def stroke_at(point, brush_area, radius, expected=None):
+        settings.brush_area, settings.radius = brush_area, radius
+        layer.update()
+        xy = location_3d_to_region_2d(region, context.region_data, target.matrix_world @ Vector(point))
+        event = SimpleNamespace(type='LEFTMOUSE', value='PRESS', mouse_region_x=round(xy.x),
+                                mouse_region_y=round(xy.y), shift=False, is_tablet=False)
+        reports = []
+        tool = SimpleNamespace(report=lambda kind, message: reports.append(message))
+        before = skin.read_values(data, weight_key).copy()
+        assert op.invoke(tool, op_context, event) == {'RUNNING_MODAL'}, reports
+        values = skin.read_values(data, weight_key)
+        touched = set(np.flatnonzero(values != before))
+        if expected is None:
+            assert touched and touched <= {0, 3, 5}, (brush_area, touched)
+        else:
+            assert touched == expected, (brush_area, touched, expected)
+        assert all(values[i] == .625 for i in touched)
+        assert tool.stroke.nonzero_counts[tool.stroke.active] == np.count_nonzero(values)
+        tool.stroke.cancel()
+        np.testing.assert_array_equal(skin.read_values(data, weight_key), before)
+
+    mirror = target.modifiers.new("Unapplied mirror", 'MIRROR')
+    for brush_area in ('SURFACE', 'VOLUME'):
+        stroke_at((-1.05, -.95, 0), brush_area, 15, {0})
+    target.modifiers.remove(mirror)
+
+    solid = target.modifiers.new("Cloth thickness", 'SOLIDIFY')
+    solid.thickness, solid.offset = .5, 1.
+    for brush_area in ('SURFACE', 'VOLUME'):
+        stroke_at((1.05, -.95, .5), brush_area, 14, {0})
+    # Aim at the rim from the side, where ray_cast on the final object may return no source face.
+    target.matrix_world = orient @ Matrix.Rotation(np.radians(65), 4, 'Y')
+    stroke_at((1., -.95, .25), 'SURFACE', 20, {0})
+    target.matrix_world = orient
+    solid.thickness = .025
+    # Both displayed copies fall within the volume. Only one source changes.
+    stroke_at((1.05, -.95, .025), 'VOLUME', 15, {0})
+    target.modifiers.remove(solid)
+
+    sub = target.modifiers.new("Subdivided source", 'SUBSURF')
+    sub.subdivision_type, sub.levels = 'SIMPLE', 2
+    stroke_at((1.53, -.48, 0), 'SURFACE', 2)
+    target.modifiers.remove(sub)
+
+    mod = target.modifiers.new("Reordered points", 'NODES')
+    nt = bpy.data.node_groups.new("Brush mapping test", 'GeometryNodeTree')
+    nt.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    nt.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    src = nt.nodes.new('NodeGroupInput')
+    out = nt.nodes.new('NodeGroupOutput')
+    sort = nt.nodes.new('GeometryNodeSortElements')
+    sort.domain = 'POINT'
+    negate = nt.nodes.new('ShaderNodeMath')
+    negate.operation = 'MULTIPLY'
+    negate.inputs[1].default_value = -1
+    nt.links.new(nt.nodes.new('GeometryNodeInputIndex').outputs[0], negate.inputs[0])
+    nt.links.new(negate.outputs[0], sort.inputs['Sort Weight'])
+    nt.links.new(src.outputs['Geometry'], sort.inputs['Geometry'])
+    nt.links.new(sort.outputs['Geometry'], out.inputs['Geometry'])
+    mod.node_group = nt
+    layer.update()
+    ev = target.evaluated_get(context.evaluated_depsgraph_get()).data
+    assert [v.value for v in ev.attributes[settings.prefix].data] == [6, 5, 4, 3, 2, 1]
+    for brush_area in ('SURFACE', 'VOLUME'):
+        stroke_at((1.05, -.95, 0), brush_area, 15, {0})
+
+    join = nt.nodes.new('GeometryNodeJoinGeometry')
+    cube = nt.nodes.new('GeometryNodeMeshCube')
+    nt.links.new(sort.outputs['Geometry'], join.inputs['Geometry'])
+    nt.links.new(cube.outputs['Mesh'], join.inputs['Geometry'])
+    nt.links.new(join.outputs['Geometry'], out.inputs['Geometry'])
+    for brush_area in ('SURFACE', 'VOLUME'):
+        stroke_at((1.05, -.95, 0), brush_area, 15, {0})
+        # Generated mesh without a source must never redirect its brush hit onto vertex zero.
+        stroke_at((-.25, -.25, .5), brush_area, 10, set())
+    # Joining geometry may discard native original indices after subdivision. An interpolated
+    # integer layer marker can then look like a perfectly valid ID on the other source triangle.
+    sub = target.modifiers.new("Subdivide before joining", 'SUBSURF')
+    sub.subdivision_type, sub.levels = 'SIMPLE', 2
+    target.modifiers.move(target.modifiers.find(sub.name), target.modifiers.find(mod.name))
+    stroke_at((1.53, -.48, 0), 'SURFACE', 2)
+    remove_id = nt.nodes.new('GeometryNodeRemoveAttribute')
+    remove_id.inputs['Name'].default_value = settings.prefix
+    nt.links.new(join.outputs['Geometry'], remove_id.inputs['Geometry'])
+    nt.links.new(remove_id.outputs['Geometry'], out.inputs['Geometry'])
+    stroke_at((1.53, -.48, 0), 'SURFACE', 2)
+    stroke_at((-.25, -.25, .5), 'SURFACE', 2, set())
+
+
+with bpy.context.temp_override(area=area, region=region):
+    check_modifier_strokes()
+print("XBone brush passed: sampled source weights, modifier-generated surfaces, subdivision, masks and mirrors")

@@ -21,7 +21,7 @@ def _library():
 
 @lru_cache(maxsize=1)
 def chain_kernel():
-    fn = getattr(_library(), 'xbone_chain_step_v3', None)
+    fn = getattr(_library(), 'xbone_chain_step_v4', None)
     if fn is None:
         return None
     array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
@@ -32,7 +32,7 @@ def chain_kernel():
 
 
 def pack_capsules(colliders):
-    return np.array([(*a, *b, r) for a, b, r in colliders], dtype=np.float64).reshape(-1, 7)
+    return np.array([(*c[0], *c[1], c[2], c[-1]) for c in colliders], dtype=np.float64).reshape(-1, 8)
 
 
 @lru_cache(maxsize=1)
@@ -49,7 +49,7 @@ def fork_kernel():
 
 @lru_cache(maxsize=1)
 def lateral_kernel():
-    fn = getattr(_library(), 'xbone_lateral_step_v2', None)
+    fn = getattr(_library(), 'xbone_lateral_step_v3', None)
     if fn:
         array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
         offsets = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags='C_CONTIGUOUS')
@@ -73,7 +73,7 @@ def advance_lateral(inputs, edges, rest, factor, substeps, passes, dt, frames):
     if (any(len(s.pose) != len(s.chain.positions) or len(s.pose) != len(s.chain.previous) or
             len(s.pose) != len(s.values) for s in inputs) or pose.shape != (offsets[-1], 3) or
             x.shape != pose.shape or prev.shape != pose.shape or params.shape != (len(x), 5) or
-            caps.shape[1:] != (7,) or (old is not None and old.shape != caps.shape) or
+            caps.shape[1:] != (8,) or (old is not None and old.shape != caps.shape) or
             edges.shape[1:] != (4,) or rest.shape != (len(edges), 3)):
         raise ValueError("Invalid XBone lateral constraint buffers")
     if not lateral_kernel()(len(inputs), len(x), offsets, pose, x, prev, params, meta,
@@ -91,7 +91,7 @@ def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, fram
                           for item in (pose, state.positions, state.previous, values[1:]))
     count = len(p)
     if (count < 2 or len(state.parents) != count or p.shape != (count, 3) or x.shape != p.shape or prev.shape != p.shape or
-            params.shape != (count - 1, 5) or capsules.shape[1:] != (7,) or previous_capsules.shape != capsules.shape):
+            params.shape != (count - 1, 5) or capsules.shape[1:] != (8,) or previous_capsules.shape != capsules.shape):
         raise ValueError("Invalid XBone chain buffers")
     if state.is_linear:
         chain_kernel()(count, p, x, prev, params, previous_capsules, capsules, len(capsules), gravity_z, substeps,

@@ -4,13 +4,13 @@ from pathlib import Path
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import CollectionProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.props import CollectionProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
 from bpy.types import Header, Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Vector
 
-from . import bone_groups, builder, guides, rebuild
-from . import guide_display, mesh_bindings, selector, smart_guide
+from . import animation_manager, bone_groups, builder, guides, rebuild
+from . import guide_display, mesh_bindings, retarget, selector, smart_guide, xbiped_export
 from .resample_chain import ARMATURE_OT_resample_chain
 from .guide_symmetry import XBONE_OT_symmetrize_guide
 
@@ -552,12 +552,7 @@ def set_controls_visible(rig, show):
     return True
 
 
-class XBONE_OT_toggle_controls(Operator):
-    bl_idname = "xbone.toggle_controls"
-    bl_label = "Show Controllers"
-    bl_description = "Hide the rig controls or restore the previously visible control collections"
-    bl_options = {'UNDO'}
-
+class RigVisibilityOperator:
     @staticmethod
     def rig(context):
         target = getattr(context, "xbone_display_rig", None)
@@ -574,9 +569,27 @@ class XBONE_OT_toggle_controls(Operator):
         return bool(rig and rig.type == 'ARMATURE' and rig.get("rigging_role") == "RIG"
                     and rig.is_editable and rig.data.is_editable and not rig.data.collections.is_solo_active)
 
+
+class XBONE_OT_toggle_controls(RigVisibilityOperator, Operator):
+    bl_idname = "xbone.toggle_controls"
+    bl_label = "Show Controllers"
+    bl_description = "Hide the rig controls or restore the previously visible control collections"
+    bl_options = {'UNDO'}
+
     def execute(self, context):
         rig = self.rig(context)
         set_controls_visible(rig, not any(c.is_visible for c in control_collections(rig)))
+        return {'FINISHED'}
+
+
+class XBONE_OT_toggle_bones(RigVisibilityOperator, Operator):
+    bl_idname = "xbone.toggle_bones"
+    bl_label = "Show Bones"
+    bl_description = "Hide the skeleton and its bone groups or restore their previous visibility"
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        bone_groups.toggle_skeleton(self.rig(context).data)
         return {'FINISHED'}
 
 
@@ -588,9 +601,9 @@ def draw_rig_visibility(layout, rig):
     row.context_pointer_set("xbone_display_rig", rig)
     row.operator("xbone.toggle_controls", icon='POSE_HLT',
                  depress=any(c.is_visible for c in control_collections(rig)))
-    skeleton = rig.data.collections_all.get("Skeleton")
-    if skeleton:
-        row.prop(skeleton, "is_visible", text="Show Bones", icon='BONE_DATA', toggle=True)
+    groups = bone_groups.skeleton_collections(rig.data)
+    if groups:
+        row.operator("xbone.toggle_bones", icon='BONE_DATA', depress=any(c.is_visible for c in groups))
 
 
 class RIGGING_PT_rig(RiggingPanel, Panel):
@@ -609,6 +622,8 @@ class RIGGING_PT_rig(RiggingPanel, Panel):
         if smart_guide.XBONE_OT_edit_landmarks.poll(context):
             layout.operator("xbone.edit_landmarks")
         draw_rig_visibility(layout, obj)
+        if xbiped_export.XBONE_OT_export_xbiped_fbx.poll(context):
+            layout.operator("xbone.export_xbiped_fbx", icon='EXPORT')
         extra = obj.data.collections.get("Additional FK")
         if extra and obj.data.collections.get("Biped Display"):
             row = layout.row()
@@ -753,10 +768,14 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
 
 
 classes = (ARMATURE_OT_resample_chain, XBONE_OT_workspace, XBONE_OT_biped_guide, XBONE_OT_import_guide, XBONE_OT_new_guide,
+           xbiped_export.XBONE_OT_export_xbiped_fbx,
+           retarget.XBONE_OT_retarget_action,
+           *animation_manager.classes,
            XBONE_PG_open_pose_section, XBONE_OT_toggle_pose_section,
            XBONE_OT_copy_guide, XBONE_OT_tag_limb, XBONE_OT_add_component, XBONE_OT_build_rig,
            XBONE_OT_match_limb, XBONE_OT_edit_source_guide, XBONE_OT_return_to_rig, XBONE_OT_symmetrize_guide,
-           XBONE_OT_toggle_guide_display, XBONE_OT_toggle_controls, RIGGING_HT_header, RIGGING_PT_templates,
+           XBONE_OT_toggle_guide_display, XBONE_OT_toggle_controls, XBONE_OT_toggle_bones,
+           RIGGING_HT_header, RIGGING_PT_templates,
            *smart_guide.classes, *bone_groups.classes, RIGGING_PT_bone_groups, RIGGING_PT_guide, RIGGING_PT_rig, *mesh_bindings.classes, RIGGING_PT_hands, RIGGING_PT_pose)
 _register, _unregister = bpy.utils.register_classes_factory(classes)
 
@@ -768,6 +787,10 @@ def register():
     smart_guide.register()
     mesh_bindings.register()
     _register()
+    bpy.types.Scene.animation_manager = PointerProperty(type=animation_manager.ANIMMANAGER_PG_state)
+    bpy.types.Screen.animation_manager_list = PointerProperty(type=animation_manager.ANIMMANAGER_PG_list,
+                                                             options={'SKIP_SAVE'})
+    bpy.types.TOPBAR_MT_file_export.append(xbiped_export.menu_export)
     bpy.types.EditBone.xbone_elbow_pole_angle = FloatProperty(
         name="Initial Direction", subtype='ANGLE', soft_min=-3.141593, soft_max=3.141593,
         description="Rotate the neutral pole around the shoulder-to-wrist axis; zero follows the FK bend",
@@ -785,9 +808,12 @@ def register():
 
 
 def unregister():
+    bpy.types.TOPBAR_MT_file_export.remove(xbiped_export.menu_export)
     bpy.types.SpaceView3D.draw_handler_remove(_elbow_preview_handler, 'WINDOW')
     bpy.app.handlers.load_post.remove(add_startup_workspace)
     selector.unregister()
+    del bpy.types.Scene.animation_manager
+    del bpy.types.Screen.animation_manager_list
     del bpy.types.Armature.xbone_guide_fk_scale
     del bpy.types.EditBone.xbone_elbow_pole_angle
     del bpy.types.Screen.xbone_open_pose_sections

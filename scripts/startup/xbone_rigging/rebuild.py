@@ -4,7 +4,7 @@ import json
 
 import bpy
 
-from . import bone_groups, builder, skin_names
+from . import bone_groups, builder, skin_axes, skin_names
 from .biped_skeleton import even_samples, limb_samples
 
 
@@ -96,6 +96,15 @@ def copy_properties(source, dest, keep_values):
 
 
 def adopt(context, rig, fresh, meshes, changed):
+    # Upgrade the existing input channels before switching armatures. Collider
+    # attachments, keyed solver constraints and custom constraints then belong
+    # to the same frames as their counterparts on the fresh rig.
+    if fresh.data.get(skin_axes.VERSION) and not rig.data.get(skin_axes.VERSION):
+        bpy.ops.object.mode_set(mode='OBJECT')
+        rig.hide_set(False)
+        context.view_layer.objects.active = rig
+        rig.select_set(True)
+        skin_axes.orient(context, rig, existing=True)
     new_manifest = manifest(fresh)
     # Old files have no ownership list. Match by regenerated constraint/driver names.
     owned = json.loads(rig.get("rigging_generated", "{}"))
@@ -103,7 +112,9 @@ def adopt(context, rig, fresh, meshes, changed):
     old_arm = rig.data
     bone_groups.copy_rig_groups(old_arm, fresh.data)
     arm_name = old_arm.name
-    controls = {p.name: (p.rotation_mode, p.matrix_basis.copy()) for p in rig.pose.bones if p.custom_shape}
+    skin_inputs = {b[skin_axes.INPUT] for b in rig.data.bones if skin_axes.INPUT in b}
+    controls = {p.name: (p.rotation_mode, p.matrix_basis.copy()) for p in rig.pose.bones
+                if p.custom_shape or p.name in skin_inputs}
     for target in fresh.pose.bones:
         if target.get("elbow_glide_pivot"):
             elbow = target["joints"][1]
@@ -152,7 +163,7 @@ def adopt(context, rig, fresh, meshes, changed):
             setattr(dest, attr, getattr(source, attr))
         copy_properties(source, dest, source.custom_shape is not None)
         dest.matrix_basis = source.matrix_basis
-        if source.custom_shape and source.name in controls:
+        if source.name in controls:
             dest.rotation_mode, dest.matrix_basis = controls[source.name]
     if fresh.animation_data:
         for curve in fresh.animation_data.drivers:

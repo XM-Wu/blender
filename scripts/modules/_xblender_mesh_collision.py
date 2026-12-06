@@ -238,6 +238,8 @@ class SceneContacts:
         active = {}
         self.travel = 0.
         for obj in layer.objects:
+            if self.owner.type == 'ARMATURE' and "_xcloth_capsule" in obj:
+                continue
             if obj.type != 'MESH' or obj == self.owner or not any(
                     m.type == 'COLLISION' and m.show_viewport for m in obj.modifiers):
                 continue

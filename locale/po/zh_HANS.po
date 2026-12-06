@@ -120100,6 +120100,13 @@ msgstr "显示 Z 轴线"
 msgid "Show Bones"
 msgstr "显示骨骼"
 
+msgctxt "Operator"
+msgid "Show Bones"
+msgstr "显示骨骼"
+
+msgid "Hide the skeleton and its bone groups or restore their previous visibility"
+msgstr "隐藏骨架及其骨骼组，或恢复各组之前的可见状态"
+
 
 msgid "Display bones (disable to show motion paths only)"
 msgstr "显示骨骼 (仅禁用显示运动路径)"
@@ -169342,8 +169349,8 @@ msgid "Include All Descendants"
 msgstr "包含所有子孙关节"
 
 
-msgid "Simulate every branch below the root bone"
-msgstr "模拟根骨骼下方的所有分支"
+msgid "Simulate descendant joints, skipping rig controls and mechanism bones"
+msgstr "模拟根骨骼下方的子孙关节，跳过控制骨和机构辅助骨"
 
 
 msgid "Choose a root bone for the simulated subtree"
@@ -169491,6 +169498,13 @@ msgstr "双骨位置跟随"
 msgctxt "Operator"
 msgid "Multi-Bone Position Follow"
 msgstr "多骨位置跟随"
+
+msgctxt "Operator"
+msgid "Batch Rename Bones"
+msgstr "批量重命名骨骼"
+
+msgid "Number selected bones parent-first, continuing after unselected bones with the same base name and side"
+msgstr "按先父后子的顺序为选中骨骼编号，接在同基础名、同侧别的未选骨骼最大编号之后"
 
 msgid "Multi-Bone Position Follow"
 msgstr "多骨位置跟随"
@@ -169707,11 +169721,45 @@ msgctxt "Operator"
 msgid "Adjust Capsule"
 msgstr "调整胶囊体"
 
-msgid "Right-click to confirm, Esc to cancel"
-msgstr "右键确认，Esc 取消"
+msgctxt "Operator"
+msgid "Adjust Sphere"
+msgstr "调整球体"
 
-msgid "Open a 3D Viewport to adjust the capsule"
-msgstr "请打开 3D 视口以调整胶囊体"
+msgid "Fit to Attachment Bone"
+msgstr "贴合附着骨骼"
+
+msgctxt "Operator"
+msgid "Fit to Attachment Bone"
+msgstr "贴合附着骨骼"
+
+msgid "Leave empty to use the attachment bone's own tail"
+msgstr "留空时使用附着骨骼自身的尾端"
+
+msgid "Place the capsule from the bone's head to its tail and keep its radius"
+msgstr "让胶囊体从骨骼头端延伸到尾端，并保留当前半径"
+
+msgid "Open a 3D Viewport to adjust the collider"
+msgstr "请打开 3D 视口以调整碰撞体"
+
+msgid "Move the start and keep the end fixed"
+msgstr "移动起点，保持终点固定"
+
+msgid "Move the end and keep the start fixed"
+msgstr "移动终点，保持起点固定"
+
+msgid "Move the whole collider"
+msgstr "平移整个碰撞体"
+
+msgid "Drag outward or inward to change the radius"
+msgstr "向外或向内拖动以调整半径"
+
+msgctxt "Operator"
+msgid "Drag Collider Handle"
+msgstr "拖动碰撞体手柄"
+
+msgctxt "Operator"
+msgid "Finish Collider Adjustment"
+msgstr "结束碰撞体调整"
 
 msgid "Horizontal Connections"
 msgstr "横向连接"
@@ -169752,8 +169800,143 @@ msgstr "上移骨链"
 msgid "Move Chain Down"
 msgstr "下移骨链"
 
-msgid "Capsule: center moves, end aims and changes height, side sets radius | RMB: Confirm | Esc: Cancel"
-msgstr "胶囊体：拖动中心平移，拖动末端调整朝向与高度，拖动侧面调整半径 | 右键确认 | Esc 取消"
+msgid "Drag A or B to move one end, the center to move both, or the side to resize"
+msgstr "拖动 A 或 B 移动端点，拖动中心平移，拖动侧面调整半径"
+
+msgid "Drag the center to move or the side to resize"
+msgstr "拖动中心平移，拖动侧面调整半径"
+
+msgid "Use Move, Rotate or Scale for the whole collider. Drag colored handles to edit its shape"
+msgstr "使用移动、旋转或缩放工具调整整个碰撞体，拖动彩色手柄可编辑形状"
+
+msgid "Ctrl-drag an endpoint to snap to a bone"
+msgstr "按住 Ctrl 拖动端点可吸附到骨骼"
+
+msgid "World Position"
+msgstr "世界坐标"
+
+msgid "World Rotation"
+msgstr "世界旋转"
+
+msgctxt "Operator"
+msgid "Retarget Action"
+msgstr "重定向动作"
+
+msgid "Bake the source armature's active action to target FK controls"
+msgstr "把源骨架当前动作烘焙到目标骨架的 FK 控制器"
+
+msgid "Source Armature"
+msgstr "源骨架"
+
+msgid "Bone Map (JSON)"
+msgstr "骨骼映射（JSON）"
+
+msgid "Optional object mapping source bone names to target FK control names"
+msgstr "可选的 JSON 文件，键为源骨骼名，值为目标 FK 控制器名"
+
+msgid "Source Translation Root"
+msgstr "传递位移的源骨骼"
+
+msgid "Translation Scale"
+msgstr "位移倍率"
+
+msgid "Change the attachment while keeping the current world placement"
+msgstr "更换附着骨骼，同时保持当前世界位置和朝向"
+
+msgid "Duplicate Collider"
+msgstr "复制碰撞体"
+
+msgid "Copy the selected collider and its group and chain assignments"
+msgstr "复制所选碰撞体及其动骨组和骨链分配"
+
+msgid "Custom Collider Set"
+msgstr "自定义碰撞体集合"
+
+msgid "Use only the checked XBone colliders; an empty set disables attached collisions"
+msgstr "仅使用勾选的 XBone 碰撞体；留空时不参与附着碰撞体的碰撞"
+
+msgid "Include in Global Set"
+msgstr "加入全局集合"
+
+msgid "Attached Collider Set"
+msgstr "附着碰撞体集合"
+
+msgid "Add Dedicated Collider"
+msgstr "添加专属碰撞体"
+
+msgctxt "Operator"
+msgid "Add Dedicated Collider"
+msgstr "添加专属碰撞体"
+
+msgid "Create a collider for the selected group or chain"
+msgstr "为选中的动骨组或骨链创建碰撞体"
+
+msgid "Toggle Collider Membership"
+msgstr "切换碰撞体选用状态"
+
+msgid "Include or exclude this collider in the custom set"
+msgstr "将此碰撞体加入自定义集合或从中移除"
+
+msgid "No attached colliders selected"
+msgstr "未选用附着碰撞体"
+
+msgid "Uses the group collider set"
+msgstr "继承动骨组的碰撞体集合"
+
+msgid "Uses the global collider set"
+msgstr "使用全局碰撞体集合"
+
+msgctxt "Operator"
+msgid "Exit Adjust"
+msgstr "退出调整"
+
+msgid "Changes are saved automatically   |   Esc to exit"
+msgstr "修改自动保留   |   Esc 退出调整"
+
+msgid "Capsule viewport fill and opacity"
+msgstr "胶囊体在视口中的填充颜色和不透明度"
+
+msgid "Scale from Edit Start"
+msgstr "相对于本次编辑开始时的倍率"
+
+msgid "Whole Collider"
+msgstr "整体"
+
+msgctxt "Operator"
+msgid "Whole Collider"
+msgstr "整体"
+
+msgctxt "Operator"
+msgid "Select Move Target"
+msgstr "选择移动目标"
+
+msgid "Move both ends together"
+msgstr "同时移动两个端点"
+
+msgid "Drag to change cylinder height about the center"
+msgstr "拖动可调整圆柱高度，两端以中心为基准对称伸缩"
+
+msgid "Place the move gizmo at endpoint A"
+msgstr "将移动手柄放在端点 A"
+
+msgid "Place the move gizmo at endpoint B"
+msgstr "将移动手柄放在端点 B"
+
+msgid "Click for the move gizmo or drag endpoint A freely"
+msgstr "单击显示移动手柄，或拖动以自由移动端点 A"
+
+msgid "Click for the move gizmo or drag endpoint B freely"
+msgstr "单击显示移动手柄，或拖动以自由移动端点 B"
+
+msgid "Click A or B for its move gizmo. Click the center to move the whole collider"
+msgstr "单击 A 或 B 显示端点移动手柄，单击中心可切回整体移动"
+
+msgctxt "Operator"
+msgid "Transform Collider"
+msgstr "变换碰撞体"
+
+msgid "Shift for precision   |   Enter to apply   |   Esc to cancel"
+msgstr "按住 Shift 微调   |   回车应用   |   Esc 取消"
 
 msgid "Pose Driver"
 msgstr "姿态驱动器"
@@ -170630,5 +170813,198 @@ msgctxt "Operator"
 msgid "Retopology Bevel"
 msgstr "重拓扑倒角"
 
+msgctxt "Operator"
+msgid "Export XBiped FBX"
+msgstr "导出 XBiped FBX"
+
+msgid "Export the XBiped deform skeleton and its skin weights"
+msgstr "导出 XBiped 变形骨架及其蒙皮权重"
+
+msgid "Include Bound Meshes"
+msgstr "包含绑定网格"
+
+msgid "Export bound meshes with their active SkinTools or vertex group weights"
+msgstr "使用当前生效的 SkinTools 图层或顶点组权重导出绑定网格"
+
+msgid "Export viewport-enabled mesh modifiers and keep the armature as a skin binding"
+msgstr "应用视口中启用的网格修改器，并保留骨架蒙皮绑定"
+
+msgid "Separate End Radii"
+msgstr "分别设置两端半径"
+
+msgid "Change the radius at the end"
+msgstr "调整末端半径"
+
+msgid "Move along this axis"
+msgstr "沿此轴移动"
+
+msgctxt "Operator"
+msgid "Collider Edit History"
+msgstr "碰撞体编辑历史"
+
+msgid "Collider Move Axes"
+msgstr "碰撞体移动轴"
+
+msgid "Ctrl: snap to bone   |   Ctrl Z: undo   |   Shift: precision   |   Enter: apply   |   Esc: cancel"
+msgstr "Ctrl 吸附骨骼　|　Ctrl Z 撤销　|　Shift 精细调整　|　回车应用　|　Esc 取消"
+
+msgid "Bake the evaluated pose on each frame of the scene range"
+msgstr "在场景帧范围内逐帧烘焙解算后的姿势"
+
 msgid "Drag or type width    Wheel: Segments    LMB / Enter: Confirm    Esc: Cancel"
 msgstr "拖动或输入宽度　滚轮调整段数　左键 / 回车确认　Esc 取消"
+
+msgid "Animation Manager"
+msgstr "动画管理"
+
+msgid "Preview and retarget character actions"
+msgstr "预览和重定向角色动作"
+
+msgid "Retargeting"
+msgstr "动作重定向"
+
+msgid "Search Actions"
+msgstr "搜索动作"
+
+msgid "Target Armature"
+msgstr "目标骨架"
+
+msgid "Choose a target armature"
+msgstr "请选择目标骨架"
+
+msgctxt "Animation Manager"
+msgid "None"
+msgstr "None（无动作）"
+
+msgctxt "Operator"
+msgid "Restore Playback"
+msgstr "恢复原播放"
+
+msgctxt "Operator"
+msgid "Preview Action"
+msgstr "预览动作"
+
+msgid "Proxy Mesh Cloth"
+msgstr "代理网格布料"
+
+msgctxt "Operator"
+msgid "Add Proxy Mesh Cloth"
+msgstr "添加代理网格布料"
+
+msgid "Enable proxy cloth in the viewport and renders"
+msgstr "在视口和渲染中启用代理布料"
+
+msgctxt "Operator"
+msgid "Add Capsule Collider"
+msgstr "添加胶囊碰撞体"
+
+msgid "Add an independently editable cloth capsule at a bone or the 3D cursor"
+msgstr "在骨骼或 3D 游标处添加可独立调整的布料胶囊体"
+
+msgid "Cloth Capsule Collider"
+msgstr "布料胶囊碰撞体"
+
+msgid "Cloth Capsule Colliders"
+msgstr "布料胶囊列表"
+
+msgid "Debug Display"
+msgstr "调试显示"
+
+msgid "Preview Mode"
+msgstr "预览模式"
+
+msgid "Simulate at the timeline frame, including skipped frames"
+msgstr "按时间轴帧模拟，跳帧时补算中间帧"
+
+msgid "Simulate while the timeline is paused"
+msgstr "时间轴暂停时继续模拟"
+
+msgctxt "Operator"
+msgid "Preview Proxy Cloth"
+msgstr "预览代理布料"
+
+msgctxt "Operator"
+msgid "Bake Proxy Cloth"
+msgstr "烘焙代理布料"
+
+msgctxt "Operator"
+msgid "Stop Preview"
+msgstr "停止预览"
+
+msgid "Initial Joint"
+msgstr "初始骨骼"
+
+msgid "Leave empty to use the active joint"
+msgstr "留空时使用活动骨骼"
+
+msgid "Show Cloth Capsules"
+msgstr "显示布料胶囊体"
+
+msgid "Attachment"
+msgstr "骨骼绑定"
+
+msgid "Initialize a cloth capsule from the active joint"
+msgstr "根据活动骨骼初始化布料胶囊体"
+
+msgctxt "Operator"
+msgid "Edit Cloth Capsule List"
+msgstr "编辑布料胶囊列表"
+
+msgctxt "Operator"
+msgid "Enable Capsule Handles"
+msgstr "启用胶囊体手柄"
+
+msgid "Attachment bone is missing"
+msgstr "找不到绑定骨骼"
+
+msgid "The cloth collision collection is read-only"
+msgstr "布料碰撞集合为只读"
+
+msgid "Simulation Group"
+msgstr "模拟顶点组"
+
+msgid "Proxy Detail"
+msgstr "代理网格精度"
+
+msgid "Show Proxy Wire"
+msgstr "显示代理线框"
+
+msgctxt "Operator"
+msgid "Build Cloth Proxy"
+msgstr "生成布料代理"
+
+msgctxt "Operator"
+msgid "Rebuild Cloth Proxy"
+msgstr "重建布料代理"
+
+msgctxt "Operator"
+msgid "Remove Proxy Cloth"
+msgstr "移除代理布料"
+
+msgid "{region} region vertices · {proxy} proxy vertices"
+msgstr "模拟区域 {region} 点 · 代理网格 {proxy} 点"
+
+msgid "Topology changed. Rebuild the cloth proxy."
+msgstr "拓扑已改变，请重建布料代理。"
+
+msgctxt "Operator"
+msgid "Play Cloth from Start"
+msgstr "从起始帧播放布料"
+
+msgid "Merge Cloth Layers"
+msgstr "合并双层布面"
+
+msgid "Max Layer Gap"
+msgstr "最大层间距"
+
+msgid "Merged layer pairs: {count}"
+msgstr "已合并布面对数：{count}"
+
+msgid "Simulate matching front and back surfaces of this mesh as one sheet"
+msgstr "将网格中匹配的正反两面合并为一张布面进行模拟"
+
+msgid "Maximum separation of paired surfaces; zero chooses it from the region size and edge length"
+msgstr "允许配对的最大层间距，设为零时按区域尺寸和边长自动计算"
+
+msgid "Keep all simulation surface vertices"
+msgstr "保留模拟面上的全部顶点"

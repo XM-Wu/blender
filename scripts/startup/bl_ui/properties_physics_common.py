@@ -68,43 +68,37 @@ class PHYSICS_PT_add(PhysicButtonsPanel, Panel):
 
         obj = context.object
 
-        col = flow.column()
+        left = flow.column()
+        right = flow.column()
 
         if not obj.field or obj.field.type == 'NONE':
-            col.operator("object.forcefield_toggle", text="Force Field", icon='FORCE_FORCE')
+            left.operator("object.forcefield_toggle", text="Force Field", icon='FORCE_FORCE')
         else:
-            col.operator("object.forcefield_toggle", text="Force Field", icon='X')
+            left.operator("object.forcefield_toggle", text="Force Field", icon='X')
 
         if obj.type == 'ARMATURE' and obj.data.is_xbone and hasattr(obj, "xbone_dynamics"):
             enabled = obj.xbone_dynamics.enabled
-            op = col.operator("xbone.dynamics_edit", text="XBone Dynamics", text_ctxt=i18n_contexts.default,
+            op = left.operator("xbone.dynamics_edit", text="XBone Dynamics", text_ctxt=i18n_contexts.default,
                               icon='X' if enabled else 'PHYSICS')
             op.action = 'DISABLE' if enabled else 'ENABLE'
 
-        if obj.type == 'MESH':
-            if hasattr(obj, "volumetric_gel"):
-                enabled = obj.volumetric_gel.enabled
-                op = col.operator("object.volumetric_gel_edit", text="Volumetric Soft Body",
-                                  icon='X' if enabled else 'MOD_SOFT')
-                op.action = 'REMOVE' if enabled else 'ADD'
+        if obj.type in {'MESH', 'LATTICE', 'CURVE', 'SURFACE', 'FONT'}:
+            physics_add(left if obj.type == 'MESH' else right, context.soft_body,
+                        "Soft Body", 'SOFT_BODY', 'MOD_SOFT', True)
 
-            row = physics_add(col, context.collision, "Collision", 'COLLISION', 'MOD_PHYSICS', False)
+        if obj.type == 'MESH':
+            row = physics_add(right, context.collision, "Collision", 'COLLISION', 'MOD_PHYSICS', False)
             if row and obj.collision:
                 row.prop(obj.collision, "use", text="", icon='HIDE_OFF' if obj.collision.use else 'HIDE_ON')
 
-            physics_add(col, context.cloth, "Cloth", 'CLOTH', 'MOD_CLOTH', True)
-            physics_add(col, context.dynamic_paint, "Dynamic Paint", 'DYNAMIC_PAINT', 'MOD_DYNAMICPAINT', True)
-
-        col = flow.column()
-
-        if obj.type in {'MESH', 'LATTICE', 'CURVE', 'SURFACE', 'FONT'}:
-            physics_add(col, context.soft_body, "Soft Body", 'SOFT_BODY', 'MOD_SOFT', True)
-
-        if obj.type == 'MESH':
-            physics_add(col, context.fluid, "Fluid", 'FLUID', 'MOD_FLUIDSIM', True)
+            if hasattr(obj, "volumetric_gel"):
+                enabled = obj.volumetric_gel.enabled
+                op = right.operator("object.volumetric_gel_edit", text="Volumetric Soft Body",
+                                  icon='X' if enabled else 'MOD_SOFT')
+                op.action = 'REMOVE' if enabled else 'ADD'
 
             physics_add_special(
-                col, obj.rigid_body, "Rigid Body",
+                left, obj.rigid_body, "Rigid Body",
                 "rigidbody.object_add",
                 "rigidbody.object_remove",
                 'RIGID_BODY',
@@ -112,11 +106,26 @@ class PHYSICS_PT_add(PhysicButtonsPanel, Panel):
 
         # all types of objects can have rigid body constraint.
         physics_add_special(
-            col, obj.rigid_body_constraint, "Rigid Body Constraint",
+            right, obj.rigid_body_constraint, "Rigid Body Constraint",
             "rigidbody.constraint_add",
             "rigidbody.constraint_remove",
             'RIGID_BODY_CONSTRAINT',
         )
+
+        if obj.type == 'MESH':
+            physics_add(left, context.dynamic_paint, "Dynamic Paint", 'DYNAMIC_PAINT', 'MOD_DYNAMICPAINT', True)
+            physics_add(right, context.fluid, "Fluid", 'FLUID', 'MOD_FLUIDSIM', True)
+            physics_add(left, context.cloth, "Cloth", 'CLOTH', 'MOD_CLOTH', True)
+            if hasattr(obj, "proxy_cloth") and "_xblender_proxy_cloth" not in obj:
+                from xblender_proxy_cloth import has_proxy_cloth
+                added = has_proxy_cloth(obj)
+                row = right.row(align=True)
+                row.operator("object.remove_proxy_cloth" if added else "object.add_proxy_cloth",
+                             text="Proxy Mesh Cloth", text_ctxt=i18n_contexts.default,
+                             icon='X' if added else 'MOD_CLOTH')
+                if added:
+                    row.prop(obj.proxy_cloth, "enabled", text="", toggle=True,
+                             icon='RESTRICT_VIEW_OFF' if obj.proxy_cloth.enabled else 'RESTRICT_VIEW_ON')
 
 
 # cache-type can be 'PSYS' 'HAIR' etc. ('FLUID' uses its own cache)

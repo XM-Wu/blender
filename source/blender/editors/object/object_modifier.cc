@@ -91,6 +91,7 @@
 #include "ED_grease_pencil.hh"
 #include "ED_node.hh"
 #include "ED_object.hh"
+#include "BKE_cloth_collision_frame.hh"
 #include "ED_object_vgroup.hh"
 #include "ED_screen.hh"
 
@@ -169,9 +170,15 @@ ModifierData *modifier_add(
   }
 
   if (mti->flags & eModifierTypeFlag_Single) {
-    if (BKE_modifiers_findby_type(ob, ModifierType(type))) {
-      BKE_report(reports, RPT_WARNING, "Only one modifier of this type is allowed");
-      return nullptr;
+    for (ModifierData &md : ob->modifiers) {
+      if (md.type == type) {
+        if (type == eModifierType_Cloth &&
+            cloth_proxy_settings(ob, reinterpret_cast<ClothModifierData *>(&md))) {
+          continue;
+        }
+        BKE_report(reports, RPT_WARNING, "Only one modifier of this type is allowed");
+        return nullptr;
+      }
     }
   }
 

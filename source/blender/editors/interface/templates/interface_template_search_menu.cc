@@ -648,7 +648,9 @@ static MenuSearch_Data *menu_items_from_ui_create(bContext *C,
           SPACE_MENU_NOP(SPACE_SPREADSHEET);
           SPACE_MENU_NOP(SPACE_PROJECT);
           SPACE_MENU_NOP(SPACE_RIGGING);
+          SPACE_MENU_NOP(SPACE_ANIMATION_MANAGER);
           SPACE_MENU_NOP(SPACE_POSE_DRIVER);
+          SPACE_MENU_NOP(SPACE_SSDR);
           SPACE_MENU_NOP(SPACE_SELECTOR);
           SPACE_MENU_NOP(SPACE_WEIGHT_LAYERS);
         }

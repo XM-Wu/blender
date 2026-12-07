@@ -1008,7 +1008,12 @@ void transform_snap_reset_from_mode(TransInfo *t, wmOperator *op)
     }
   }
 
-  t->tsnap.source_operation = snap_source;
+  /* An XBone collider's pivot is the cap midpoint (or the explicitly selected endpoint).
+   * Its other transform samples measure the radius and must never become snap sources. */
+  t->tsnap.source_operation = (t->data_type == &TransConvertType_XBoneCollider &&
+                               t->mode == TFM_TRANSLATION) ?
+                                  SCE_SNAP_SOURCE_CENTER :
+                                  snap_source;
   transform_snap_flag_from_modifiers_set(t);
   setSnappingCallback(t);
 }

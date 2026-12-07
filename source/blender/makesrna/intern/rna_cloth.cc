@@ -589,6 +589,18 @@ static void rna_def_cloth_sim_settings(BlenderRNA *brna)
 
   RNA_define_lib_overridable(true);
 
+  static const EnumPropertyItem solver_items[] = {
+      {CLOTH_SOLVER_IMPLICIT, "IMPLICIT", 0, "Implicit", "Implicit mass-spring integration"},
+      {CLOTH_SOLVER_XPBD, "XPBD", 0, "XPBD", "Extended position-based cloth constraints"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "solver_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "solver_type");
+  RNA_def_property_enum_items(prop, solver_items);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Solver", "Cloth simulation method");
+  RNA_def_property_update(prop, 0, "rna_cloth_update");
+
   /* goal */
 
   prop = RNA_def_property(srna, "goal_min", PROP_FLOAT, PROP_FACTOR);

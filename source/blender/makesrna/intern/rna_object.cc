@@ -318,6 +318,7 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 #  include "BKE_brush.hh"
 #  include "BKE_camera.h"
 #  include "BKE_collection.hh"
+#  include "BKE_cloth_collision_frame.hh"
 #  include "BKE_constraint.h"
 #  include "BKE_context.hh"
 #  include "BKE_curve.hh"
@@ -1749,6 +1750,29 @@ static ModifierData *rna_Object_modifier_new(
   return md;
 }
 
+static ModifierData *rna_Object_modifier_new_cloth_proxy(Object *object, bContext *C)
+{
+  if (object->type != OB_MESH) {
+    return nullptr;
+  }
+  for (ModifierData &md : object->modifiers) {
+    if (md.type == eModifierType_Cloth && cloth_proxy_settings(object, reinterpret_cast<ClothModifierData *>(&md))) {
+      return &md;
+    }
+  }
+  /* The reduced cage has its own point cache and may coexist with surface cloth. */
+  ModifierData *md = BKE_modifier_new(eModifierType_Cloth);
+  STRNCPY_UTF8(md->name, "Proxy Cloth");
+  BKE_modifiers_add_at_end_if_possible(object, md);
+  BKE_modifiers_persistent_uid_init(*object, *md);
+  BKE_modifier_unique_name(&object->modifiers, md);
+  BKE_object_modifier_set_active(object, md);
+  DEG_id_tag_update(&object->id, ID_RECALC_GEOMETRY);
+  DEG_relations_tag_update(CTX_data_main(C));
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER | NA_ADDED, object);
+  return md;
+}
+
 static void rna_Object_modifier_remove(Object *object,
                                        bContext *C,
                                        ReportList *reports,
@@ -2605,6 +2629,12 @@ static void rna_def_object_modifiers(BlenderRNA *brna, PropertyRNA *cprop)
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   /* return type */
   parm = RNA_def_pointer(func, "modifier", "Modifier", "", "Newly created modifier");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "new_cloth_proxy", "rna_Object_modifier_new_cloth_proxy");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  RNA_def_function_ui_description(func, "Add a cloth modifier for an internal simulation cage");
+  parm = RNA_def_pointer(func, "modifier", "Modifier", "", "Internal cage simulation modifier");
   RNA_def_function_return(func, parm);
 
   /* remove modifier */

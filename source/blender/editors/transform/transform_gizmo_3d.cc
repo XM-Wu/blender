@@ -165,6 +165,7 @@ struct GizmoGroup {
 
   /* Users may change the twtype, detect changes to re-setup gizmo options. */
   int twtype_init;
+  bool used_collider_frame;
   int twtype_prev;
   int use_twtype_refresh;
 
@@ -2141,12 +2142,19 @@ static void gizmo_pivot_bind_operator(const bContext *C,
   }
 
   const short axis_type = gizmo_get_axis_type(axis_idx);
-  const bool pivot_edit = gizmo_pivot_tool_active(C) && gizmo_pivot_key_held(C, event) &&
+  const bool collider = bool(xbone_collider_draft(C));
+  const bool pivot_edit = !collider && gizmo_pivot_tool_active(C) && gizmo_pivot_key_held(C, event) &&
                           ELEM(axis_type, MAN_AXES_TRANSLATE, MAN_AXES_ROTATE);
 
   wmOperatorType *ot = nullptr;
   int mode = TFM_TRANSLATION;
-  if (pivot_edit) {
+  if (collider) {
+    ot = WM_operatortype_find("TRANSFORM_OT_xbone_collider", false);
+    mode = axis_type == MAN_AXES_SCALE ? TFM_RESIZE :
+           axis_idx == MAN_AXIS_ROT_T ? TFM_TRACKBALL :
+           axis_type == MAN_AXES_ROTATE ? TFM_ROTATION : TFM_TRANSLATION;
+  }
+  else if (pivot_edit) {
     ARegion *region = CTX_wm_region(C);
     RegionView3D *rv3d = static_cast<RegionView3D *>(region->regiondata);
     gizmo_pivot_prepare_for_edit(C, rv3d);
@@ -2170,6 +2178,9 @@ static void gizmo_pivot_bind_operator(const bContext *C,
   }
 
   PointerRNA *ptr = WM_gizmo_operator_set(gz, 0, ot, nullptr);
+  if (collider) {
+    RNA_enum_set(ptr, "mode", mode);
+  }
   if (pivot_edit) {
     RNA_enum_set(ptr, "mode", mode);
     RNA_boolean_set(ptr, "gizmo_pivot", true);
@@ -2732,6 +2743,33 @@ static void gizmogroup_hide_all(GizmoGroup *ggd)
   MAN_ITER_AXES_END;
 }
 
+bool xbone_collider_frame(const bContext *C, int transform_flags, float frame[4][4])
+{
+  PointerRNA draft = xbone_collider_draft(C);
+  if (!draft) {
+    return false;
+  }
+  RNA_float_get_array(&draft, "native_frame", frame[0]);
+  if (transform_flags == V3D_GIZMO_SHOW_OBJECT_TRANSLATE) {
+    RNA_float_get_array(&draft, "move_position", frame[3]);
+  }
+  Scene *scene = CTX_data_scene(C);
+  const int orient = BKE_scene_orientation_get_index_from_flag(scene, transform_flags);
+  if (orient != V3D_ORIENT_LOCAL) {
+    const Main &bmain = *CTX_data_main(C);
+    ViewLayer *layer = CTX_data_view_layer(C);
+    Object *ob = gizmo_3d_transform_space_object_get(bmain, scene, layer);
+    float axes[3][3];
+    calc_orientation_from_type_ex(bmain, scene, layer, CTX_wm_view3d(C), CTX_wm_region_view3d(C),
+                                  ob, OBEDIT_FROM_OBACT(ob), orient,
+                                  scene->toolsettings->transform_pivot_point, axes);
+    for (int axis = 0; axis < 3; axis++) {
+      copy_v3_v3(frame[axis], axes[axis]);
+    }
+  }
+  return true;
+}
+
 static void WIDGETGROUP_gizmo_draw_prepare(const bContext *C, wmGizmoGroup *gzgroup)
 {
   GizmoGroup *ggd = static_cast<GizmoGroup *>(gzgroup->customdata);
@@ -2748,7 +2786,19 @@ static void WIDGETGROUP_gizmo_draw_prepare(const bContext *C, wmGizmoGroup *gzgr
 
   int twtype_vis = ggd->twtype_draw != 0 ? ggd->twtype_draw : ggd->twtype;
   if (!is_modal) {
-    const bool pivot_edit = gizmo_pivot_tool_active(C) && gizmo_pivot_key_held(C, nullptr);
+    const bool collider = xbone_collider_frame(C, ggd->twtype_init, rv3d->twmat);
+    if (collider) {
+      ggd->used_collider_frame = true;
+      rv3d->twdrawflag = short(0xFFFF);
+      ggd->all_hidden = false;
+      gizmogroup_refresh_from_matrix(gzgroup, rv3d->twmat, nullptr, false);
+    }
+    else if (ggd->used_collider_frame) {
+      ggd->used_collider_frame = false;
+      gizmogroup_init_properties_from_twtype(gzgroup);
+      WIDGETGROUP_gizmo_refresh(C, gzgroup);
+    }
+    const bool pivot_edit = !collider && gizmo_pivot_tool_active(C) && gizmo_pivot_key_held(C, nullptr);
     twtype_vis = pivot_edit ? (V3D_GIZMO_SHOW_OBJECT_TRANSLATE | V3D_GIZMO_SHOW_OBJECT_ROTATE) :
                               ggd->twtype;
     if (pivot_edit != ggd->pivot_editing_draw || twtype_vis != ggd->twtype_draw) {
@@ -2808,7 +2858,7 @@ static void WIDGETGROUP_gizmo_draw_prepare(const bContext *C, wmGizmoGroup *gzgr
   MAN_ITER_AXES_END;
 
   /* Refresh handled above when using view orientation. */
-  if (!equals_m3m3(viewinv_m3, ggd->prev.viewinv_m3)) {
+  if (!ggd->used_collider_frame && !equals_m3m3(viewinv_m3, ggd->prev.viewinv_m3)) {
     {
       Scene *scene = CTX_data_scene(C);
       const TransformOrientationSlot *orient_slot = BKE_scene_orientation_slot_get_from_flag(
@@ -2952,6 +3002,15 @@ static void WIDGETGROUP_gizmo_invoke_prepare(const bContext *C,
     }
   }
 
+  if (xbone_collider_draft(C)) {
+    if (gzop_active && axis_idx != MAN_AXIS_ROT_C && axis_idx != MAN_AXIS_ROT_T) {
+      /* The combined tool can display a different orientation slot from the individual tool. */
+      float axes[3][3];
+      copy_m3_m4(axes, CTX_wm_region_view3d(C)->twmat);
+      RNA_float_set_array(&gzop_active->ptr, "orient_matrix", axes[0]);
+    }
+    return;
+  }
   gizmo_pivot_invoke_apply(C, gzgroup, gz);
 
   /* Match the drawn gizmo: rotate and scale around the geometry center. A custom pivot, or an

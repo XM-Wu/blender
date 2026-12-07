@@ -100,11 +100,11 @@ def test_armature():
     channelbag = action.layers[0].strips[0].channelbag(rig.animation_data.action_slot)
     assert all(fc.data_path == 'pose.bones["Limb_002"].location' for fc in channelbag.fcurves)
 
-    # A name owned outside the selection must fail before changing any bone or skin binding.
+    # An unrelated group must still fail before changing any bone or skin binding.
     rig.data.bones["Untouched"].name = "Blocked_003"
     mesh.vertex_groups.new(name="Cloth_001")
     names = set(arm.bones.keys())
-    for base in ("Cloth", "Blocked", "骨" * 30, "   "):
+    for base in ("Cloth", "骨" * 30, "   "):
         try:
             bpy.ops.armature.batch_rename_hierarchy(base_name=base)
         except RuntimeError:
@@ -112,6 +112,56 @@ def test_armature():
         else:
             raise AssertionError(f"Expected rejection for {base!r}")
         assert set(arm.bones.keys()) == names and constraint.subtarget == "Limb_002"
+    # Existing numbers are reserved even when the series has gaps.
+    assert bpy.ops.armature.batch_rename_hierarchy(base_name="Blocked") == {'FINISHED'}
+    assert {"Blocked_003", "Blocked_004", "Blocked_005", "Blocked_006"} <= set(arm.bones.keys())
+    assert constraint.subtarget == "Blocked_005"
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def test_extend_chain():
+    bpy.ops.mesh.primitive_plane_add()
+    mesh = bpy.context.object
+    bpy.ops.object.armature_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    parent = bones.active
+    for i in range(1, 6):
+        child = bones.new(f"First.{i:03}")
+        child.head, child.tail = parent.tail, (0, 0, i + 1)
+        child.parent = parent
+        parent = child
+    bpy.ops.armature.select_all(action='SELECT')
+    rename = bpy.ops.armature.batch_rename_hierarchy
+    assert rename(base_name="myjoint", side='LEFT') == {'FINISHED'}
+    existing = [f"myjoint_{i:03}_L" for i in range(1, 7)]
+    assert all(name in bones for name in existing)
+
+    for i, name in enumerate(("myjoint_999_R", "myjoint_250", "myjoint_extra_085_L", "myjoint_500_L.001")):
+        bone = bones.new(name)
+        bone.head, bone.tail = (i, 0, 0), (i, 1, 0)
+    parent = bones[existing[-1]]
+    new_names = ["joint.001", "joint.002", "joint.003"]
+    for i, name in enumerate(new_names, 7):
+        child = bones.new(name)
+        child.head, child.tail = parent.tail, (0, 0, i)
+        child.parent = parent
+        parent = child
+    mesh.modifiers.new("Deform", 'ARMATURE').object = rig
+    mesh.vertex_groups.new(name=new_names[0]).add([0], .75, 'REPLACE')
+    chain = rig.xbone_dynamics.chains.add()
+    chain.root, chain.tip = new_names[0], new_names[-1]
+    select_edit(rig.data, new_names)
+    assert rename(base_name="myjoint", side='LEFT') == {'FINISHED'}
+    added = [f"myjoint_{i:03}_L" for i in range(7, 10)]
+    assert [bones[name].parent.name for name in added] == [existing[-1], *added[:2]]
+    assert all(name in bones for name in existing)
+    assert (chain.root, chain.tip) == (added[0], added[2])
+    assert mesh.vertex_groups[added[0]].weight(0) == .75
+    # Redoing the same batch leaves its numbers available. Right-side numbering can grow past 999.
+    assert rename(base_name="myjoint", side='LEFT') == {'CANCELLED'}
+    assert rename(base_name="myjoint", side='RIGHT') == {'FINISHED'}
+    assert (chain.root, chain.tip) == ("myjoint_1000_R", "myjoint_1002_R")
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
@@ -285,6 +335,7 @@ def test_multiple_armatures():
 
 if __name__ == "__main__":
     test_armature()
+    test_extend_chain()
     test_xbone()
     test_shared_weight_conflict()
     test_general_batch_autonumber()

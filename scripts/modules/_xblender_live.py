@@ -6,6 +6,12 @@ import time
 import bpy
 
 
+def indented(layout):
+    row = layout.row(align=True)
+    row.separator(factor=1.0)
+    return row.column()
+
+
 class PreviewClock:
     def __init__(self, step, max_steps):
         self.step = step

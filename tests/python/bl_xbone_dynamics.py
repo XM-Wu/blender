@@ -255,6 +255,8 @@ def verify_native_capsule_steps(cfg):
         pose = [v + offset for v in rest]
         current = [(a + offset, b + offset + Vector((.01 * math.sin(frame * .2), 0, 0)), r)
                    for a, b, r in caps]
+        if frame >= 8:
+            current = [(*cap, .015 + .01 * math.sin(frame * .2)) for cap in current]
         start = py.positions[0].copy()
         # Compare integrations of the same input interval from the same
         # particle state, rather than accumulating round-off over many impacts.
@@ -549,6 +551,74 @@ def verify_depth_tuning(rig):
         assert bpy.ops.xbone.dynamics_edit(action='REMOVE_CHAIN', index=0) == {'FINISHED'}
         assert tree_name not in bpy.data.node_groups
     print("PASS editable depth curves, live per-joint overrides, fork isolation, undo, rename and reload")
+
+
+def verify_descendants_skip_controls():
+    from _xbone_collision_view import bone_shapes
+    from xbone_rigging.bone_groups import CONTROL_GATE
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    arm = rig.data
+    edit = arm.edit_bones
+    edit.active.name = "Mount"
+    fk = arm.collections.new("Additional FK")
+    hidden_fk = arm.collections.new("Hidden controllers", parent=fk)
+    hidden_fk[CONTROL_GATE] = True
+
+    def joint(name, parent, head, *, deform=True, collection=None):
+        b = edit.new(name)
+        b.head, b.tail = head, Vector(head) + Vector((0., .1, 0.))
+        b.parent, b.use_deform = edit[parent], deform
+        if collection:
+            collection.assign(b)
+
+    for side, x in (('L', 1.), ('R', -1.)):
+        root, mid, tip = (n + '.' + side for n in ("Root", "Mid", "Tip"))
+        joint(root, "Mount", (x, 0., 0.))
+        parent = root
+        if side == 'L':
+            joint("Renamed controller", root, (x, .1, 0.), deform=False, collection=fk)
+            parent = "Renamed controller"
+        joint(mid, parent, (x, .2, 0.))
+        joint(tip, mid, (x, .4, 0.), deform=False)  # An unweighted end joint is still a valid particle.
+    joint("Duplicate input", "Root.L", (1., .2, 0.), deform=False, collection=hidden_fk)
+    joint("MCH.Output", "Mid.L", (1., .4, 0.), deform=False)
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    assert dynamics.add_selected_roots(rig, [edit["Root.R"]], ensure_group=False) == 1
+    right = cfg.chains[0]
+    assert right.tip == "Tip.R"
+    assert dynamics.add_selected_roots(rig, [edit["Root.L"]], ensure_group=False) == 1
+    left = cfg.chains[1]
+    assert left.tip == "Tip.L"
+    expected = ["Root.L", "Mid.L", "Tip.L"]
+    assert dynamics.chain_state(rig, left, edit).names == expected
+    left.terminal_joints.add().bone = "Mid.L"
+    assert dynamics.chain_state(rig, left, edit).names == expected[:2]
+    left.terminal_joints.clear()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert len(bone_shapes(rig, rig.evaluated_get(bpy.context.evaluated_depsgraph_get()))) == 4
+    cfg.chain_index = 0
+    assert bpy.ops.xbone.dynamics_mirror_chain() == {'FINISHED'}
+    left = cfg.chains[1]
+    assert dynamics.chain_state(rig, left).names == expected
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        p = dynamics._session
+        p.tick(2)
+        evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        state = p.chains[1]
+        assert state.names == expected and list(state.parents) == [-1, 0, 1]
+        for i, name in enumerate(expected):
+            assert (evaluated.pose.bones[name].head - state.positions[i]).length < 3e-5
+        assert all(not rig.pose.bones[n].constraints for n in ("Renamed controller", "Duplicate input", "MCH.Output"))
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    left.all_descendants = False
+    assert dynamics.chain_state(rig, left).names == ["Root.L", "Renamed controller", "Mid.L", "Tip.L"]
+    print("PASS: descendant chains skip controls in edit, mirror, overlay and simulation, keeping real branches and tips")
 
 
 def verify_subtree():
@@ -907,6 +977,35 @@ def verify_nested_chains():
         traces.append(trace)
     assert max((a - b).length for a, b in zip(*traces)) < .0001
 
+    # This collider follows a simulated joint through a constraint. It must
+    # be sampled from the authored graph, even when the previous pose is live.
+    con.influence = 1.
+    collider = cfg.colliders.add()
+    collider.shape, collider.bone, collider.radius = 'CAPSULE', display.name, .012
+    traces = []
+    for staged in (True, False):
+        rig.location, ctrl.rotation_euler.z = base, 0
+        p = dynamics.Preview(rig, bpy.context.scene, bpy.context.view_layer)
+        if staged:
+            p.direct_links = False
+        p.install()
+        trace = []
+        try:
+            for steps in (0, 1, 3, 2, 4, 1):
+                rig.location.x += .002
+                ctrl.rotation_euler.z += .02
+                p.tick(steps)
+                start, end, _ = next(iter(p.collider_sample.values()))
+                trace.extend((start.copy(), end.copy()))
+                trace.extend(point.copy() for chain in p.chains for point in chain.positions)
+                evaluated = rig.evaluated_get(p.layer.depsgraph)
+                trace.extend(evaluated.pose.bones[n].head.copy() for c in p.chains for n in c.names)
+            assert bool(p.state["_xbone_fk_rig_uid"]) == (not staged)
+        finally:
+            p.close()
+        traces.append(trace)
+    assert max((a - b).length for a, b in zip(*traces)) < .0001
+
 
 def verify_dynamics_groups():
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -1199,6 +1298,747 @@ def verify_group_mirror():
     print("PASS: grouped and single chain mirroring, nested roots, repeat and failure rollback")
 
 
+def verify_collider_editing():
+    from _xbone_collision import capsule
+    from _xbone_collision_view import CapsuleEdit
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    spine = bones.active
+    spine.name, spine.head, spine.tail = "Spine", (0, 0, 0), (0, 0, 1)
+    for x in (-1, 1):
+        child = bones.new(f"Branch {x}")
+        child.head, child.tail, child.parent = (x, 0, 1), (x, 1, 1), spine
+    control = bones.new("FK.Spine")
+    control.head, control.tail, control.parent = spine.tail, (0, 1, 1), spine
+    control.use_connect, control.use_deform = True, False
+    bpy.ops.armature.select_all(action='DESELECT')
+    bones.active, spine.select = spine, True
+    edit = bpy.ops.xbone.dynamics_edit
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    cfg = rig.xbone_dynamics
+    col = cfg.colliders[0]
+    assert col.bone == spine.name and not col.end
+    assert (capsule(rig, col)[1] - spine.tail).length < 1e-6
+    bones["Branch 1"].select = True
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    assert cfg.colliders[1].end == "Branch 1"
+    bones["Branch 1"].select = False
+    bones["Branch -1"].use_connect = True
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    assert cfg.colliders[2].end == "Branch -1"
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg.collider_index = 1
+    col = cfg.colliders[1]
+    col.height, col.offset, col.axis_rotation = .7, (.2, 0, 0), (0, 1, 0, 0)
+    col.radius = .33
+    assert edit(action='ALIGN_CAPSULE') == {'FINISHED'}
+    a, b, radius = capsule(rig, col)
+    assert not col.end and "cylinder_height" not in col
+    assert (a - rig.pose.bones["Spine"].head).length < 1e-6
+    assert (b - rig.pose.bones["Spine"].tail).length < 1e-6 and abs(radius - .33) < 1e-6
+    for shape in ('CAPSULE', 'SPHERE'):
+        col.shape = shape
+        draft = CapsuleEdit(bpy.context, rig, col)
+        delta = Vector((.3, -.1, .5))
+        radial = Vector((1, 0, 0))
+        start, end, _ = capsule(rig, col)
+        draft.move('MOVE', delta, radial)
+        assert max((draft.a - start - delta).length, (draft.b - end - delta).length) < 1e-6
+        if shape == 'CAPSULE':
+            draft.move('START', -delta, radial)
+            assert (draft.a - start).length < 1e-6 and (draft.b - end - delta).length < 1e-6
+            draft.move('END', -delta, radial)
+            assert (draft.a - start).length < 1e-6 and (draft.b - end).length < 1e-6
+        draft.move('RADIUS', .2 * radial, radial)
+        assert abs(draft.radius - radius - .2) < 1e-6 and abs(col.radius - radius) < 1e-6
+    # Removing the active item keeps the same index when the next item takes
+    # its place. The collection edit must explicitly invalidate the viewport.
+    from unittest.mock import patch
+    from _xbone_collision_view import draw_overlay
+
+    cfg.enabled = True
+    area = next(area for area in bpy.context.screen.areas if area.type == 'VIEW_3D')
+
+    def drawn_shapes(*, filled=False):
+        with bpy.context.temp_override(area=area), patch("gpu.state"), patch("_xbone_collision_view._draw_capsules") as draw:
+            draw_overlay()
+            return sum(len(call.args[0]) for call in draw.call_args_list if call.kwargs.get("filled", False) == filled)
+
+    assert drawn_shapes() == 3
+    assert drawn_shapes(filled=True) == 2  # Sphere stays a wire. Both capsules have a fill.
+    cfg.colliders[0].fill_color = (.2, .3, .4, 0.)
+    assert drawn_shapes(filled=True) == 1 and drawn_shapes() == 3
+    with patch.object(dynamics, "redraw_preview_controls") as redraw:
+        assert edit(action='REMOVE_COLLIDER', index=1) == {'FINISHED'}
+        redraw.assert_called()
+        assert cfg.collider_index == 1 and [c.end for c in cfg.colliders] == ["", "Branch -1"]
+        assert drawn_shapes() == 2
+        assert edit(action='REMOVE_COLLIDER', index=1) == {'FINISHED'}
+        redraw.reset_mock()
+        assert edit(action='REMOVE_COLLIDER', index=0) == {'FINISHED'}
+        redraw.assert_called()
+        assert not cfg.colliders and cfg.collider_index == 0
+        assert drawn_shapes() == 0
+    print("PASS: branched capsule attachment, fit to bone, independent endpoint, move and radius handles")
+
+
+def verify_collider_gizmo_history():
+    import _xbone_collision_view as view
+    from _xbone_collision import capsule, tapered_contact
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add()
+    rig = bpy.context.object
+    rig.xbone_dynamics.enabled = True
+    bone = rig.data.bones[0]
+    rig.data.bones.active = bone
+    rig.rotation_euler.z = .7
+    bpy.context.view_layer.update()
+    assert bpy.ops.xbone.dynamics_edit(action='COLLIDER') == {'FINISHED'}
+    bpy.ops.ed.undo_push(message="Created collider")
+    col = rig.xbone_dynamics.colliders[0]
+    ed = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+    initial = ed.snapshot()
+    assert (ed.world_rotation() @ Vector((0, 1, 0)) - ed.axis).length < 1e-6
+    # Drive Blender's transform engine in the viewport context, with the rig still selected.
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    wm = bpy.context.window_manager
+    wm["_xbone_collider_edit"] = True
+    with bpy.context.temp_override(area=area, region=region):
+        transform = bpy.ops.transform.xbone_collider
+        assert transform.poll()
+        shift = Vector((.13, -.29, .42))
+        rig_matrix = rig.matrix_world.copy()
+        assert transform(mode='TRANSLATION', value=(*shift, 0.)) == {'FINISHED'}
+        assert ed.feedback[0] == 'WHOLE' and (Vector(ed.feedback[1]) - shift).length < 1e-5
+        assert max((ed.a - initial[0] - shift).length, (ed.b - initial[1] - shift).length) < 1e-5
+        mid = (ed.a + ed.b) * .5
+        before_rot = ed.b - ed.a
+        # Rotate about an axis perpendicular to this particular test bone.
+        axis_index = min(range(3), key=lambda i: abs(before_rot[i]))
+        mask = tuple(i == axis_index for i in range(3))
+        assert transform(mode='ROTATION', value=(math.pi/2, 0., 0., 0.), constraint_axis=mask) == {'FINISHED'}
+        assert ed.feedback[0] == 'ROTATE' and abs(ed.feedback[1][0] - math.pi/2) < 1e-6
+        from mathutils import Matrix
+        expected = Matrix.Rotation(math.pi/2, 3, "XYZ"[axis_index]) @ before_rot
+        assert (ed.b - ed.a - expected).length < 1e-5 and abs(ed.radius - initial[3]) < 1e-6
+        assert ((ed.a + ed.b)*.5 - mid).length < 1e-5
+        ed.set_field('separate', True)
+        ed.set_field('end_radius', .44)
+        assert transform(mode='RESIZE', value=(2., 2., 2., 0.)) == {'FINISHED'}
+        assert ed.feedback == ('SCALE', (2., 2., 2.))
+        assert (ed.b-ed.a-expected*2).length < 1e-5
+        assert abs(ed.radius-2*initial[3]) < 1e-5 and abs(ed.end_radius-.88) < 1e-5
+        assert ((ed.a + ed.b)*.5 - mid).length < 1e-5 and rig.matrix_world == rig_matrix
+        assert len(ed.history) == 5
+        while ed.history:
+            ed.undo()
+        assert ed.snapshot() == initial
+        rig, col = ed.rig, ed.collider
+        bpy.ops.object.mode_set(mode='EDIT')
+        rest = [(b.head.copy(), b.tail.copy()) for b in rig.data.edit_bones]
+        slot = bpy.context.scene.transform_orientation_slots[0]
+        slot.type = 'LOCAL'
+        assert transform(mode='RESIZE', value=(1., 2., 1., 0.)) == {'FINISHED'}
+        assert ((ed.b - ed.a) - 2 * (initial[1] - initial[0])).length < 1e-5
+        assert abs(ed.radius - initial[3]) < 1e-5
+        assert [(b.head, b.tail) for b in rig.data.edit_bones] == rest
+        ed.undo()
+        bpy.ops.object.mode_set(mode='OBJECT')
+        rig, col = ed.rig, ed.collider
+        bpy.context.scene.transform_orientation_slots[0].type = 'GLOBAL'
+        col.shape = 'SPHERE'
+        sphere = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+        center = sphere.a.copy()
+        assert transform(mode='RESIZE', value=(1., 8., 1., 0.)) == {'FINISHED'}
+        assert (sphere.a-center).length < 1e-5 and sphere.b == sphere.a
+        assert abs(sphere.radius - initial[3]*2) < 1e-5
+        sphere.undo()
+        rig, col = sphere.rig, sphere.collider
+        col.shape = 'CAPSULE'
+        view._editor = ed
+        ed.rig, ed.collider = rig, col
+        draft = wm.xbone_capsule_draft
+        for target, index in (('START', 0), ('END', 1)):
+            assert bpy.ops.xbone.dynamics_collider_move_target(target=target) == {'FINISHED'}
+            assert (draft.move_position - initial[index]).length < 1e-6
+            assert transform(mode='TRANSLATION', value=(*shift, 0.)) == {'FINISHED'}
+            assert ed.feedback[0] == target
+            assert (ed.position(target) - initial[index] - shift).length < 1e-6
+            assert ed.snapshot()[1-index] == initial[1-index] and ed.radius == initial[3]
+            # Exact coordinate input uses the same target and has its own undo step.
+            draft.move_position = initial[index] - shift
+            assert (ed.position(target) - initial[index] + shift).length < 1e-6
+            assert ed.snapshot()[1-index] == initial[1-index]
+            ed.undo()
+            ed.undo()
+            assert ed.snapshot() == initial
+        assert bpy.ops.xbone.dynamics_collider_move_target(target='WHOLE') == {'FINISHED'}
+        assert (draft.move_position - (ed.a + ed.b)*.5).length < 1e-6
+        assert (draft.world_rotation.to_quaternion() @ Vector((0, 1, 0)) - ed.axis).length < 1e-5
+    del wm["_xbone_collider_edit"]
+    # Exercise the drag modal directly, without injecting events into a window.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from mathutils import Quaternion
+    drag = SimpleNamespace(session=ed, part='END', radial=ed.axis, previous_feedback=None,
+                           depth=ed.b.copy(), saved=ed.snapshot(), offset=Vector(), mouse=Vector((0, 0)),
+                           segments=[])
+    ctx = SimpleNamespace(region=None, region_data=SimpleNamespace(view_rotation=Quaternion()),
+                          preferences=bpy.context.preferences)
+    event = SimpleNamespace(type='MOUSEMOVE', value='NOTHING', mouse_region_x=1, mouse_region_y=2,
+                            ctrl=False, oskey=False, shift=False)
+    with patch.object(view, 'region_2d_to_location_3d', side_effect=lambda r, v, xy, p: Vector((*xy, 0))):
+        view.XBD_OT_drag_collider.modal(drag, ctx, event)
+        assert (ed.b - initial[1] - Vector((1, 2, 0))).length < 1e-6 and ed.a == initial[0]
+        snap = Vector((.4, .6, .8))
+        drag.segments = [((snap, Vector((1, 2)), 1.), (snap, Vector((1, 2)), 1.))]
+        event.ctrl = True
+        view.XBD_OT_drag_collider.modal(drag, ctx, event)
+        assert (ed.b - snap).length < 1e-6
+    view.XBD_OT_drag_collider.cancel(drag, ctx)
+    assert ed.snapshot() == initial and not ed.history
+    delta = Vector((.2, .4, -.1))
+    ed.move('MOVE', delta, ed.axis)
+    ed.record(initial)
+    translated = ed.snapshot()
+    ed.set_field('separate', True)
+    ed.set_field('end_radius', .44)
+    ed.undo()
+    assert ed.separate and ed.end_radius == ed.radius
+    ed.undo()
+    assert ed.snapshot() == translated
+    ed.undo()
+    ed.undo()
+    assert ed.snapshot() == initial and len(ed.rig.xbone_dynamics.colliders) == 1
+    for _ in range(3):
+        ed.undo(redo=True)
+    assert abs(ed.end_radius - .44) < 1e-6 and ed.snapshot()[0] == translated[0]
+    assert bpy.ops.xbone.dynamics_finish_collider() == {'FINISHED'}
+    rig = bpy.context.object
+    col = rig.xbone_dynamics.colliders[0]
+    assert capsule(rig, col)[-1] == col.end_radius and abs(col.end_radius - .44) < 1e-6
+    # Exiting creates no extra step. Scene undo restores the preceding edit.
+    bpy.ops.ed.undo()
+    rig = bpy.context.object
+    col = rig.xbone_dynamics.colliders[0]
+    assert col.separate_radii and abs(col.end_radius - col.radius) < 1e-6
+    bpy.ops.ed.redo()
+    rig = bpy.context.object
+    col = rig.xbone_dynamics.colliders[0]
+    assert abs(col.end_radius - .44) < 1e-6
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "taper.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.context.object
+        col = rig.xbone_dynamics.colliders[0]
+        assert col.separate_radii and abs(capsule(rig, col)[3] - .44) < 1e-6
+
+    # At the midpoint on screen, a perspective-projected segment is not halfway in world space.
+    a, b = Vector((0, 0, 0)), Vector((3, 0, 0))
+    segments = [((a, Vector((0, 0)), 1.), (b, Vector((60, 0)), 2.))]
+    assert view.snap_to_bone(segments, Vector((30, 2)), 8) == Vector((1, 0, 0))
+    assert view.snap_to_bone(segments, Vector((55, 1)), 8) == b
+    assert view.snap_to_bone(segments, Vector((30, 12)), 8) is None
+    edge, axis = Vector((0, 1, 0)), Vector((1, 0, 0))
+    for x, touches in ((0., False), (1., True)):
+        _, _, depth = tapered_contact(edge, Vector((x, -.5, .15)), axis, .05, .20)
+        assert (depth > 0.) == touches
+    print("PASS: collider gesture and scene undo/redo, local axes, perspective bone snapping and tapered contacts")
+
+
+def verify_collider_numeric_rotation_and_color():
+    import _xbone_collision_view as view
+    from _xbone_collision import capsule
+    from mathutils import Euler, Quaternion
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    root = bones.active
+    root.name = "Mount"
+    child = bones.new("Offset end")
+    child.head, child.tail, child.parent = (.3, .7, .1), (.3, 1., .1), root
+    bpy.ops.object.mode_set(mode='OBJECT')
+    rig.rotation_euler = (.3, .2, -.4)
+    rig.scale = (1.4, .8, 1.)
+    bpy.context.view_layer.update()
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    col = cfg.colliders.add()
+    col.shape, col.bone, col.end = 'CAPSULE', 'Mount', 'Offset end'
+    col.axis_rotation = Quaternion((0, 0, 1), .33)
+    ed = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+    initial = ed.snapshot()
+    draft = bpy.context.window_manager.xbone_capsule_draft
+    center, length = (ed.a + ed.b) * .5, (ed.b - ed.a).length
+    angles = Euler(tuple(math.radians(d) for d in (20., 35., -70.)))
+    draft.world_rotation = angles
+    assert max(abs(x-y) for x, y in zip(draft.world_rotation, angles)) < 1.e-5
+    assert ((ed.a + ed.b)*.5 - center).length < 1.e-5 and abs((ed.b-ed.a).length - length) < 1.e-5
+    assert (ed.axis - angles.to_quaternion() @ Vector((0, 1, 0))).length < 1.e-5
+    # A pure twist changes the numeric rotation and the local gizmo axes with fixed cap centers.
+    twist = angles.to_quaternion() @ Quaternion((0, 1, 0), .81)
+    a, b = ed.a.copy(), ed.b.copy()
+    draft.world_rotation = twist.to_euler()
+    assert (ed.a-a).length < 1.e-5 and (ed.b-b).length < 1.e-5
+    # Native rotation around the capsule's own Y also retains twist for a later numeric edit.
+    area = next(area for area in bpy.context.screen.areas if area.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    bpy.context.window_manager["_xbone_collider_edit"] = True
+    with bpy.context.temp_override(area=area, region=region):
+        bpy.context.scene.transform_orientation_slots[0].type = 'LOCAL'
+        assert bpy.ops.transform.xbone_collider(mode='ROTATION', value=(.4, 0, 0, 0),
+                                                constraint_axis=(False, True, False)) == {'FINISHED'}
+        assert (ed.a-a).length < 1.e-5 and (ed.b-b).length < 1.e-5
+        assert abs(ed.world_rotation().dot(twist @ Quaternion((0, 1, 0), .4))) > .999999
+        ed.undo()
+    del bpy.context.window_manager["_xbone_collider_edit"]
+    edited = ed.snapshot()
+    draft.fill_color = (.85, .12, .36, .64)
+    color = ed.color
+    assert color == tuple(ed.collider.fill_color)
+    ed.undo()
+    assert ed.snapshot() == edited
+    ed.undo()
+    ed.undo()
+    assert ed.snapshot() == initial
+    for _ in range(3):
+        ed.undo(redo=True)
+    assert bpy.ops.xbone.dynamics_finish_collider() == {'FINISHED'}
+    with tempfile.TemporaryDirectory() as temp:
+        path = str(Path(temp) / "oriented.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.context.object
+        col = rig.xbone_dynamics.colliders[0]
+        assert tuple(col.fill_color) == color
+        aa, bb, radius = capsule(rig, col)
+        assert (aa-a).length < 1.e-5 and (bb-b).length < 1.e-5 and radius == initial.radius
+        ed = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+        assert abs(ed.world_rotation().dot(twist)) > .999999
+        draft = bpy.context.window_manager.xbone_capsule_draft
+        draft.fill_color = (0, 0, 0, 0)
+        draft.world_rotation = (0, 0, 0)
+        edited_end = ed.b.copy()
+        view.finish_editor()  # Losing the selection doesn't discard either completed edit.
+        assert tuple(col.fill_color) == (0., 0., 0., 0.)
+        assert (capsule(rig, col)[1] - edited_end).length < 1.e-5
+    print("PASS: editable world rotation, axial twist, per-capsule fill, undo, auto-save and reload")
+
+
+def verify_centered_collider_autosave():
+    import _xbone_collision_view as view
+    from _xbone_collision import capsule
+    from mathutils import Quaternion
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add()
+    rig = bpy.context.object
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    col = cfg.colliders.add()
+    col.bone, col.shape = rig.data.bones[0].name, 'CAPSULE'
+    rig.scale, rig.rotation_euler = (2., .5, 1.), (.3, -.4, .7)
+    col.offset, col.axis_rotation = (.1, -.2, .3), Quaternion((1, 0, 0), .65)
+    col.radius, col.separate_radii, col.end_radius = .03, True, .09
+    bpy.context.view_layer.update()
+    a, b, *_ = capsule(rig, col)
+    center, axis = (a+b)*.5, (b-a).normalized()
+    for height in (.8, 0., .15):
+        col.height = height
+        a, b, *radii = capsule(rig, col)
+        assert ((a+b)*.5-center).length < 1e-5 and ((b-a)-axis*height).length < 1e-5
+        assert tuple(radii) == (col.radius, col.end_radius)
+    assert bpy.ops.xbone.dynamics_edit(action='AUTO_HEIGHT') == {'FINISHED'}
+    a, b, *_ = capsule(rig, col)
+    assert "cylinder_height" not in col and ((a+b)*.5-center).length < 1e-5
+
+    ed = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+    ed.field_drag = True
+    for height in (.35, .78):
+        ed.set_field('height', height)
+        a, b, *_ = capsule(rig, col)
+        assert ((a+b)*.5-center).length < 1e-5 and abs((b-a).length-height) < 1e-5
+    ed.finish_field()
+    assert len(ed.history) == 1
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    bpy.context.window_manager["_xbone_collider_edit"] = True
+    with bpy.context.temp_override(area=area, region=region):
+        delta = Vector((.35, -.14, .18))
+        assert bpy.ops.transform.xbone_collider(mode='TRANSLATION', value=(*delta, 0.)) == {'FINISHED'}
+        aa, bb, *_ = capsule(rig, col)
+        assert max((aa-a-delta).length, (bb-b-delta).length, ((aa+bb)*.5-center-delta).length) < 1e-5
+        ed.native_gesture(1)
+        ed.move('MOVE', delta, None)
+        ed.native_gesture(0)
+        assert (ed.a-aa).length < 1e-5 and (capsule(rig, col)[1]-bb).length < 1e-5
+    # Save directly from Adjust. No confirm operator runs before saving, even for a numeric drag.
+    ed.field_drag = True
+    ed.set_field('height', .46)
+    center += delta
+    with tempfile.TemporaryDirectory() as temp:
+        path = str(Path(temp) / "live.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.context.object
+        a, b, ra, rb = capsule(rig, rig.xbone_dynamics.colliders[0])
+        assert ((a+b)*.5-center).length < 1e-5 and abs((b-a).length-.46) < 1e-5
+        assert abs(ra-.03) < 1e-6 and abs(rb-.09) < 1e-6
+    print("PASS: centered height and whole translation, single-gesture cancel and saving directly from Adjust")
+
+
+def verify_collider_height_handle():
+    import _xbone_collision_view as view
+    from _xbone_collision import capsule
+    from itertools import combinations
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from mathutils import Matrix
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add()
+    rig = bpy.context.object
+    col = rig.xbone_dynamics.colliders.add()
+    col.shape, col.bone = 'CAPSULE', rig.data.bones[0].name
+    col.separate_radii, col.radius, col.end_radius = True, .07, .13
+    ed = view._editor = view.CapsuleEdit(bpy.context, rig, col)
+    initial = ed.snapshot()
+    center = ed.position('WHOLE')
+    original_height = (ed.b - ed.a).length
+    ctx = SimpleNamespace(region=SimpleNamespace(width=800, height=800), preferences=bpy.context.preferences,
+                          window_manager=SimpleNamespace(modal_handler_add=lambda op: None))
+    op = view.XBD_OT_drag_collider
+    for end_on in (False, True):
+        rot = ed.axis.to_track_quat('Z' if end_on else 'Y', 'X')
+        ctx.region_data = SimpleNamespace(view_rotation=rot, perspective_matrix=(
+            rot.to_matrix().transposed().to_4x4() @ Matrix.Translation(-center)))
+        for height in (0., original_height):
+            ed.set_height(height)
+            _, positions, _ = view.handle_layout(ctx, ed)
+            spacing = 2 * view._HANDLE_RADIUS * ctx.preferences.system.ui_scale
+            assert min((a-b).length for a,b in combinations(positions.values(), 2)) >= spacing
+            assert 'HEIGHT' in positions
+        event = SimpleNamespace(type='LEFTMOUSE', value='PRESS', mouse_region_x=0, mouse_region_y=0,
+                                ctrl=False, oskey=False, shift=False)
+        drag = SimpleNamespace(part='HEIGHT')
+        with patch.object(view, 'editor_in_view', return_value=True):
+            assert op.invoke(drag, ctx, event) == {'RUNNING_MODAL'}
+        event.type, event.value, event.mouse_region_y = 'MOUSEMOVE', 'NOTHING', 40
+        op.modal(drag, ctx, event)
+        event.shift, event.mouse_region_y = True, 80
+        op.modal(drag, ctx, event)
+        expected = original_height + 2 * (40 + 4) / 400
+        assert abs((ed.b-ed.a).length - expected) < 1e-5 and ed.feedback[0] == 'HEIGHT'
+        assert (ed.position('WHOLE') - center).length < 1e-6 and (ed.axis - initial.axis).length < 1e-6
+        assert (ed.radius, ed.end_radius) == (initial.radius, initial.end_radius)
+        if end_on:
+            event.shift, event.mouse_region_y = False, -800
+            op.modal(drag, ctx, event)
+            assert ed.a == ed.b and (ed.a-center).length < 1e-6
+            event.mouse_region_y += 40
+            op.modal(drag, ctx, event)
+            expected = 2 * 40 / 400
+            assert abs((ed.b-ed.a).length - expected) < 1e-5 and (ed.axis-initial.axis).length < 1e-6
+            event.type, event.value = 'LEFTMOUSE', 'RELEASE'
+            assert op.modal(drag, ctx, event) == {'FINISHED'}
+            a, b, *_ = capsule(rig, col)
+            assert abs((b-a).length - expected) < 1e-5 and len(ed.history) == 1
+            ed.undo()
+            assert abs(ed.collider.height - original_height) < 1e-5
+        else:
+            op.cancel(drag, ctx)
+            assert not ed.history and abs(col.height - original_height) < 1e-5
+    ed.sphere, ed.separate = True, False
+    assert 'HEIGHT' not in view.handle_layout(ctx, ed)[1]
+    view.finish_editor()
+    print("PASS: capsule height handle, end-on and collapsed layout, precision, cancel, writeback and undo")
+
+
+def verify_collider_rebind_and_duplicate():
+    from _xbone_collision import capsule
+    from _xbone_collision_view import CapsuleEdit
+    from mathutils import Quaternion
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    bones.active.name = "Original"
+    mount = bones.new("New mount")
+    mount.head, mount.tail, mount.roll = (1, 0, 0), (1, 0, 2), .7
+    bpy.ops.object.mode_set(mode='POSE')
+    rig.location, rig.scale, rig.rotation_euler = (.5, 2., -.3), (1.4, .8, 2.), (.2, .3, -.4)
+    rig.pose.bones["New mount"].rotation_quaternion = Quaternion((1, 0, 0), .3)
+    bpy.context.view_layer.update()
+    cfg = rig.xbone_dynamics
+    cfg.enabled = True
+    col = cfg.colliders.add()
+    col.shape, col.bone, col.offset = 'CAPSULE', "Original", (.1, -.15, .25)
+    col.axis_rotation = Quaternion((.3, .5, -.2), 1.3)
+    col.radius, col.separate_radii, col.end_radius = .09, True, .14
+    col.fill_color, col.use_globally = (.5, .1, .3, .4), False
+    col.collider_id = "original"
+    group = dynamics.new_group(cfg)
+    chain = cfg.chains.add()
+    for owner in (group, chain):
+        owner.collider_links.add().name = col.collider_id
+
+    def assert_pose(col, pose, rotation):
+        a, b, *radii = capsule(rig, col)
+        assert max((a-pose[0]).length, (b-pose[1]).length) < 2e-5
+        assert tuple(radii) == tuple(pose[2:])
+        if col.shape == 'CAPSULE':
+            assert abs(CapsuleEdit(bpy.context, rig, col).world_rotation().dot(rotation)) > .999999
+
+    pose = capsule(rig, col)
+    rotation = CapsuleEdit(bpy.context, rig, col).world_rotation()
+    assert bpy.ops.xbone.dynamics_edit(action='DUPLICATE_COLLIDER') == {'FINISHED'}
+    col, duplicate = cfg.colliders
+    assert cfg.collider_index == 1 and duplicate.collider_id != col.collider_id
+    assert not duplicate.use_globally and tuple(duplicate.fill_color) == tuple(col.fill_color)
+    assert 'cylinder_height' not in duplicate
+    assert all(duplicate.collider_id in owner.collider_links for owner in (group, chain))
+    assert_pose(duplicate, pose, rotation)
+    duplicate.bone = "New mount"
+    assert_pose(duplicate, pose, rotation)
+    assert "cylinder_height" in duplicate and col.bone == "Original" and "cylinder_height" not in col
+    rig.pose.bones["New mount"].location.y += .2
+    bpy.context.view_layer.update()
+    assert (capsule(rig, duplicate)[0] - pose[0]).length > .01
+    assert_pose(col, pose, rotation)
+
+    bpy.ops.object.mode_set(mode='EDIT')
+    duplicate.end = "Original"
+    duplicate.height = 0.
+    assert bpy.ops.xbone.dynamics_edit(action='DUPLICATE_COLLIDER') == {'FINISHED'}
+    copy = cfg.colliders[cfg.collider_index]
+    assert copy.end == "Original" and copy.height == 0. and "cylinder_height" in copy
+    assert bpy.ops.xbone.dynamics_edit(action='REMOVE_COLLIDER', index=cfg.collider_index) == {'FINISHED'}
+    duplicate = cfg.colliders[1]
+    pose = capsule(rig, duplicate)
+    rotation = CapsuleEdit(bpy.context, rig, duplicate).world_rotation()
+    duplicate.bone = ""
+    duplicate.bone = "Original"
+    assert_pose(duplicate, pose, rotation)
+    assert duplicate.height == 0.
+    duplicate.shape = 'SPHERE'
+    pose = capsule(rig, duplicate)
+    duplicate.bone = "New mount"
+    assert_pose(duplicate, pose, None)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.update()
+    pose = capsule(rig, duplicate)
+    rig.data.bones["New mount"].name = "Renamed mount"
+    assert duplicate.bone == "Renamed mount"
+    assert_pose(duplicate, pose, None)
+    print("PASS: duplicate collider membership, independent editing and world-space rebinding in pose/edit modes")
+
+
+def verify_scoped_colliders():
+    import numpy as np
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    mount = bones.active
+    mount.name, mount.head, mount.tail = "Mount", (0, 0, 0), (0, 1, 0)
+    for side in ("L", "R", "Spare"):
+        parent = mount
+        for i in range(3):
+            joint = bones.new(f"Link{i}.{side}")
+            joint.head, joint.tail, joint.parent = (i*.4, 0, 0), (i*.4+.1, 0, 0), parent
+            parent = joint
+    bpy.ops.object.mode_set(mode='OBJECT')
+    rig.data.bones.active = rig.data.bones["Mount"]
+    cfg = rig.xbone_dynamics
+    cfg.enabled, cfg.use_scene_collision, cfg.gravity = True, False, 0
+    for side in ("L", "R", "Spare"):
+        c = cfg.chains.add()
+        c.root, c.tip = f"Link0.{side}", f"Link2.{side}"
+    legacy = cfg.colliders.add()
+    legacy.bone, legacy.radius, legacy.offset = "Mount", .07, (0, 0, 5)
+    assert dynamics.collider_routes(cfg) == [(0,), (0,), (0,)]
+    group = dynamics.new_group(cfg)
+    for i in (0, 1):
+        dynamics.assign_chain_group(cfg.chains[i], group)
+    edit = bpy.ops.xbone.dynamics_edit
+    assert cfg.filter_colliders_by_selection
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    sphere = cfg.colliders[1]
+    sphere.shape, sphere.radius, sphere.offset = 'SPHERE', .17, (.32, .04, 0)
+    assert not sphere.use_globally and dynamics.collider_routes(cfg) == [(0, 1), (0, 1), (0,)]
+    cfg.chain_index = 1
+    assert edit(action='COLLIDER') == {'FINISHED'}
+    capsule = cfg.colliders[2]
+    capsule.bone, capsule.end, capsule.radius, capsule.offset = "Mount", "", .09, (0, 0, 3)
+    assert dynamics.collider_routes(cfg) == [(0, 1), (0, 1, 2), (0,)]
+    # The filter preserves catalog indices even when the visible rows are non-contiguous.
+    from types import SimpleNamespace
+    ui = SimpleNamespace(filter_name="", bitflag_filter_item=1, bitflag_item_never_show=2,
+                         use_filter_invert=False, use_filter_sort_alpha=False)
+    def listed():
+        flags, _ = dynamics.XBD_UL_colliders.filter_items(ui, bpy.context, cfg, 'colliders')
+        return tuple(i for i in range(len(cfg.colliders)) if not flags or flags[i] == 1)
+
+    from unittest.mock import patch
+    from _xbone_collision_view import draw_overlay
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+    cfg.show_bone_colliders = False
+
+    def check_overlay():
+        by_kind = {'wire': [], 'fill': [], 'active': []}
+        with bpy.context.temp_override(area=area), patch("gpu.state"), patch("_xbone_collision_view._draw_capsules") as draw:
+            draw_overlay()
+        for call in draw.call_args_list:
+            shapes, color = call.args
+            radii = [shape[2] for shape in shapes]
+            by_kind['fill' if call.kwargs.get('filled') else 'wire'].extend(radii)
+            if not call.kwargs.get('filled') and color == (1., .8, .17, .95):
+                by_kind['active'].extend(radii)
+        indices = listed()
+        np.testing.assert_allclose(sorted(by_kind['wire']), sorted(cfg.colliders[i].radius for i in indices))
+        np.testing.assert_allclose(sorted(by_kind['fill']), sorted(cfg.colliders[i].radius for i in indices
+                                   if cfg.colliders[i].shape == 'CAPSULE' and cfg.colliders[i].fill_color[3] > 0))
+        np.testing.assert_allclose(by_kind['active'], [cfg.colliders[cfg.collider_index].radius]
+                                   if cfg.collider_index in indices else [])
+
+    assert listed() == (0, 1, 2)
+    check_overlay()
+    cfg.chain_index = 0
+    assert listed() == (0, 1) and cfg.collider_index == 0
+    assert edit(action='REMOVE_COLLIDER', index=2) == {'CANCELLED'}
+    cfg.chain_index = 1
+    cfg.collider_index = 2
+    assert edit(action='DUPLICATE_COLLIDER') == {'FINISHED'}
+    assert listed() == (0, 1, 2, 3) and cfg.collider_index == 3
+    assert edit(action='REMOVE_COLLIDER', index=3) == {'FINISHED'}
+    assert listed() == (0, 1, 2) and cfg.collider_index == 2
+    cfg.chain_index = 2
+    assert listed() == (0,) and cfg.collider_index == 0  # Ungrouped chain inherits the global set.
+    cfg.group_index = 0
+    assert listed() == (0, 1) and cfg.collider_index == 0
+    check_overlay()
+    cfg.colliders.move(2, 0)
+    assert listed() == (1, 2)
+    check_overlay()
+    cfg.colliders.move(0, 2)
+    cfg.chains[1].collider_links.add().name = "stale-id"
+    assert listed() == (0, 1)
+    cfg.chains[1].collider_links.remove(len(cfg.chains[1].collider_links) - 1)
+    cfg.colliders[2].use_globally = True
+    assert listed() == (0, 1, 2)
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}
+    assert dynamics.collider_routes(cfg) == [(0, 1), (0, 1), (0, 2)]
+    cfg.chain_index = 1
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}  # Independent local exclusion.
+    cfg.group_index = 0
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}
+    assert dynamics.collider_routes(cfg) == [(0, 1, 2), (0, 1), (0, 2)]
+    cfg.chain_index = 1
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}
+    cfg.group_index = 0
+    cfg.colliders[2].use_globally = False
+    assert listed() == (0, 1)
+    assert edit(action='TOGGLE_COLLIDER', index=0) == {'FINISHED'}
+    assert listed() == (0, 1)  # Excluded rows remain editable in the same list.
+    cfg.chain_index = 1
+    assert edit(action='TOGGLE_COLLIDER', index=1) == {'FINISHED'}
+    cfg.chain_index = 2
+    cfg.filter_colliders_by_selection = False
+    assert listed() == (0, 1, 2) and dynamics.collider_routes(cfg) == [(1,), (2,), (0,)]
+    check_overlay()
+    cfg.filter_colliders_by_selection = True
+    assert listed() == (0,)
+    cfg.chain_index = 1
+    # Catalog add/remove above may have relocated the original RNA wrappers.
+    sphere, capsule = cfg.colliders[1], cfg.colliders[2]
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}
+    assert dynamics.collider_routes(cfg)[1] == ()
+    assert edit(action='TOGGLE_COLLIDER', index=2) == {'FINISHED'}
+    # Inspect the actual solver input in a batch, including moving-contact history and native packs.
+    preview = dynamics.Preview(rig, bpy.context.scene, bpy.context.view_layer)
+    solve = preview._solve_stage
+    seen = []
+    def capture(inputs, *args):
+        for i, sample in inputs.items():
+            assert len(sample.colliders) == 1
+            assert abs(sample.colliders[0][2] - (.17, .09, .07)[i]) < 1e-6
+            if sample.packed is not None:
+                np.testing.assert_allclose(sample.packed, dynamics.native.pack_capsules(sample.colliders))
+            if sample.prior is not None:
+                assert len(sample.prior) == 1 and abs(sample.prior[0][2] - (.17, .09, .07)[i]) < 1e-6
+                if sample.packed is not None:
+                    np.testing.assert_allclose(sample.prior_packed, dynamics.native.pack_capsules(sample.prior))
+                seen.append(i)
+        return solve(inputs, *args)
+    preview._solve_stage = capture
+    preview.install()
+    try:
+        preview.tick(1)
+        sphere.offset.y += .01
+        preview.tick(2)
+        assert seen == [0]
+        assert (preview.chains[0].positions[1] - preview.chains[1].positions[1]).length > .01
+    finally:
+        preview.close()
+    # Mirroring copies local choices. Detaching releases the former group's exclusions.
+    cfg.chain_index = 1
+    assert bpy.ops.xbone.dynamics_mirror_chain() == {'FINISHED'}
+    assert dynamics.collider_routes(cfg) == [(2,), (2,), (0,)]
+    dynamics.detach_chain(cfg.chains[0])
+    assert dynamics.collider_routes(cfg)[0] == (0, 2)
+    with tempfile.TemporaryDirectory() as temp:
+        path = str(Path(temp) / "collider-sets.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        cfg = bpy.context.object.xbone_dynamics
+        assert dynamics.collider_routes(cfg) == [(0, 2), (2,), (0,)]
+        cfg.group_index = 0
+        assert edit(action='REMOVE_COLLIDER', index=1) == {'FINISHED'}
+        assert not cfg.chains[0].excluded_colliders and not cfg.groups[0].collider_links
+        assert dynamics.collider_routes(cfg) == [(0, 1), (1,), (0,)]
+    print("PASS: group and chain collider isolation, motion samples, inheritance, mirror, deletion and reload")
+
+
+def verify_legacy_collider_sets():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add()
+    cfg = bpy.context.object.xbone_dynamics
+    group = dynamics.new_group(cfg)
+    group.use_custom_colliders = True
+    cfg.colliders.add()  # Early files have global colliders without IDs.
+    for key in ("group-only", "chain-only"):
+        col = cfg.colliders.add()
+        col.collider_id, col.use_globally = key, False
+    group.collider_links.add().name = "group-only"
+    for _ in range(3):
+        cfg.chains.add().group_id = group.name
+    cfg.chains[1].use_custom_colliders = True  # Explicitly empty.
+    cfg.colliders.add().collider_id = "shared"
+    cfg.chains[2].use_custom_colliders = True
+    for key in ("shared", "chain-only"):
+        cfg.chains[2].collider_links.add().name = key
+    with tempfile.TemporaryDirectory() as temp:
+        path = str(Path(temp) / "legacy-colliders.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        cfg = bpy.context.object.xbone_dynamics
+        expected = [(1,), (), (2, 3)]
+        assert dynamics.collider_routes(cfg) == expected
+        assert cfg.colliders[0].collider_id
+        assert all(not owner.is_property_set("use_custom_colliders") for owner in (*cfg.groups, *cfg.chains))
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        cfg = bpy.context.object.xbone_dynamics
+        assert dynamics.collider_routes(cfg) == expected
+        cfg.group_index = 0
+        assert bpy.ops.xbone.dynamics_edit(action='TOGGLE_COLLIDER', index=0) == {'FINISHED'}
+        assert dynamics.collider_routes(cfg) == [(0, 1), (0,), (0, 2, 3)]
+    print("PASS: legacy collider sets preserve empty, inherited and explicit chain memberships across reloads")
+
+
 def verify_scene_and_capsule_collision():
     import numpy as np
     from _xblender_mesh_collision import MeshContact
@@ -1474,6 +2314,93 @@ def verify_lateral_constraints():
     a, b = (fork.positions[j] - fork.positions[0] for j in (1, 2))
     assert abs(a.angle(b) - (ps[1][1]-ps[1][0]).angle(ps[1][2]-ps[1][0])) < 1e-5
     print("PASS: horizontal connectivity, pinned roots, free hems, transmitted motion and solver agreement")
+
+
+def verify_directional_root_swing():
+    import _xbone_presets as presets
+    from mathutils import Matrix
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.xbone_add(enter_editmode=True)
+    rig = bpy.context.object
+    bones = rig.data.edit_bones
+    root = bones.active
+    root.name, root.head, root.tail, root.roll = "Root", (0, 0, 0), (0, .2, 0), math.pi / 2
+    rig.data.xbone_primary_axis = 'Y'  # The fixture explicitly uses Blender-style head-to-tail alignment.
+    tip = bones.new("Tip")
+    tip.head, tip.tail, tip.parent = root.tail, (0, .3, 0), root
+    bpy.ops.object.mode_set(mode='OBJECT')
+    cfg = rig.xbone_dynamics
+    cfg.enabled, cfg.use_scene_collision = True, False
+    group = dynamics.new_group(cfg)
+    chain = cfg.chains.add()
+    chain.root, chain.tip, chain.group_id = "Root", "Tip", group.name
+    group.root_angle, group.stiffness = .3, 0.
+    group.tip_angle = .6
+    legacy = presets.capture(group)
+    group.root_swing_mode = 'DIRECTIONAL'
+    assert tuple(group.root_swing_angles) == (group.root_angle,) * 4
+    angles = tuple(map(math.radians, (40, 0, 8, 15)))
+    group.root_swing_angles = angles
+    stored = tuple(group.root_swing_angles)
+    for depth in (0., .5, 1.):
+        expected = tuple(a + (group.tip_angle - a) * depth for a in stored)
+        result = dynamics.inherited_values(chain, [depth])[depth][3]
+        assert all(abs(a-b) < 1e-6 for a, b in zip((result,)*4 if isinstance(result, float) else result, expected))
+    saved = presets.capture(chain)
+    presets.apply(group, legacy)
+    assert group.root_swing_mode == 'UNIFORM' and not group.is_property_set("root_swing_angles")
+    presets.apply(group, saved)
+    group.root_swing_mode = 'UNIFORM'
+    assert group.root_angle == legacy['values']['root_angle']
+    group.root_swing_mode = 'DIRECTIONAL'
+    assert tuple(group.root_swing_angles) == stored
+    cfg.chain_index = 0
+    toggle = bpy.ops.xbone.dynamics_chain_override
+    assert toggle(parameter='root_angle') == {'FINISHED'}
+    assert tuple(chain.root_swing_angles) == stored and chain.root_swing_mode == 'DIRECTIONAL'
+    chain.root_swing_mode = 'UNIFORM'
+    assert dynamics.inherited_values(chain, [0.])[0.][3] == chain.root_angle
+    assert toggle(parameter='root_angle') == {'FINISHED'}
+    with tempfile.TemporaryDirectory() as temp:
+        path = str(Path(temp) / "directional-swing.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        rig = bpy.context.object
+        chain = rig.xbone_dynamics.chains[0]
+        assert dynamics.inherited_values(chain, [0.])[0.][3] == stored
+
+    axis = Vector((0, 1, 0))
+    basis = Matrix.Identity(3)
+    for primary, lateral in (('X', (1, 2)), ('Y', (0, 2)), ('Z', (0, 1))):
+        a, b = (basis.col[i] for i in lateral)
+        aim = basis.col["XYZ".index(primary)]
+        for outgoing in (aim, -aim):
+            cone = dynamics.DirectionalSwing.from_bone(outgoing, basis, angles, primary)
+            for direction, limit in zip((a, -a, b, -b), angles):
+                projected = cone.project(direction, outgoing)
+                assert (projected - (outgoing * math.cos(limit) + direction * math.sin(limit))).length < 1e-5
+    cone = dynamics.DirectionalSwing.from_bone(axis, basis, angles, 'Y')
+    projected = cone.project((-cone.u + cone.v).normalized(), axis)
+    assert abs(projected.x) < 1e-6 and abs(axis.angle(projected) - angles[2]) < 1e-5
+
+    # Roll maps local +X to world down. Reverse the roll to hit the locked -X instead.
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    scene.frame_start, scene.frame_end = 1, 20
+    for roll, limit in ((math.pi / 2, angles[0]), (-math.pi / 2, angles[1])):
+        bpy.ops.object.mode_set(mode='EDIT')
+        rig.data.edit_bones["Root"].roll = roll
+        bpy.ops.object.mode_set(mode='OBJECT')
+        scene.frame_set(1)
+        assert bpy.ops.xbone.dynamics_timeline_preview() == {'FINISHED'}
+        scene.frame_set(20)
+        end = rig.evaluated_get(layer.depsgraph).pose.bones["Tip"].head.copy()
+        assert abs(math.atan2(-end.z, end.y) - limit) < 1e-4, (end[:], limit)
+        assert bpy.ops.xbone.dynamics_timeline_bake() == {'FINISHED'}
+        baked = rig.evaluated_get(layer.depsgraph).pose.bones["Tip"].head
+        assert (baked - end).length < 1e-5
+        assert bpy.ops.xbone.dynamics_clear_bake() == {'FINISHED'}
+    print("PASS: independent signed root swing, bone roll, group taper, mode switching, presets and bake")
 
 
 def verify_backward_drift():
@@ -1838,6 +2765,162 @@ def verify_position_follow():
     print("PASS: native multi-bone constraint stack, saved two-bone binds, target edits, rename and simulation order")
 
 
+def verify_parameter_presets():
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import _xbone_presets as presets
+
+    rig, _ = make_demo()
+    cfg = rig.xbone_dynamics
+    chain = cfg.chains[0]
+    radius = chain.radius
+    chain.use_custom_gravity = False
+    assert bpy.ops.xbone.dynamics_chain_preset(preset='RUN_CHEST') == {'FINISHED'}
+    assert chain.stiffness == 165 and chain.damping == 20 and abs(chain.tip_angle-math.radians(13)) < 1e-6
+    assert chain.radius == radius and not chain.use_custom_gravity
+    group = dynamics.new_group(cfg)
+    dynamics.assign_chain_group(chain, group)
+    cfg.group_index = 0
+    assert bpy.ops.xbone.dynamics_chain_preset(preset='RUN_CLOTHING', for_group=True) == {'FINISHED'}
+    assert group.stiffness == 150 and group.damping == 16
+    assert bpy.ops.xbone.dynamics_depth_curve(action='ENABLE', for_group=True) == {'FINISHED'}
+    mapping = group.depth_curves.nodes[group.curve_parameter].mapping
+    mapping.curves[0].points.new(.4, .65)
+    mapping.update()
+    group.lateral_mode = 'LOOP'
+    cfg.chain_index = 0
+    snapshot = presets.capture(chain)
+    assert snapshot['values']['stiffness'] == 150
+    # Exercise the clipboard operators without disturbing the user's system clipboard.
+    context = SimpleNamespace(object=rig, window_manager=SimpleNamespace(clipboard=""))
+    operator = SimpleNamespace(operation='COPY', report=lambda *_: None)
+    assert dynamics.XBD_OT_parameters.execute(operator, context) == {'FINISHED'}
+    assert json.loads(context.window_manager.clipboard) == snapshot
+    group.stiffness = 40
+    operator.operation = 'PASTE'
+    assert dynamics.XBD_OT_parameters.execute(operator, context) == {'FINISHED'}
+    assert chain.stiffness == 150 and group.stiffness == 40
+    with tempfile.TemporaryDirectory() as tmp, patch.object(presets, "directory", return_value=Path(tmp)):
+        assert bpy.ops.xbone.dynamics_parameters(operation='SAVE', name="跑步备用") == {'FINISHED'}
+        [(label, identifier)] = presets.library()
+        assert label == "跑步备用" and presets.load(identifier)["values"] == snapshot["values"]
+        group.stiffness = 50
+        assert bpy.ops.xbone.dynamics_parameters(operation='LOAD', preset_id=identifier) == {'FINISHED'}
+        assert chain.stiffness == 150 and group.stiffness == 50
+        assert chain.depth_curves != group.depth_curves and presets.capture(chain) == snapshot
+        damaged = json.loads(json.dumps(snapshot))
+        damaged['values']['damping'] = -1
+        try:
+            presets.apply(chain, damaged)
+            raise AssertionError("Invalid preset was accepted")
+        except ValueError:
+            pass
+        assert presets.capture(chain) == snapshot
+    print("PASS: running presets, inherited parameters, curve snapshot and reusable custom preset")
+
+
+def verify_chain_toggles_and_focus():
+    rig, _ = make_demo()
+    cfg = rig.xbone_dynamics
+    cfg.chains[0].tip = "Hair.04"
+    child = cfg.chains.add()
+    child.root, child.tip = "Hair.04", "Hair.05"
+    group = dynamics.new_group(cfg)
+    for chain in cfg.chains:
+        dynamics.assign_chain_group(chain, group)
+    group.expanded = False
+    bone = rig.data.bones["Hair.04"]
+    rig.data.bones.active = bone
+    rig.pose.bones[bone.name].select = True
+    assert bpy.ops.xbone.find_bone_chain() == {'FINISHED'}
+    assert cfg.chain_index == 1 and group.expanded and cfg.active_item_type == 'CHAIN'
+    for i, name in ((0, "Hair.02"), (1, "Hair.05")):
+        rig.data.bones.active = rig.data.bones[name]
+        rig.pose.bones[name].select = True
+        assert bpy.ops.xbone.find_bone_chain() == {'FINISHED'} and cfg.chain_index == i
+    assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+    try:
+        cfg.chains[0].enabled = False
+        assert set(dynamics._session.moving) == {"Hair.04"}
+        assert not rig.pose.bones["Hair.00"].constraints
+        group.enabled = False
+        assert child.enabled and not dynamics._session.moving
+        dynamics._session.tick(1)
+        group.enabled = True
+        assert not cfg.chains[0].enabled and set(dynamics._session.moving) == {"Hair.04"}
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    scene = bpy.context.scene
+    scene.frame_end = 4
+    assert bpy.ops.xbone.dynamics_timeline_bake() == {'FINISHED'}
+    con, = rig.pose.bones["Hair.04"].constraints
+    group.enabled = False
+    assert con.mute and not bpy.ops.xbone.dynamics_timeline_bake.poll()
+    group.enabled = True
+    assert not con.mute and not rig.pose.bones["Hair.00"].constraints
+    assert bpy.ops.xbone.dynamics_timeline_preview() == {'FINISHED'}
+    try:
+        group.enabled = False
+        scene.frame_set(3)
+        assert not dynamics._session.moving
+        group.enabled = True
+        assert dynamics._session.last_frame == 3 and set(dynamics._session.moving) == {"Hair.04"}
+    finally:
+        bpy.ops.xbone.dynamics_stop()
+    print("PASS: per-row simulation toggles, live and baked bindings, nested root and tip focus")
+
+
+def verify_timeline_bake():
+    import numpy as np
+    rig, _ = make_demo()
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    scene.render.fps, scene.render.fps_base = 30, 1.001
+    scene.use_preview_range = True
+    scene.frame_preview_start, scene.frame_preview_end = 3, 11
+    rig.location.x = 0.
+    rig.keyframe_insert(data_path="location", frame=3)
+    rig.location.x = .15
+    rig.keyframe_insert(data_path="location", frame=11)
+    original = rig.animation_data.action
+    rig.xbone_dynamics.chains[0].use_axial_elasticity = True
+    rig.scale = (1.2, .9, 1.)
+    name = "Hair.01"
+
+    def pose():
+        return np.array(rig.evaluated_get(layer.depsgraph).pose.bones[name].matrix)
+
+    scene.frame_set(2)
+    outside = pose()
+    scene.frame_set(3)
+    assert bpy.ops.xbone.dynamics_timeline_preview() == {'FINISHED'}
+    samples = {}
+    for f in range(3, 12):
+        scene.frame_set(f)
+        samples[f] = pose()
+    for f in (7, 4, 10, 3, 11):
+        scene.frame_set(f)
+        np.testing.assert_allclose(pose(), samples[f], atol=2e-5)
+    assert not bpy.app.timers.is_registered(dynamics.advance_timer)
+    assert bpy.ops.xbone.dynamics_timeline_bake() == {'FINISHED'}
+    assert dynamics._session is None and rig.animation_data.action == original and scene.frame_current == 11
+    target = rig.xbone_dynamics.baked_target
+    action = target.animation_data.action
+    assert tuple(action.frame_range) == (3., 11.) and action.use_fake_user
+    assert not any(o.get(dynamics.TARGET_TAG) for o in bpy.data.objects)
+    for f, expected in samples.items():
+        scene.frame_set(f)
+        np.testing.assert_allclose(pose(), expected, atol=2e-5)
+    scene.frame_set(2)
+    np.testing.assert_allclose(pose(), outside, atol=2e-5)
+    assert bpy.ops.xbone.dynamics_timeline_bake() == {'FINISHED'}
+    assert rig.xbone_dynamics.baked_target.animation_data.action != action
+    assert bpy.ops.xbone.dynamics_clear_bake() == {'FINISHED'}
+    assert rig.xbone_dynamics.baked_target is None and rig.animation_data.action == original
+    assert not rig.animation_data.drivers and not any(b.constraints for b in rig.pose.bones)
+    print("PASS: timeline preview, seeks, fractional FPS, constrained bake playback, range and unbind")
+
+
 if __name__ == "__main__":
     if "--gizmo-test" in sys.argv:
         move_gizmo_test()
@@ -1856,13 +2939,26 @@ if __name__ == "__main__":
         if "--demo" not in sys.argv:
             verify(rig, hair)
             verify_subtree()
+            verify_descendants_skip_controls()
             verify_nested_chains()
             verify_dynamics_groups()
             verify_chain_tree_assignment()
             verify_group_mirror()
+            verify_collider_editing()
+            verify_collider_gizmo_history()
+            verify_collider_numeric_rotation_and_color()
+            verify_centered_collider_autosave()
+            verify_collider_height_handle()
             verify_scene_and_capsule_collision()
+            verify_scoped_colliders()
+            verify_legacy_collider_sets()
+            verify_collider_rebind_and_duplicate()
             verify_isolated_fk_publication()
             verify_lateral_constraints()
             verify_axial_elasticity()
             verify_backward_drift()
+            verify_directional_root_swing()
             verify_position_follow()
+            verify_timeline_bake()
+            verify_chain_toggles_and_focus()
+            verify_parameter_presets()

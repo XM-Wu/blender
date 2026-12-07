@@ -12,6 +12,7 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_utildefines.hh"
@@ -44,6 +45,7 @@
 
 #include "transform.hh"
 #include "transform_convert.hh"
+#include "transform_gizmo.hh"
 
 namespace blender {
 
@@ -395,6 +397,30 @@ static int transformops_data(bContext *C, wmOperator *op, const wmEvent *event)
     t->undo_name = op->type->name;
 
     int mode = transformops_mode(op);
+    if (STREQ(op->type->idname, "TRANSFORM_OT_xbone_collider")) {
+      const int flags = mode == TFM_TRANSLATION ? V3D_GIZMO_SHOW_OBJECT_TRANSLATE :
+                        mode == TFM_RESIZE ? V3D_GIZMO_SHOW_OBJECT_SCALE : V3D_GIZMO_SHOW_OBJECT_ROTATE;
+      float frame[4][4], axes[3][3];
+      if (!ELEM(mode, TFM_TRANSLATION, TFM_ROTATION, TFM_TRACKBALL, TFM_RESIZE) ||
+          !xbone_collider_frame(C, flags, frame))
+      {
+        MEM_delete(t);
+        return 0;
+      }
+      RNA_float_set_array(op->ptr, "center_override", frame[3]);
+      if (mode != TFM_ROTATION || RNA_struct_property_is_set(op->ptr, "constraint_axis") ||
+          RNA_struct_property_is_set(op->ptr, "orient_axis"))
+      {
+        if (!RNA_struct_property_is_set(op->ptr, "orient_matrix")) {
+          copy_m3_m4(axes, frame);
+          RNA_float_set_array(op->ptr, "orient_matrix", axes[0]);
+        }
+        RNA_enum_set(op->ptr, "orient_matrix_type", V3D_ORIENT_GLOBAL);
+        RNA_enum_set(op->ptr, "orient_type", V3D_ORIENT_GLOBAL);
+      }
+      RNA_boolean_set(op->ptr, "use_proportional_edit", false);
+      RNA_boolean_set(op->ptr, "mirror", false);
+    }
     retval = initTransform(C, t, op, event, mode);
 
     /* Store data. */
@@ -479,7 +505,7 @@ static wmOperatorStatus transform_modal(bContext *C, wmOperator *op, const wmEve
     exit_code &= ~OPERATOR_PASS_THROUGH; /* Preventively remove pass-through. */
   }
   else {
-    if (mode_prev != t->mode) {
+    if (mode_prev != t->mode && t->data_type != &TransConvertType_XBoneCollider) {
       /* WARNING: this is not normal to switch operator types
        * normally it would not be supported but transform happens
        * to share callbacks between different operators. */
@@ -540,6 +566,25 @@ static wmOperatorStatus transform_exec(bContext *C, wmOperator *op)
 
 static wmOperatorStatus transform_invoke(bContext *C, wmOperator *op, const wmEvent *event)
 {
+  /* Toolbar drags and G/R/S use the same native transform, with draft-only undo. */
+  if (ELEM(op->type->idname, OP_TRANSLATION, OP_ROTATION, OP_RESIZE, OP_TRACKBALL) &&
+      xbone_collider_draft(C))
+  {
+    wmOperatorType *ot = WM_operatortype_find("TRANSFORM_OT_xbone_collider", false);
+    PointerRNA props = WM_operator_properties_create_ptr(ot);
+    RNA_enum_set(&props, "mode", transformops_mode(op));
+    for (const char *name : {"release_confirm", "constraint_axis", "orient_axis", "snap"}) {
+      if (PropertyRNA *prop = RNA_struct_find_property(op->ptr, name)) {
+        if (RNA_property_is_set(op->ptr, prop)) {
+          RNA_property_copy(CTX_data_main(C), &props, op->ptr, prop, -1);
+        }
+      }
+    }
+    const wmOperatorStatus result = WM_operator_name_call_ptr(
+        C, ot, wm::OpCallContext::InvokeDefault, &props, event);
+    WM_operator_properties_free(&props);
+    return (result & OPERATOR_RUNNING_MODAL) ? OPERATOR_INTERFACE : OPERATOR_CANCELLED;
+  }
   if (!transformops_data(C, op, event)) {
     G.moving = 0;
     return OPERATOR_CANCELLED;
@@ -1581,6 +1626,20 @@ static void TRANSFORM_OT_from_gizmo(wmOperatorType *ot)
   ot->invoke = transform_from_gizmo_invoke;
 }
 
+static bool collider_transform_poll(bContext *C)
+{
+  return bool(xbone_collider_draft(C));
+}
+
+static void TRANSFORM_OT_xbone_collider(wmOperatorType *ot)
+{
+  TRANSFORM_OT_transform(ot);
+  ot->name = "Transform Collider";
+  ot->idname = "TRANSFORM_OT_xbone_collider";
+  ot->flag = OPTYPE_INTERNAL | OPTYPE_BLOCKING;
+  ot->poll = collider_transform_poll;
+}
+
 void transform_operatortypes()
 {
   TransformModeItem *tmode;
@@ -1591,6 +1650,7 @@ void transform_operatortypes()
 
   WM_operatortype_append(TRANSFORM_OT_transform);
   WM_operatortype_append(TRANSFORM_OT_gizmo_pivot);
+  WM_operatortype_append(TRANSFORM_OT_xbone_collider);
 
   WM_operatortype_append(TRANSFORM_OT_select_orientation);
   WM_operatortype_append(TRANSFORM_OT_create_orientation);
@@ -1610,6 +1670,7 @@ void keymap_transform(wmKeyConfig *keyconf)
   }
   WM_modalkeymap_assign(modalmap, "TRANSFORM_OT_transform");
   WM_modalkeymap_assign(modalmap, "TRANSFORM_OT_gizmo_pivot");
+  WM_modalkeymap_assign(modalmap, "TRANSFORM_OT_xbone_collider");
 }
 
 }  // namespace ed::transform

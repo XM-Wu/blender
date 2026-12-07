@@ -235,10 +235,14 @@ def simplify_patch(points, faces, pin_class, weights, ratio, support, shape_pose
             changed.update(neighbors)
             faces[remaining] = local
             remove[shared] = True
-            remap[remap == b] = a
+            remap[b] = a
         if not changed:
             break
         faces = faces[~remove]
+    # Resolve collapse chains in bulk instead of rescanning the entire mapping
+    # for each removed vertex of a dense display mesh.
+    while not np.array_equal(remap, remap[remap]):
+        remap = remap[remap]
     return faces, remap
 
 
@@ -250,13 +254,79 @@ def preserves_shape_faces(pose, old_faces, new_faces):
     return np.all(np.einsum('ij,ij->i', new_normals, old_normals) > 0.)
 
 
-class SurfaceRegion:
-    def __init__(self, obj, weights, pinning, world, proxy='BALANCED'):
+def mesh_triangles(mesh):
+    mesh.calc_loop_triangles()
+    triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices', triangles)
+    return triangles.reshape(-1, 3)
+
+
+class SurfaceBinding:
+    """Bind a weighted display patch to a reduced surface without crossing disconnected shells."""
+
+    def __init__(self, obj, weights, pinning, world, proxy='BALANCED', *, reduction_ratio=None, triangles=None,
+                 weld_original=False):
         mesh = obj.data
-        mesh.calc_loop_triangles()
-        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
-        mesh.loop_triangles.foreach_get('vertices', triangles)
-        triangles = triangles.reshape(-1, 3)
+        if triangles is None:
+            triangles = mesh_triangles(mesh)
+        triangles = triangles[np.any(weights[triangles] > 0., axis=1)]
+        if not len(triangles):
+            raise ValueError("The simulation region needs weighted vertices on a face")
+        self.output_ids, faces = np.unique(triangles, return_inverse=True)
+        points = world[self.output_ids]
+        pin_class = (weights[self.output_ids] == 0.).astype(int)
+        if pinning is not None:
+            pin_class += 2 * (pinning[self.output_ids] > .5)
+        faces = faces.reshape(-1, 3)
+        seam = remap = np.arange(len(points))
+        if proxy != 'ORIGINAL' or weld_original:
+            rest = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+            mesh.vertices.foreach_get("co", rest.ravel())
+            can_weld, deformation, support, poses = proxy_deformation(obj, self.output_ids)
+            seam = (weld_patch_seams(points, rest[self.output_ids], faces, pin_class, deformation, poses)
+                    if can_weld else np.arange(len(points)))
+            faces = seam[faces]
+        if proxy != 'ORIGINAL':
+            tolerance = reduction_ratio if reduction_ratio is not None else (.8 if proxy == 'FAST' else .35)
+            faces, remap = simplify_patch(points, faces, pin_class, weights[self.output_ids],
+                                          tolerance, support, poses)
+        retained, indices = np.unique(faces, return_inverse=True)
+        self.faces = indices.reshape(-1, 3)
+        self.ids = self.output_ids[retained]
+        self.output_nodes = np.searchsorted(retained, remap[seam])
+        # Interpolate removed vertices on the surviving one-ring of their
+        # representative. A nearby garment or another island cannot steal the bind.
+        self.bound_rows = np.flatnonzero(remap[seam] != seam)
+        self.bind_faces = np.empty((len(self.bound_rows), 3), dtype=np.int32)
+        self.bind_weights = np.empty((len(self.bound_rows), 3))
+        rings = [[] for _ in retained]
+        for face in self.faces:
+            for node in face:
+                rings[node].append(face)
+        for row, vertex in enumerate(self.bound_rows):
+            p = Vector(points[vertex])
+            best = np.inf
+            for face in rings[self.output_nodes[vertex]]:
+                tri = points[retained[face]]
+                q = closest_point_on_tri(p, *(Vector(v) for v in tri))
+                distance = (p - q).length_squared
+                if distance < best:
+                    best = distance
+                    uv = np.linalg.lstsq((tri[1:] - tri[0]).T, np.asarray(q) - tri[0], rcond=None)[0]
+                    bary = np.clip([1 - uv.sum(), *uv], 0, 1)
+                    self.bind_faces[row], self.bind_weights[row] = face, bary / bary.sum()
+        self.output_weights = weights[self.output_ids, None]
+
+    def display_offsets(self, offsets):
+        result = offsets[self.output_nodes]
+        result[self.bound_rows] = np.einsum('ij,ijk->ik', self.bind_weights, offsets[self.bind_faces])
+        return self.output_weights * result
+
+
+class SurfaceRegion(SurfaceBinding):
+    def __init__(self, obj, weights, pinning, world, proxy='BALANCED'):
+        triangles = mesh_triangles(obj.data)
+        super().__init__(obj, weights, pinning, world, proxy, triangles=triangles)
         self.shells = []
         # The volume of a closed display mesh includes the tissue outside the
         # painted patch. Keep disconnected shells and their pressure independent.
@@ -281,53 +351,8 @@ class SurfaceRegion:
                     mobility[pinning[ids] > .5] = 0
                 neighbors = np.concatenate((pairs, pairs[:, ::-1]))
                 self.shells.append((ids, local, mobility, neighbors.T))
-        triangles = triangles[np.any(weights[triangles] > 0., axis=1)]
-        if not len(triangles):
-            raise ValueError("The simulation region needs weighted vertices on a face")
-        self.output_ids, faces = np.unique(triangles, return_inverse=True)
-        points = world[self.output_ids]
-        pin_class = (weights[self.output_ids] == 0.).astype(int)
-        if pinning is not None:
-            pin_class += 2 * (pinning[self.output_ids] > .5)
-        faces = faces.reshape(-1, 3)
-        if proxy == 'ORIGINAL':
-            seam = remap = np.arange(len(points))
-        else:
-            rest = np.empty((len(mesh.vertices), 3), dtype=np.float32)
-            mesh.vertices.foreach_get("co", rest.ravel())
-            can_weld, deformation, support, poses = proxy_deformation(obj, self.output_ids)
-            seam = (weld_patch_seams(points, rest[self.output_ids], faces, pin_class, deformation, poses)
-                    if can_weld else np.arange(len(points)))
-            faces, remap = simplify_patch(points, seam[faces], pin_class, weights[self.output_ids],
-                                          .8 if proxy == 'FAST' else .35, support, poses)
-        retained, indices = np.unique(faces, return_inverse=True)
-        self.faces = indices.reshape(-1, 3)
-        self.ids = self.output_ids[retained]
         closed_ids = np.concatenate([s[0] for s in self.shells]) if self.shells else []
         self.open_faces = ~np.isin(self.ids[self.faces[:, 0]], closed_ids)
-        self.output_nodes = np.searchsorted(retained, remap[seam])
-        # Interpolate removed vertices on the surviving one-ring of their
-        # representative. A nearby garment or another island cannot steal the bind.
-        self.bound_rows = np.flatnonzero(remap[seam] != seam)
-        self.bind_faces = np.empty((len(self.bound_rows), 3), dtype=np.int32)
-        self.bind_weights = np.empty((len(self.bound_rows), 3))
-        rings = [[] for _ in retained]
-        for face in self.faces:
-            for node in face:
-                rings[node].append(face)
-        for row, vertex in enumerate(self.bound_rows):
-            p = Vector(points[vertex])
-            best = np.inf
-            for face in rings[self.output_nodes[vertex]]:
-                tri = points[retained[face]]
-                q = closest_point_on_tri(p, *(Vector(v) for v in tri))
-                distance = (p - q).length_squared
-                if distance < best:
-                    best = distance
-                    uv = np.linalg.lstsq((tri[1:] - tri[0]).T, np.asarray(q) - tri[0], rcond=None)[0]
-                    bary = np.clip([1 - uv.sum(), *uv], 0, 1)
-                    self.bind_faces[row], self.bind_weights[row] = face, bary / bary.sum()
-        self.output_weights = weights[self.output_ids, None]
         n = len(self.ids)
         self.tets = np.column_stack((n + np.arange(len(self.faces)), self.faces))
         self.weights = weights[self.ids, None]
@@ -338,11 +363,6 @@ class SurfaceRegion:
                             np.ones(len(self.faces), dtype=bool)]
         self.edges = np.unique(np.sort(self.faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
         self.degree = np.bincount(self.edges.ravel(), minlength=n)[:, None]
-
-    def display_offsets(self, offsets):
-        result = offsets[self.output_nodes]
-        result[self.bound_rows] = np.einsum('ij,ijk->ik', self.bind_weights, offsets[self.bind_faces])
-        return self.output_weights * result
 
     def nodes(self, surface, depth):
         tri = surface[self.faces]

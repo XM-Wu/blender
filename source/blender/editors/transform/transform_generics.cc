@@ -157,7 +157,8 @@ void initTransInfo(bContext *C, TransInfo *t, wmOperator *op, const wmEvent *eve
 
   t->flag = eTFlag(0);
 
-  if (obact && !(t->options & (CTX_CURSOR | CTX_TEXTURE_SPACE | CTX_GIZMO_PIVOT)) &&
+  if (obact && t->data_type != &TransConvertType_XBoneCollider &&
+      !(t->options & (CTX_CURSOR | CTX_TEXTURE_SPACE | CTX_GIZMO_PIVOT)) &&
       ELEM(object_mode, OB_MODE_EDIT, OB_MODE_PAINT_GREASE_PENCIL, OB_MODE_EDIT_GPENCIL_LEGACY))
   {
     t->obedit_type = obact->type;
@@ -351,6 +352,9 @@ void initTransInfo(bContext *C, TransInfo *t, wmOperator *op, const wmEvent *eve
 
   t->view = t_view_get(t);
   t->around = t_around_get(t);
+  if (t->data_type == &TransConvertType_XBoneCollider) {
+    t->around = V3D_AROUND_CENTER_MEDIAN;
+  }
 
   /* Exceptional case. */
   if (t->around == V3D_AROUND_LOCAL_ORIGINS) {
@@ -389,7 +393,10 @@ void initTransInfo(bContext *C, TransInfo *t, wmOperator *op, const wmEvent *eve
 
   if (op && (prop = RNA_struct_find_property(op->ptr, "constraint_axis"))) {
     bool constraint_axis[3] = {false, false, false};
-    if (t_values_set_is_array && t->flag & T_INPUT_IS_VALUES_FINAL) {
+    if (t_values_set_is_array && t->flag & T_INPUT_IS_VALUES_FINAL &&
+        !(t->data_type == &TransConvertType_XBoneCollider &&
+          ELEM(RNA_enum_get(op->ptr, "mode"), TFM_ROTATION, TFM_TRACKBALL)))
+    {
       /* For operators whose `t->values` is array (as Move and Scale), set constraint so that the
        * orientation is more intuitive in the Redo Panel. */
       constraint_axis[0] = constraint_axis[1] = constraint_axis[2] = true;

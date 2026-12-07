@@ -92,6 +92,7 @@ void SIM_mass_spring_apply_result(struct Implicit_Data *data);
  * Clear the force vector at the beginning of the time step.
  */
 void SIM_mass_spring_clear_forces(struct Implicit_Data *data);
+void SIM_mass_spring_get_force(struct Implicit_Data *data, int vertex, float force[3]);
 /**
  * Fictitious forces introduced by moving coordinate systems.
  */

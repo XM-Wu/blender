@@ -266,6 +266,8 @@ extern TransConvertTypeInfo TransConvertType_CursorImage;
 extern TransConvertTypeInfo TransConvertType_CursorSequencer;
 extern TransConvertTypeInfo TransConvertType_Cursor3D;
 extern TransConvertTypeInfo TransConvertType_GizmoPivot;
+extern TransConvertTypeInfo TransConvertType_XBoneCollider;
+PointerRNA xbone_collider_draft(const bContext *C);
 
 /* `transform_convert_curve.cc` */
 

@@ -5,6 +5,7 @@
 #include "BLT_translation.hh"
 #include "ED_undo.hh"
 #include "RNA_access.hh"
+#include "UI_interface.hh"
 #include "UI_tree_view.hh"
 #include "UI_xbone_dynamics_tree.hh"
 #include "WM_api.hh"
@@ -89,7 +90,15 @@ class DynamicsItem : public AbstractTreeViewItem {
   }
   void build_row(Layout &row) override
   {
-    row.label(label_, is_group_ ? ICON_GROUP_BONE : ICON_BONE_DATA);
+    const bool enabled = RNA_boolean_get(&item_, "enabled");
+    auto *parent = static_cast<DynamicsItem *>(get_parent());
+    const bool parent_enabled = !parent || RNA_boolean_get(&parent->item_, "enabled");
+    Layout &label = row.row(true);
+    label.active_set(enabled && parent_enabled);
+    label.label(label_, is_group_ ? ICON_GROUP_BONE : ICON_BONE_DATA);
+    Layout &toggle = row.row(true);
+    toggle.active_set(parent_enabled);
+    toggle.prop(&item_, "enabled", ITEM_R_ICON_ONLY, "", enabled ? ICON_CHECKBOX_HLT : ICON_CHECKBOX_DEHLT);
   }
   std::optional<bool> should_be_active() const override
   {
@@ -252,6 +261,34 @@ void DynamicsTree::build_tree()
 }
 
 }  // namespace
+
+bool focus_xbone_chain_from_bone(bContext *C, AbstractView *view)
+{
+  auto *tree = dynamic_cast<DynamicsTree *>(view);
+  if (!tree || CTX_data_pointer_get(C, "object").owner_id != tree->settings.owner_id) {
+    return false;
+  }
+  wmOperatorType *ot = WM_operatortype_find("XBONE_OT_find_bone_chain", true);
+  if (ot && WM_operator_poll(C, ot) &&
+      (WM_operator_name_call_ptr(C, ot, wm::OpCallContext::ExecDefault, nullptr, nullptr) &
+       OPERATOR_FINISHED))
+  {
+    PointerRNA chain;
+    const int index = RNA_int_get(&tree->settings, "chain_index");
+    if (RNA_property_collection_lookup_int(
+            &tree->settings, RNA_struct_find_property(&tree->settings, "chains"), index, &chain))
+    {
+      if (DynamicsItem *item = tree->chains.lookup_default(chain.data, nullptr)) {
+        if (AbstractTreeViewItem *parent = item->get_parent()) {
+          parent->set_collapsed(false);
+        }
+        item->activate(*C);
+        tree->scroll_active_into_view(C);
+      }
+    }
+  }
+  return true;
+}
 
 void template_xbone_dynamics_tree(Layout *layout, bContext *C, PointerRNA *settings)
 {

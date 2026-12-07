@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include <Eigen/Core>
@@ -54,17 +55,47 @@ Vec capsule_contact(Vec direction,
   for (int pass = 0; pass < 6; pass++) {
     bool changed = false;
     for (int c = 0; c < count; c++) {
-      const double *cap = capsules + c * 7;
+      const double *cap = capsules + c * 8;
       const Vec start = ReadVec(cap), axis = ReadVec(cap + 3) - start;
       const Vec edge = direction * link.length, delta = parent - start;
       const double uu = edge.squaredNorm(), vv = axis.squaredNorm();
       const double uv = edge.dot(axis), uw = edge.dot(delta), vw = axis.dot(delta);
       const double det = uu * vv - uv * uv;
       double s = det > eps * uu * vv ? std::clamp((uv * vw - vv * uw) / det, 0., 1.) : 0.;
-      const double t = vv > eps * eps ? std::clamp((uv * s + vw) / vv, 0., 1.) : 0.;
+      double t = vv > eps * eps ? std::clamp((uv * s + vw) / vv, 0., 1.) : 0.;
       s = std::clamp((uv * t - uw) / uu, 0., 1.);
+      const double growth = cap[7] - cap[6];
+      const double radius = cap[6] + params[4];
+      if (growth != 0.) {
+        // Boundary and interior minima of |delta + s*edge - t*axis|² - (radius + t*growth)².
+        double best = std::numeric_limits<double>::infinity();
+        const auto test = [&](double candidate) {
+          if (candidate < 0. || candidate > 1.) {
+            return;
+          }
+          const double u = std::clamp((uv * candidate - uw) / uu, 0., 1.);
+          const double r = radius + candidate * growth;
+          const double score = (delta + u * edge - candidate * axis).squaredNorm() - r * r;
+          if (score < best) {
+            best = score;
+            t = candidate;
+            s = u;
+          }
+        };
+        test(0.);
+        test(1.);
+        const double v = vv - growth * growth, w = vw + radius * growth;
+        if (v > 0.) {
+          test(w / v);
+          test((w + uv) / v);
+          const double determinant = uu * v - uv * uv;
+          if (determinant > 1e-12 * uu * v) {
+            test((uu * w - uv * uw) / determinant);
+          }
+        }
+      }
       const Vec normal = delta + s * edge - t * axis;
-      const double depth = cap[6] + params[4] - normal.norm();
+      const double depth = radius + t * growth - normal.norm();
       if (depth <= eps || s < eps) {
         continue;
       }
@@ -424,7 +455,7 @@ void solve(Strand *strands,
            double factor)
 {
   const int total_steps = substeps * frames;
-  std::vector<double> sampled(previous_capsules != capsules ? size_t(count) * 7 : 0);
+  std::vector<double> sampled(previous_capsules != capsules ? size_t(count) * 8 : 0);
   for (int k = 1; k <= total_steps; k++) {
     const double fraction = double(k) / total_steps;
     const double *contacts = capsules;
@@ -460,7 +491,7 @@ void solve(Strand *strands,
 }
 }  // namespace
 
-XBONE_EXPORT void xbone_chain_step_v3(const int n,
+XBONE_EXPORT void xbone_chain_step_v4(const int n,
                                       const double *pose,
                                       double *current,
                                       double *previous,
@@ -520,7 +551,7 @@ XBONE_EXPORT int xbone_fork_step_v1(const int n,
   return 1;
 }
 
-XBONE_EXPORT int xbone_lateral_step_v2(int chains,
+XBONE_EXPORT int xbone_lateral_step_v3(int chains,
                                        int particles,
                                        const int *offsets,
                                        const double *pose,

@@ -580,7 +580,20 @@ def check_layer_drag():
     assert [l.key for l in state.layers if l.selected] == [b]
 
 
+def check_coincident_mirror_vertices():
+    mesh = bpy.data.meshes.new("Split mirror seams")
+    # Two strips share the same position, but have different neighbors. The right side
+    # deliberately has a different vertex order. The isolated duplicates have no evidence.
+    mesh.from_pydata([(1,0,0), (1,0,0), (1,1,0), (1,2,0),
+                      (-1,0,0), (-1,0,0), (-1,1,0), (-1,2,0),
+                      (2,0,0), (2,0,0), (-2,0,0), (-2,0,0), (0,0,0), (0,0,0)],
+                     [(0,2), (1,3), (4,7), (5,6)], [])
+    assert list(mirror_geometry(mesh)[1]) == [5,4,6,7,1,0,2,3,-1,-1,-1,-1,12,13]
+    bpy.data.meshes.remove(mesh)
+
+
 if __name__ == "__main__":
+    check_coincident_mirror_vertices()
     run()
     check_bone_weight_tools()
     check_ng_layer_mix()

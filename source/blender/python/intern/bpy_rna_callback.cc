@@ -264,8 +264,14 @@ static eSpace_Type rna_Space_refine_reverse(StructRNA *srna)
   if (srna == RNA_SpaceRigging) {
     return SPACE_RIGGING;
   }
+  if (srna == RNA_SpaceAnimationManager) {
+    return SPACE_ANIMATION_MANAGER;
+  }
   if (srna == RNA_SpacePoseDriver) {
     return SPACE_POSE_DRIVER;
+  }
+  if (srna == RNA_SpaceSSDR) {
+    return SPACE_SSDR;
   }
   if (srna == RNA_SpaceSelector) {
     return SPACE_SELECTOR;

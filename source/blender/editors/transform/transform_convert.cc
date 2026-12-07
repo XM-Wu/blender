@@ -25,6 +25,7 @@
 #include "BKE_constraint.h"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_modifier.hh"
@@ -44,6 +45,7 @@
 #include "UI_view2d.hh"
 
 #include "WM_types.hh"
+#include "RNA_access.hh"
 
 #include "DEG_depsgraph_build.hh"
 
@@ -904,8 +906,109 @@ static void init_TransDataContainers(TransInfo *t, Object *obact, Span<Object *>
   }
 }
 
+PointerRNA xbone_collider_draft(const bContext *C)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (!wm || !IDP_GetPropertyFromGroup_null(wm->id.properties, "_xbone_collider_edit") ||
+      !CTX_wm_region_view3d(C))
+  {
+    return {};
+  }
+  PointerRNA owner = RNA_id_pointer_create(&wm->id);
+  PropertyRNA *prop = RNA_struct_find_property(&owner, "xbone_capsule_draft");
+  if (prop) {
+    PointerRNA draft = RNA_property_pointer_get(&owner, prop);
+    if (draft && RNA_boolean_get(&draft, "native_active")) {
+      PropertyRNA *frame = RNA_struct_find_property(&draft, "native_frame");
+      PropertyRNA *points = RNA_struct_find_property(&draft, "native_points");
+      PropertyRNA *position = RNA_struct_find_property(&draft, "move_position");
+      PropertyRNA *feedback = RNA_struct_find_property(&draft, "native_feedback");
+      if (frame && points && position && feedback && RNA_property_array_length(&draft, position) == 3 &&
+          RNA_property_array_length(&draft, feedback) == 4 && RNA_property_array_length(&draft, frame) == 16 &&
+          RNA_property_array_length(&draft, points) == 15)
+      {
+        return draft;
+      }
+    }
+  }
+  return {};
+}
+
+/* Transform two cap centers and three basis samples in world space. The draft uses those
+ * samples to update both radii after a constrained or non-uniform scale. */
+static void create_trans_collider(bContext *C, TransInfo *t)
+{
+  PointerRNA draft = xbone_collider_draft(C);
+  if (!draft) {
+    return;
+  }
+  RNA_int_set(&draft, "native_gesture", 1);
+  constexpr int count = 5;
+  TransDataContainer &tc = t->data_container[0];
+  tc.data_len = count;
+  tc.data = MEM_new_array_zeroed<TransData>(count, __func__);
+  float (*locations)[3] = MEM_new_array_uninitialized<float[3]>(count, __func__);
+  RNA_float_get_array(&draft, "native_points", locations[0]);
+  tc.custom.type.data = locations;
+  tc.custom.type.use_free = true;
+  for (int i = 0; i < count; i++) {
+    TransData &td = tc.data[i];
+    td.flag = TD_SELECTED;
+    td.factor = 1.0f;
+    td.loc = locations[i];
+    copy_v3_v3(td.iloc, td.loc);
+    copy_v3_v3(td.center, td.loc);
+    unit_m3(td.mtx);
+    unit_m3(td.smtx);
+    unit_m3(td.axismtx);
+  }
+}
+
+static void recalc_collider(TransInfo *t)
+{
+  if (PointerRNA draft = xbone_collider_draft(t->context)) {
+    /* Use the native signed values, including axis constraints and multi-turn rotations. */
+    float feedback[4] = {};
+    switch (t->mode) {
+      case TFM_TRANSLATION:
+        feedback[0] = 1;
+        mul_v3_m3v3(feedback + 1, t->spacemtx, t->values_final);
+        break;
+      case TFM_ROTATION:
+        feedback[0] = 2;
+        feedback[1] = t->values_final[0];
+        break;
+      case TFM_RESIZE:
+        feedback[0] = 3;
+        copy_v3_v3(feedback + 1, t->values_final);
+        break;
+      case TFM_TRACKBALL:
+        feedback[0] = 4;
+        copy_v2_v2(feedback + 1, t->values_final);
+        break;
+      default:
+        break;
+    }
+    RNA_float_set_array(&draft, "native_feedback", feedback);
+    RNA_float_set_array(&draft, "native_points", t->data_container[0].data[0].loc);
+  }
+}
+
+static void finish_collider(bContext *C, TransInfo *t)
+{
+  if (PointerRNA draft = xbone_collider_draft(C)) {
+    RNA_int_set(&draft, "native_gesture", t->state == TRANS_CANCEL ? 0 : 2);
+  }
+}
+
+TransConvertTypeInfo TransConvertType_XBoneCollider = {
+    T_POINTS, create_trans_collider, recalc_collider, finish_collider};
+
 static TransConvertTypeInfo *convert_type_get(const TransInfo *t, Object **r_obj_armature)
 {
+  if (t->data_type == &TransConvertType_XBoneCollider) {
+    return t->data_type;
+  }
   ViewLayer *view_layer = t->view_layer;
   BKE_view_layer_synced_ensure(*t->bmain, t->scene, t->view_layer);
   Object *ob = BKE_view_layer_active_object_get(view_layer);

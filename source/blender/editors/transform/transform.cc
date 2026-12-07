@@ -2074,6 +2074,10 @@ bool initTransform(bContext *C, TransInfo *t, wmOperator *op, const wmEvent *eve
   int options = 0;
   PropertyRNA *prop;
 
+  if (STREQ(op->type->idname, "TRANSFORM_OT_xbone_collider")) {
+    t->data_type = &TransConvertType_XBoneCollider;
+    options |= CTX_NO_PET;
+  }
   mode = transform_mode_really_used(C, eTfmMode(mode));
 
   t->context = C;

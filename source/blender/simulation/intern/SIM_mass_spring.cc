@@ -14,13 +14,16 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BLI_array.hh"
 #include "BLI_linklist.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_cloth.hh"
+#include "BKE_cloth_collision_frame.hh"
 #include "BKE_collision.h"
 #include "BKE_effect.h"
 
@@ -568,7 +571,8 @@ static void cloth_calc_force(Scene *scene,
                              ClothModifierData *clmd,
                              float /*frame*/,
                              ListBaseT<EffectorCache> *effectors,
-                             float time)
+                             float time,
+                             bool external_only = false)
 {
   /* Collect forces and derivatives: F, dFdX, dFdV. */
   Cloth *cloth = clmd->clothObject;
@@ -595,7 +599,7 @@ static void cloth_calc_force(Scene *scene,
     SIM_mass_spring_force_gravity(data, i, vert->mass, gravity);
 
     /* Vertex goal springs */
-    if (!(vert->flags & CLOTH_VERT_FLAG_PINNED) && (vert->goal > FLT_EPSILON)) {
+    if (!external_only && !(vert->flags & CLOTH_VERT_FLAG_PINNED) && (vert->goal > FLT_EPSILON)) {
       float goal_x[3], goal_v[3];
       float k;
 
@@ -615,7 +619,9 @@ static void cloth_calc_force(Scene *scene,
   // cloth_calc_volume_force(clmd);
 
 #ifdef CLOTH_FORCE_DRAG
-  SIM_mass_spring_force_drag(data, drag);
+  if (!external_only) {
+    SIM_mass_spring_force_drag(data, drag);
+  }
 #endif
   /* handle pressure forces (making sure that this never gets computed for hair). */
   if ((parms->flags & CLOTH_SIMSETTINGS_FLAG_PRESSURE) && (clmd->hairdata == nullptr)) {
@@ -776,6 +782,9 @@ static void cloth_calc_force(Scene *scene,
   }
 
   /* calculate spring forces */
+  if (external_only) {
+    return;
+  }
   for (LinkNode *link = cloth->springs; link; link = link->next) {
     ClothSpring *spring = static_cast<ClothSpring *>(link->link);
     /* only handle active springs */
@@ -1255,6 +1264,297 @@ static void cloth_record_result(ClothModifierData *clmd, ImplicitSolverResult *r
   sres->status |= result->status;
 }
 
+/* XPBD works in the same world coordinates and simulation-time units as the point
+ * cache and cloth collision response. Multipliers live for one physical substep. */
+struct ClothXPBDEdge {
+  int a, b;
+  float rest, tension, compression, tension_damp, compression_damp, max_force, lambda;
+};
+
+struct ClothXPBDHinge {
+  int a, b, c, d;
+  float rest, stiffness, lambda;
+};
+
+static int hinge_tip(const ClothVertex *verts, int a, int b, const int *face, int count)
+{
+  const float3 edge = float3(verts[b].xrest) - float3(verts[a].xrest);
+  float best = 0.0f;
+  int tip = -1;
+  for (int i = 0; i < count; i++) {
+    const int v = face[i];
+    const float area = math::length_squared(
+        math::cross(edge, float3(verts[v].xrest) - float3(verts[a].xrest)));
+    if (area > best) {
+      best = area;
+      tip = v;
+    }
+  }
+  return tip;
+}
+
+static float hinge_angle(const float3 axis, const float3 u, const float3 v)
+{
+  return atan2f(math::dot(axis, math::cross(u, v)), math::dot(u, v));
+}
+
+static void project_hinge(ClothXPBDHinge &h, MutableSpan<float3> x, Span<float3> old,
+                          Span<float> w, float inv_dt_sq, float damping)
+{
+  const float3 edge = x[h.b] - x[h.a];
+  const float ee = math::length_squared(edge);
+  if (ee < 1.e-16f) {
+    return;
+  }
+  const float3 axis = edge / sqrtf(ee);
+  const float s = math::dot(x[h.c] - x[h.a], edge) / ee;
+  const float t = math::dot(x[h.d] - x[h.a], edge) / ee;
+  const float3 u = x[h.c] - x[h.a] - s * edge, v = x[h.d] - x[h.a] - t * edge;
+  const float uu = math::length_squared(u), vv = math::length_squared(v);
+  if (std::min(uu, vv) < 1.e-16f) {
+    return;
+  }
+  const float3 gc = -math::cross(axis, u) / uu, gd = math::cross(axis, v) / vv;
+  const float3 gb = -s * gc - t * gd, ga = -gc - gd - gb;
+  const float alpha = inv_dt_sq / h.stiffness;
+  const float inv_mass = w[h.a] * math::length_squared(ga) + w[h.b] * math::length_squared(gb) +
+                         w[h.c] / uu + w[h.d] / vv;
+  if (inv_mass <= 0.0f) {
+    return;
+  }
+  /* Scale angular damping by a reference time, not by the inverse gradient
+   * mass: a hinge with three pinned points can have a nearly zero gradient. */
+  const float gamma = damping * .01f * sqrtf(inv_dt_sq);
+  const float change = math::dot(ga, x[h.a] - old[h.a]) + math::dot(gb, x[h.b] - old[h.b]) +
+                       math::dot(gc, x[h.c] - old[h.c]) + math::dot(gd, x[h.d] - old[h.d]);
+  const float angle = std::remainder(hinge_angle(axis, u, v) - h.rest, float(2 * M_PI));
+  const float dl = (-angle - alpha * h.lambda - gamma * change) / ((1.0f + gamma) * inv_mass + alpha);
+  h.lambda += dl;
+  x[h.a] += w[h.a] * dl * ga;
+  x[h.b] += w[h.b] * dl * gb;
+  x[h.c] += w[h.c] * dl * gc;
+  x[h.d] += w[h.d] * dl * gd;
+}
+
+static int cloth_solve_xpbd(Depsgraph *depsgraph,
+                            Object *ob,
+                            ClothModifierData *clmd,
+                            ListBaseT<EffectorCache> *effectors,
+                            float frame)
+{
+  Cloth &cloth = *clmd->clothObject;
+  const ClothSimSettings &p = *clmd->sim_parms;
+  const int count = cloth.mvert_num;
+  const int steps = std::max(1, int(p.stepsPerFrame));
+  const float dt = p.timescale / steps;
+  if (dt <= 1.e-9f) {
+    return 1;
+  }
+  const float inv_dt_sq = 1.0f / (dt * dt);
+  const float length_scale = std::max(p.avg_spring_len, 1.e-6f);
+  Array<float3> x(count), old(count), velocity(count), goal_lambda(count);
+  Array<float> w(count);
+  for (int i = 0; i < count; i++) {
+    const ClothVertex &vert = cloth.verts[i];
+    x[i] = float3(vert.x);
+    velocity[i] = float3(vert.v);
+    w[i] = (vert.flags & CLOTH_VERT_FLAG_PINNED) ? 0.0f : 1.0f / std::max(vert.mass, 1.e-6f);
+  }
+  Vector<ClothXPBDEdge> edges;
+  Vector<ClothXPBDHinge> hinges;
+  for (LinkNode *node = cloth.springs; node; node = node->next) {
+    const ClothSpring &s = *static_cast<ClothSpring *>(node->link);
+    if (s.flags & CLOTH_SPRING_FLAG_DEACTIVATE) {
+      continue;
+    }
+    const int a = s.ij, b = s.kl;
+    if (p.bending_model == CLOTH_BENDING_ANGULAR && (s.type & CLOTH_SPRING_TYPE_BENDING)) {
+      const float k = (p.bending + s.ang_stiffness * fabsf(p.max_bend - p.bending)) * s.restlen *
+                      .1f;
+      if (k > 0.0f) {
+        const int c = hinge_tip(cloth.verts, a, b, s.pa, s.la);
+        const int d = hinge_tip(cloth.verts, a, b, s.pb, s.lb);
+        if (c >= 0 && d >= 0 && c != d) {
+          const float3 origin(cloth.verts[a].xrest);
+          const float3 axis = math::normalize(float3(cloth.verts[b].xrest) - origin);
+          const float3 ca = float3(cloth.verts[c].xrest) - origin,
+                       da = float3(cloth.verts[d].xrest) - origin;
+          const float angle = hinge_angle(
+              axis, ca - math::dot(ca, axis) * axis, da - math::dot(da, axis) * axis);
+          hinges.append({a, b, c, d, angle, k, 0.0f});
+        }
+      }
+    }
+    float kt, kc, tension_damp = p.tension_damp, compression_damp = p.compression_damp;
+    float max_force = 0.0f;
+    if (s.type & CLOTH_SPRING_TYPE_SEWING) {
+      kt = p.tension + s.lin_stiffness * fabsf(p.max_tension - p.tension);
+      kc = 0.0f;
+      max_force = p.max_sewing;
+    }
+    else if (s.type & CLOTH_SPRING_TYPE_INTERNAL) {
+      kt = p.internal_tension +
+           s.lin_stiffness * fabsf(p.max_internal_tension - p.internal_tension);
+      kc = p.internal_compression +
+           s.lin_stiffness * fabsf(p.max_internal_compression - p.internal_compression);
+    }
+    else if (s.type & CLOTH_SPRING_TYPE_STRUCTURAL) {
+      kt = p.tension + s.lin_stiffness * fabsf(p.max_tension - p.tension);
+      kc = p.compression + s.lin_stiffness * fabsf(p.max_compression - p.compression);
+    }
+    else if (s.type & CLOTH_SPRING_TYPE_SHEAR) {
+      kt = kc = p.shear + s.lin_stiffness * fabsf(p.max_shear - p.shear);
+      tension_damp = compression_damp = p.shear_damp;
+    }
+    else if (p.bending_model == CLOTH_BENDING_LINEAR && (s.type & CLOTH_SPRING_TYPE_BENDING)) {
+      kt = kc = p.bending + s.lin_stiffness * fabsf(p.max_bend - p.bending);
+      tension_damp = compression_damp = p.bending_damping;
+    }
+    else {
+      continue;
+    }
+    if (kt > 0.0f || kc > 0.0f) {
+      edges.append({a,
+                    b,
+                    s.restlen,
+                    kt / length_scale,
+                    kc / length_scale,
+                    tension_damp,
+                    compression_damp,
+                    max_force,
+                    0.0f});
+    }
+  }
+
+  Scene *scene = DEG_get_evaluated_scene(depsgraph);
+  const float3 gravity = (scene->physics_settings.flag & PHYS_GLOBAL_GRAVITY) ?
+                             float3(scene->physics_settings.gravity) *
+                                 (.001f * p.effector_weights->global_gravity) :
+                             float3(0);
+  const bool fields = (effectors && !effectors->is_empty()) ||
+                      (p.flags & CLOTH_SIMSETTINGS_FLAG_PRESSURE);
+  const bool contacts = clmd->coll_parms->flags &
+                        (CLOTH_COLLSETTINGS_FLAG_ENABLED | CLOTH_COLLSETTINGS_FLAG_SELF);
+  ClothCollisionFrame collision_frame;
+  for (int step = 0; step < steps; step++) {
+    const float fraction = float(step + 1) / steps;
+    if (fields) {
+      SIM_mass_spring_clear_forces(cloth.implicit);
+      cloth_calc_force(scene, clmd, frame, effectors, step * dt, true);
+    }
+    for (int i = 0; i < count; i++) {
+      ClothVertex &vert = cloth.verts[i];
+      old[i] = x[i];
+      if (w[i] == 0.0f) {
+        x[i] = math::interpolate(float3(vert.xold), float3(vert.xconst), fraction);
+        continue;
+      }
+      float3 accel = gravity;
+      if (fields) {
+        SIM_mass_spring_get_force(cloth.implicit, i, accel);
+        accel *= w[i];
+      }
+      velocity[i] = (velocity[i] + dt * accel) / (1.0f + dt * .01f * p.Cvi * w[i]);
+      x[i] += dt * velocity[i];
+    }
+    for (auto &e : edges) {
+      e.lambda = 0.0f;
+    }
+    for (auto &h : hinges) {
+      h.lambda = 0.0f;
+    }
+    goal_lambda.fill(float3(0));
+    auto project_edges = [&](int pass) {
+      for (int j : edges.index_range()) {
+        auto &e = edges[(pass & 1) ? edges.size() - 1 - j : j];
+        float len;
+        const float3 n = math::normalize_and_get_length(x[e.b] - x[e.a], len);
+        const float error = len - e.rest, k = error > 0.0f ? e.tension : e.compression;
+        if (k <= 0.0f || len <= 1.e-10f) {
+          continue;
+        }
+        const float alpha = inv_dt_sq / k;
+        const float gamma = (error > 0.0f ? e.tension_damp : e.compression_damp) / (k * dt);
+        const float ds = math::dot(n, (x[e.b] - old[e.b]) - (x[e.a] - old[e.a]));
+        float dl = (-error - alpha * e.lambda - gamma * ds) /
+                   ((1.0f + gamma) * (w[e.a] + w[e.b]) + alpha);
+        if (e.max_force > 0.0f) {
+          const float cap = e.max_force / inv_dt_sq;
+          dl = std::clamp(e.lambda + dl, -cap, cap) - e.lambda;
+        }
+        e.lambda += dl;
+        x[e.a] -= w[e.a] * dl * n;
+        x[e.b] += w[e.b] * dl * n;
+      }
+    };
+    for (int pass = 0; pass < 10; pass++) {
+      project_edges(pass);
+      if (pass % 3 == 0) {
+        for (auto &h : hinges) {
+          project_hinge(h, x, old, w, inv_dt_sq, p.bending_damping);
+        }
+      }
+      for (int i = 0; i < count; i++) {
+        const ClothVertex &vert = cloth.verts[i];
+        const float k = vert.goal * p.goalspring / length_scale;
+        if (k > 0.0f && w[i] > 0.0f) {
+          const float3 target = math::interpolate(
+              float3(vert.xold), float3(vert.xconst), fraction);
+          const float alpha = inv_dt_sq / k;
+            const float gamma = .01f * p.goalfrict / (dt * k);
+            const float3 drift = x[i] - old[i] - (float3(vert.xconst) - float3(vert.xold)) / float(steps);
+            const float3 dl = (target - x[i] - alpha * goal_lambda[i] - gamma * drift) /
+                              ((1.0f + gamma) * w[i] + alpha);
+          goal_lambda[i] += dl;
+          x[i] += w[i] * dl;
+        }
+      }
+    }
+    if (contacts) {
+      for (int i = 0; i < count; i++) {
+        ClothVertex &vert = cloth.verts[i];
+        copy_v3_v3(vert.txold, old[i]);
+        copy_v3_v3(vert.tx, x[i]);
+        sub_v3_v3v3(vert.tv, vert.tx, vert.txold);
+        zero_v3(vert.dcvel);
+      }
+      if (collision_frame.solve(depsgraph, ob, clmd, float(step) / steps, 1.0f / steps)) {
+        /* Transmit a collision correction to neighboring edges before converting
+         * it to velocity. Keep each corrected point on its resolved contact side. */
+        for (int i = 0; i < count; i++) {
+          ClothVertex &vert = cloth.verts[i];
+          x[i] = float3(vert.tx);
+          normalize_v3(vert.dcvel);
+        }
+        for (int pass = 0; pass < 6; pass++) {
+          project_edges(pass);
+          for (int i = 0; i < count; i++) {
+            const ClothVertex &vert = cloth.verts[i];
+            const float3 normal(vert.dcvel);
+            const float depth = math::dot(float3(vert.tx) - x[i], normal);
+            if (depth > 0.0f) {
+              x[i] += depth * normal;
+            }
+          }
+        }
+      }
+    }
+    for (int i = 0; i < count; i++) {
+      ClothVertex &vert = cloth.verts[i];
+      velocity[i] = (x[i] - old[i]) / dt;
+      if (fields || step + 1 == steps) {
+        SIM_mass_spring_set_motion_state(cloth.implicit, i, x[i], velocity[i]);
+      }
+      if (step + 1 == steps) {
+        copy_v3_v3(vert.x, x[i]);
+        copy_v3_v3(vert.txold, x[i]);
+        copy_v3_v3(vert.v, velocity[i]);
+      }
+    }
+  }
+  return 1;
+}
+
 int SIM_cloth_solve(Depsgraph *depsgraph,
                     Object *ob,
                     float frame,
@@ -1267,6 +1567,9 @@ int SIM_cloth_solve(Depsgraph *depsgraph,
    */
   Scene *scene = DEG_get_evaluated_scene(depsgraph);
   const bool is_hair = (clmd->hairdata != nullptr);
+  if (!is_hair && clmd->sim_parms->solver_type == CLOTH_SOLVER_XPBD) {
+    return cloth_solve_xpbd(depsgraph, ob, clmd, effectors, frame);
+  }
 
   uint i = 0;
   float step = 0.0f, tf = clmd->sim_parms->timescale;

@@ -369,7 +369,7 @@ def append_layers(context, obj, plan, *, replace=False, reset_mutes=False):
         if not any(other != obj and other.type == 'MESH' and other.data == mesh and
                    other.skin_layers.prefix == old_prefix for other in bpy.data.objects):
             for key in attrs:
-                if key == old_prefix or key.startswith(old_prefix + "_"):
+                if key == old_prefix or key.startswith((old_prefix + "_", old_prefix + ".")):
                     mesh.attributes.remove(mesh.attributes[key])
     for key in ("_paint_other_groups", "_skin_deform_source"):
         if key in obj:

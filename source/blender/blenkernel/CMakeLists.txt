@@ -371,6 +371,7 @@ set(SRC
   BKE_camera.h
   BKE_ccg.hh
   BKE_cloth.hh
+  BKE_cloth_collision_frame.hh
   BKE_collection.hh
   BKE_collision.h
   BKE_colorband.hh

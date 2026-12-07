@@ -29,6 +29,7 @@
 #include "DNA_world_types.h"
 
 #include "BKE_action.hh"
+#include "BKE_cloth_collision_frame.hh"
 #include "BKE_compositor.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
@@ -1222,8 +1223,16 @@ int /*eContextResult*/ buttons_context(const bContext *C,
 
     if (ptr && *ptr) {
       Object *ob = static_cast<Object *>(ptr->data);
-      ModifierData *md = BKE_modifiers_findby_type(ob, eModifierType_Cloth);
-      CTX_data_pointer_set(result, &ob->id, RNA_ClothModifier, md);
+      /* The proxy solver has its own physics button and settings panel. */
+      ModifierData *surface_cloth = nullptr;
+      for (ModifierData &md : ob->modifiers) {
+        if (md.type == eModifierType_Cloth &&
+            !cloth_proxy_settings(ob, reinterpret_cast<ClothModifierData *>(&md))) {
+          surface_cloth = &md;
+          break;
+        }
+      }
+      CTX_data_pointer_set(result, &ob->id, RNA_ClothModifier, surface_cloth);
       return CTX_RESULT_OK;
     }
     return CTX_RESULT_NO_DATA;

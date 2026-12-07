@@ -132,9 +132,15 @@ const EnumPropertyItem rna_enum_space_type_items[] = {
      "Graph Editor",
      "Edit drivers and keyframe interpolation"},
     {SPACE_NLA, "NLA_EDITOR", ICON_NLA, "Nonlinear Animation", "Combine and layer Actions"},
+    {SPACE_ANIMATION_MANAGER,
+     "ANIMATION_MANAGER",
+     ICON_ACTION,
+     "Animation Manager",
+     "Preview and retarget character actions"},
 
     {SPACE_RIGGING, "RIGGING", ICON_BONE_DATA, "Rigging", "Build and edit XBone character rigs"},
     {SPACE_POSE_DRIVER, "POSE_DRIVER", ICON_DRIVER, "Pose Driver", "Author pose-space correctives"},
+    {SPACE_SSDR, "SSDR", ICON_ARMATURE_DATA, "SSDR", "Fit bone animation to a deforming mesh"},
     {SPACE_SELECTOR, "SELECTOR", ICON_ARMATURE_DATA, "Selector", "Select rig controls on a 2D picker"},
 
     /* Scripting. */
@@ -839,8 +845,12 @@ static StructRNA *rna_Space_refine(PointerRNA *ptr)
       return RNA_SpaceSpreadsheet;
     case SPACE_RIGGING:
       return RNA_SpaceRigging;
+    case SPACE_ANIMATION_MANAGER:
+      return RNA_SpaceAnimationManager;
     case SPACE_POSE_DRIVER:
       return RNA_SpacePoseDriver;
+    case SPACE_SSDR:
+      return RNA_SpaceSSDR;
     case SPACE_SELECTOR:
       return RNA_SpaceSelector;
     case SPACE_WEIGHT_LAYERS:
@@ -9853,9 +9863,15 @@ void RNA_def_space(BlenderRNA *brna)
   StructRNA *rigging = RNA_def_struct(brna, "SpaceRigging", "Space");
   RNA_def_struct_sdna(rigging, "SpaceLink");
   RNA_def_struct_ui_text(rigging, "Rigging", "XBone guide and rig editor");
+  StructRNA *animation_manager = RNA_def_struct(brna, "SpaceAnimationManager", "Space");
+  RNA_def_struct_sdna(animation_manager, "SpaceLink");
+  RNA_def_struct_ui_text(animation_manager, "Animation Manager", "Preview and retarget character actions");
   StructRNA *pose_driver = RNA_def_struct(brna, "SpacePoseDriver", "Space");
   RNA_def_struct_sdna(pose_driver, "SpaceLink");
   RNA_def_struct_ui_text(pose_driver, "Pose Driver", "Pose-space corrective editor");
+  StructRNA *ssdr = RNA_def_struct(brna, "SpaceSSDR", "Space");
+  RNA_def_struct_sdna(ssdr, "SpaceLink");
+  RNA_def_struct_ui_text(ssdr, "SSDR", "Mesh to bone animation editor");
   StructRNA *selector = RNA_def_struct(brna, "SpaceSelector", "Space");
   RNA_def_struct_ui_text(selector, "Selector", "Rig control picker");
   PropertyRNA *prop = RNA_def_property(selector, "page", PROP_INT, PROP_NONE);

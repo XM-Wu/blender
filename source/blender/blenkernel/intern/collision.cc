@@ -11,17 +11,26 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_cloth_types.h"
+#include "DNA_action_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_object_force_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BKE_cloth_collision_frame.hh"
+#include "BLI_array.hh"
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_rotation_c.hh"
+#include "BLI_math_vector.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_task_c.hh"
 
 #include "BKE_cloth.hh"
+#include "BKE_action.hh"
+#include "BKE_idprop.hh"
 #include "BKE_collection.hh"
 #include "BKE_modifier.hh"
 
@@ -29,6 +38,7 @@
 #include "BLI_kdopbvh.hh"
 
 #include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_physics.hh"
 #include "DEG_depsgraph_query.hh"
 
@@ -1426,6 +1436,7 @@ static bool cloth_bvh_selfcollisions_nearcheck(ClothModifierData *clmd,
 
 static int cloth_bvh_objcollisions_resolve(ClothModifierData *clmd,
                                            Object **collobjs,
+                                           CollisionModifierData **samples,
                                            CollPair **collisions,
                                            uint *collision_counts,
                                            const uint numcollobj,
@@ -1447,8 +1458,7 @@ static int cloth_bvh_objcollisions_resolve(ClothModifierData *clmd,
 
     for (i = 0; i < numcollobj; i++) {
       Object *collob = collobjs[i];
-      CollisionModifierData *collmd = reinterpret_cast<CollisionModifierData *>(
-          BKE_modifiers_findby_type(collob, eModifierType_Collision));
+      CollisionModifierData *collmd = samples[i];
 
       if (collmd->bvhtree) {
         result += cloth_collision_response_static(
@@ -1544,8 +1554,385 @@ static bool cloth_bvh_self_overlap_cb(void *userdata, int index_a, int index_b, 
   return false;
 }
 
-int cloth_bvh_collision(
-    Depsgraph *depsgraph, Object *ob, ClothModifierData *clmd, float step, float dt)
+struct FrameCollider {
+  CollisionModifierData sample{};
+  Array<float3> positions, displacements;
+  std::unique_ptr<BVHTree, BVHTreeDeleter> swept_tree;
+  float3 region_min, region_max;
+  bool has_region = false;
+
+  explicit FrameCollider(const CollisionModifierData &src)
+      : positions(src.mvert_num), displacements(src.mvert_num)
+  {
+    sample.vert_tris = src.vert_tris;
+    sample.current_xnew = reinterpret_cast<float (*)[3]>(positions.data());
+    sample.current_v = reinterpret_cast<float (*)[3]>(displacements.data());
+    if (src.is_static) {
+      sample.bvhtree = src.bvhtree;
+      for (int i : positions.index_range()) {
+        positions[i] = float3(src.xnew[i]);
+        displacements[i] = float3(0);
+      }
+    }
+  }
+
+  void update(const CollisionModifierData &src, const BVHTree *cloth, float step, float dt)
+  {
+    if (src.is_static) {
+      return;
+    }
+    float3 lo, hi;
+    BLI_bvhtree_get_bounding_box(cloth, lo, hi);
+    const float epsilon = BLI_bvhtree_get_epsilon(src.bvhtree);
+    lo -= float3(epsilon);
+    hi += float3(epsilon);
+    if (!has_region || math::reduce_min(lo - region_min) < 0 ||
+        math::reduce_min(region_max - hi) < 0)
+    {
+      const float3 margin = (hi - lo) * .25f + float3(epsilon);
+      region_min = lo - margin;
+      region_max = hi + margin;
+      has_region = true;
+      Vector<int> faces;
+      for (int i = 0; i < int(src.tri_num); i++) {
+        float3 tmin(FLT_MAX), tmax(-FLT_MAX);
+        for (int j = 0; j < 3; j++) {
+          const int v = src.vert_tris[i][j];
+          tmin = math::min(tmin, math::min(float3(src.x[v]), float3(src.xnew[v])));
+          tmax = math::max(tmax, math::max(float3(src.x[v]), float3(src.xnew[v])));
+        }
+        if (math::reduce_min(tmax - region_min) >= 0 && math::reduce_min(region_max - tmin) >= 0) {
+          faces.append(i);
+        }
+      }
+      swept_tree.reset();
+      if (!faces.is_empty()) {
+        swept_tree.reset(BLI_bvhtree_new(faces.size(), epsilon, 4, 26));
+        for (const int i : faces) {
+          float co[6][3];
+          for (int j = 0; j < 3; j++) {
+            const int v = src.vert_tris[i][j];
+            copy_v3_v3(co[j], src.x[v]);
+            copy_v3_v3(co[j + 3], src.xnew[v]);
+          }
+          BLI_bvhtree_insert(swept_tree.get(), i, co[0], 6);
+        }
+        BLI_bvhtree_balance(swept_tree.get());
+      }
+      sample.bvhtree = swept_tree.get();
+    }
+    if (sample.bvhtree) {
+      for (int i : positions.index_range()) {
+        const float3 start(src.x[i]), motion = float3(src.xnew[i]) - start;
+        positions[i] = start + (step + dt) * motion;
+        displacements[i] = dt * motion;
+      }
+    }
+  }
+};
+
+struct ClothCollisionFrame::Impl {
+  Map<CollisionModifierData *, std::unique_ptr<FrameCollider>> colliders;
+};
+
+ClothCollisionFrame::ClothCollisionFrame() : impl(std::make_unique<Impl>()) {}
+ClothCollisionFrame::~ClothCollisionFrame() = default;
+
+/* Proxy cloth stores its independent capsule list on the display mesh. Only read
+ * evaluated pose and property data here; no collider Object or Mesh is needed. */
+const IDProperty *cloth_proxy_settings(Object *object, const ClothModifierData *clmd)
+{
+  const IDProperty *cfg = IDP_GetPropertyFromGroup_null(object->id.system_properties, "proxy_cloth");
+  const IDProperty *uid = IDP_GetPropertyFromGroup_null(cfg, "modifier_uid");
+  return uid && uid->type == IDP_INT && IDP_int_get(uid) == clmd->modifier.persistent_uid ? cfg : nullptr;
+}
+
+static Object *cloth_capsule_owner(Object *proxy, const ClothModifierData *clmd)
+{
+  if (cloth_proxy_settings(proxy, clmd)) {
+    return proxy;
+  }
+  if (!proxy->parent) {
+    return nullptr;
+  }
+  const IDProperty *role = IDP_GetPropertyFromGroup_null(proxy->id.properties,
+                                                         "_xblender_proxy_cloth");
+  return role && role->type == IDP_STRING && STREQ(IDP_string_get(role), "proxy") ? proxy->parent :
+                                                                                    nullptr;
+}
+
+static Object *cloth_capsule_rig(Object &owner)
+{
+  const IDProperty *settings = IDP_GetPropertyFromGroup_null(owner.id.system_properties,
+                                                             "proxy_cloth");
+  const IDProperty *rig = IDP_GetPropertyFromGroup_null(settings, "capsule_armature");
+  if (!rig || rig->type != IDP_ID || !IDP_ID_get(rig) || GS(IDP_ID_get(rig)->name) != ID_OB) {
+    return nullptr;
+  }
+  Object *object = reinterpret_cast<Object *>(IDP_ID_get(rig));
+  return object->type == OB_ARMATURE ? object : nullptr;
+}
+
+void cloth_capsule_dependencies(DepsNodeHandle *node, Object *proxy, const ClothModifierData *clmd)
+{
+  if (Object *owner = cloth_capsule_owner(proxy, clmd)) {
+    DEG_add_object_pointcache_relation(
+        node, owner, DEG_OB_COMP_PARAMETERS, "Cloth Capsule Settings");
+    if (Object *rig = cloth_capsule_rig(*owner)) {
+      DEG_add_object_pointcache_relation(
+          node, rig, DEG_OB_COMP_TRANSFORM, "Cloth Capsule Armature");
+      DEG_add_object_pointcache_relation(node, rig, DEG_OB_COMP_EVAL_POSE, "Cloth Capsule Bones");
+    }
+  }
+}
+
+static bool read_cloth_capsule(const IDProperty &col,
+                               Object &owner,
+                               Object *rig,
+                               ClothCapsule &out)
+{
+  const auto field = [&](const char *key) { return IDP_GetPropertyFromGroup(&col, key); };
+  const auto number = [&](const char *key, float fallback) {
+    const IDProperty *p = field(key);
+    return p ? IDP_coerce_to_float_or_zero(p) : fallback;
+  };
+  const auto str = [&](const char *key) {
+    const IDProperty *p = field(key);
+    return p && p->type == IDP_STRING ? IDP_string_get(p) : "";
+  };
+  float4x4 base = owner.object_to_world();
+  float3 axis(0, 1, 0);
+  float height = 0.2f;
+  if (rig || str("bone")[0]) {
+    if (!rig || !rig->pose) {
+      return false;
+    }
+    const bPoseChannel *joint = BKE_pose_channel_find_name(rig->pose, str("bone"));
+    const char *end_name = str("end");
+    const bPoseChannel *end = end_name[0] ? BKE_pose_channel_find_name(rig->pose, end_name) :
+                                            nullptr;
+    if (!joint || (end_name[0] && !end)) {
+      return false;
+    }
+    base = rig->object_to_world() * float4x4(joint->pose_mat);
+    const float3 segment = math::transform_point(rig->object_to_world(),
+                                                 float3(end ? end->pose_head : joint->pose_tail)) -
+                           base.location();
+    axis = math::normalize_and_get_length(segment, height);
+  }
+  float rotation[4], inverse[4];
+  mat4_to_quat(rotation, base.ptr());
+  invert_qt_qt(inverse, rotation);
+  if (rig && height > 0) {
+    mul_qt_v3(inverse, axis);
+  }
+  else {
+    axis = float3(0, 1, 0);
+  }
+  if (const IDProperty *q = field("axis_rotation");
+      q && q->type == IDP_ARRAY && q->subtype == IDP_FLOAT && q->len == 4)
+  {
+    float turn[4];
+    normalize_qt_qt(turn, IDP_array_float_get(q));
+    mul_qt_v3(turn, axis);
+  }
+  mul_qt_v3(rotation, axis);
+  float3 offset(0);
+  if (const IDProperty *p = field("offset");
+      p && p->type == IDP_ARRAY && p->subtype == IDP_FLOAT && p->len == 3)
+  {
+    offset = float3(IDP_array_float_get(p));
+  }
+  out.a = math::transform_point(base, offset);
+  out.b = out.a + axis * number("cylinder_height", height);
+  out.ra = number("radius", .15f);
+  const IDProperty *separate = field("separate_radii");
+  out.rb = separate && IDP_coerce_to_int_or_zero(separate) ? number("radius_b", out.ra) : out.ra;
+  out.key = get_default_hash(StringRef(str("collider_id")));
+  return true;
+}
+
+static void cloth_capsule_push(ClothVertex &vert, const float3 &correction)
+{
+  add_v3_v3(vert.tx, correction);
+  add_v3_v3(vert.tv, correction);
+  add_v3_v3(vert.dcvel, correction);
+}
+
+/* A narrow capsule can support the middle of a coarse face without touching any
+ * of its vertices. Minimize distance to the triangle minus the interpolated radius
+ * along the shaft. This function is convex, including across face/edge boundaries. */
+static bool capsule_face_contact(Cloth &cloth,
+                                 const int3 tri,
+                                 const float3 a,
+                                 const float3 b,
+                                 const float ra,
+                                 const float rb,
+                                 const float3 low,
+                                 const float3 high)
+{
+  ClothVertex &v0 = cloth.verts[tri[0]], &v1 = cloth.verts[tri[1]], &v2 = cloth.verts[tri[2]];
+  const int fixed = CLOTH_VERT_FLAG_PINNED | CLOTH_VERT_FLAG_NOOBJCOLL;
+  if ((v0.flags & v1.flags & v2.flags & fixed) != 0 ||
+      ((v0.flags | v1.flags | v2.flags) & CLOTH_VERT_FLAG_NOOBJCOLL))
+  {
+    return false;
+  }
+  const float3 p0(v0.tx), p1(v1.tx), p2(v2.tx);
+  for (int dim = 0; dim < 3; dim++) {
+    if (std::min({p0[dim], p1[dim], p2[dim]}) > high[dim] ||
+        std::max({p0[dim], p1[dim], p2[dim]}) < low[dim])
+    {
+      return false;
+    }
+  }
+  if (math::length_squared(math::cross(p1 - p0, p2 - p0)) < 1e-24f) {
+    return false;
+  }
+  const float3 ab = b - a;
+  const float growth = rb - ra;
+  float3 weights, normal;
+  float distance;
+  auto derivative = [&](float t) {
+    const float3 center = a + t * ab;
+    float3 point;
+    closest_on_tri_to_point_v3(point, weights, center, p0, p1, p2);
+    normal = math::normalize_and_get_length(point - center, distance);
+    return -math::dot(normal, ab) - growth;
+  };
+  float t = 0;
+  if (derivative(0) < 0.f) {
+    t = 1.f;
+    if (derivative(1) > 0.f) {
+      float left = 0, right = 1;
+      for (int j = 0; j < 14; j++) {
+        t = (left + right) * .5f;
+        if (derivative(t) > 0) {
+          right = t;
+        }
+        else {
+          left = t;
+        }
+      }
+    }
+  }
+  const float depth = ra + t * growth - distance;
+  if (depth < 1e-6f) {
+    return false;
+  }
+  if (distance < 1e-7f) {
+    normal = math::normalize(math::cross(p1 - p0, p2 - p0));
+    const float3 old = weights.x * float3(v0.txold) + weights.y * float3(v1.txold) +
+                       weights.z * float3(v2.txold);
+    if (math::dot(normal, old - (a + t * ab)) < 0) {
+      normal = -normal;
+    }
+  }
+  float3 factors;
+  for (int k = 0; k < 3; k++) {
+    const ClothVertex &v = cloth.verts[tri[k]];
+    factors[k] = (v.flags & fixed) ? 0.f : weights[k] / std::max(v.mass, 1e-6f);
+  }
+  const float denominator = math::dot(weights, factors);
+  if (denominator < 1e-8f) {
+    return false;
+  }
+  for (int k = 0; k < 3; k++) {
+    cloth_capsule_push(cloth.verts[tri[k]], normal * (depth * factors[k] / denominator));
+  }
+  return true;
+}
+
+static bool solve_cloth_capsules(Object *proxy,
+                                 ClothModifierData *clmd,
+                                 float frame,
+                                 float fraction)
+{
+  Object *owner = cloth_capsule_owner(proxy, clmd);
+  if (!owner) {
+    return false;
+  }
+  Cloth &cloth = *clmd->clothObject;
+  ClothCapsuleMotion &motion = cloth.capsule_motion;
+  if (motion.frame != frame) {
+    motion.previous = std::move(motion.current);
+    motion.current.clear();
+    if (frame != motion.frame + 1) {
+      motion.previous.clear();
+    }
+    motion.frame = frame;
+    const IDProperty *list = IDP_GetPropertyFromGroup_null(owner->id.system_properties,
+                                                           "proxy_cloth_capsules");
+    if (list && list->type == IDP_IDPARRAY) {
+      Object *rig = cloth_capsule_rig(*owner);
+      for (const IDProperty &entry : Span(IDP_property_array_get(list), list->len)) {
+        ClothCapsule shape;
+        if (read_cloth_capsule(entry, *owner, rig, shape)) {
+          motion.current.append(shape);
+        }
+      }
+    }
+  }
+  bool collided = false;
+  for (const int i : motion.current.index_range()) {
+    const ClothCapsule &next = motion.current[i];
+    const ClothCapsule &prev = i < motion.previous.size() && motion.previous[i].key == next.key ?
+                                   motion.previous[i] :
+                                   next;
+    const float3 a = math::interpolate(prev.a, next.a, fraction);
+    const float3 b = math::interpolate(prev.b, next.b, fraction);
+    const float ra = math::interpolate(prev.ra, next.ra, fraction) + clmd->coll_parms->epsilon;
+    const float rb = math::interpolate(prev.rb, next.rb, fraction) + clmd->coll_parms->epsilon;
+    const float3 ab = b - a;
+    float length;
+    const float3 axis = math::normalize_and_get_length(ab, length);
+    const float growth = rb - ra;
+    const bool sphere = length <= std::abs(growth) + 1e-8f;
+    const float slope = sphere ? 0.f : growth / std::sqrt(length * length - growth * growth);
+    const float3 low = math::min(a - ra, b - rb), high = math::max(a + ra, b + rb);
+    for (ClothVertex &v : MutableSpan(cloth.verts, cloth.mvert_num)) {
+      if (v.flags & (CLOTH_VERT_FLAG_PINNED | CLOTH_VERT_FLAG_NOOBJCOLL)) {
+        continue;
+      }
+      const float3 p(v.tx);
+      if (p.x < low.x || p.y < low.y || p.z < low.z || p.x > high.x || p.y > high.y ||
+          p.z > high.z)
+      {
+        continue;
+      }
+      const float h = math::dot(p - a, axis);
+      const float radial = math::length(p - a - h * axis);
+      const float t = sphere ? float(rb > ra) :
+                               std::clamp((h + radial * slope) / length, 0.f, 1.f);
+      const float3 center = a + t * ab;
+      float distance;
+      float3 normal = math::normalize_and_get_length(p - center, distance);
+      const float depth = ra + growth * t - distance;
+      if (depth <= 0) {
+        continue;
+      }
+      if (distance < 1e-8f) {
+        normal = math::normalize(float3(v.txold) - center);
+        if (math::is_zero(normal)) {
+          normal = sphere ? float3(0, 0, 1) : math::normalize(math::orthogonal(axis));
+        }
+      }
+      cloth_capsule_push(v, normal * depth);
+      collided = true;
+    }
+    for (const int3 tri : Span(cloth.vert_tris, cloth.primitive_num)) {
+      collided |= capsule_face_contact(cloth, tri, a, b, ra, rb, low, high);
+    }
+  }
+  return collided;
+}
+
+static int cloth_contacts(Depsgraph *depsgraph,
+                          Object *ob,
+                          ClothModifierData *clmd,
+                          float step,
+                          float dt,
+                          ClothCollisionFrame::Impl *frame)
 {
   Cloth *cloth = clmd->clothObject;
   BVHTree *cloth_bvh = cloth->bvhtree;
@@ -1554,6 +1941,7 @@ int cloth_bvh_collision(
   ClothVertex *verts = nullptr;
   int ret = 0, ret2 = 0;
   Object **collobjs = nullptr;
+  Vector<CollisionModifierData *> samples;
   uint numcollobj = 0;
   uint *coll_counts_obj = nullptr;
   BVHTreeOverlap **overlap_obj = nullptr;
@@ -1590,12 +1978,21 @@ int cloth_bvh_collision(
         CollisionModifierData *collmd = reinterpret_cast<CollisionModifierData *>(
             BKE_modifiers_findby_type(collob, eModifierType_Collision));
 
+        if (frame && collmd->bvhtree) {
+          auto &entry = frame->colliders.lookup_or_add_cb(
+              collmd, [&]() { return std::make_unique<FrameCollider>(*collmd); });
+          entry->update(*collmd, cloth_bvh, step, dt);
+          collmd = &entry->sample;
+        }
+        samples.append(collmd);
         if (!collmd->bvhtree) {
           continue;
         }
 
         /* Move object to position (step) in time. */
-        collision_move_object(collmd, step + dt, step, false);
+        if (!frame) {
+          collision_move_object(collmd, step + dt, step, false);
+        }
 
         overlap_obj[i] = BLI_bvhtree_overlap(cloth_bvh,
                                              collmd->bvhtree,
@@ -1627,8 +2024,7 @@ int cloth_bvh_collision(
 
       for (i = 0; i < numcollobj; i++) {
         Object *collob = collobjs[i];
-        CollisionModifierData *collmd = reinterpret_cast<CollisionModifierData *>(
-            BKE_modifiers_findby_type(collob, eModifierType_Collision));
+        CollisionModifierData *collmd = samples[i];
 
         if (!collmd->bvhtree) {
           continue;
@@ -1649,7 +2045,7 @@ int cloth_bvh_collision(
 
       if (collided) {
         ret += cloth_bvh_objcollisions_resolve(
-            clmd, collobjs, collisions, coll_counts_obj, numcollobj, dt);
+            clmd, collobjs, samples.data(), collisions, coll_counts_obj, numcollobj, dt);
         ret2 += ret;
       }
 
@@ -1712,7 +2108,23 @@ int cloth_bvh_collision(
 
   BKE_collision_objects_free(collobjs);
 
+  if ((clmd->coll_parms->flags & CLOTH_COLLSETTINGS_FLAG_ENABLED) &&
+      solve_cloth_capsules(ob, clmd, cloth_preview_time(clmd, DEG_get_ctime(depsgraph)), step + dt)) {
+    ret = 1;
+  }
   return std::min(ret, 1);
+}
+
+int cloth_bvh_collision(
+    Depsgraph *depsgraph, Object *ob, ClothModifierData *clmd, float step, float dt)
+{
+  return cloth_contacts(depsgraph, ob, clmd, step, dt, nullptr);
+}
+
+bool ClothCollisionFrame::solve(
+    Depsgraph *depsgraph, Object *ob, ClothModifierData *clmd, float step, float dt)
+{
+  return cloth_contacts(depsgraph, ob, clmd, step, dt, impl.get()) != 0;
 }
 
 BLI_INLINE void max_v3_v3v3(float r[3], const float a[3], const float b[3])

@@ -850,13 +850,16 @@ static const EnumPropertyItem grease_pencil_build_time_mode_items[] = {
 #  include "DNA_mesh_types.h"
 #  include "DNA_object_force_types.h"
 #  include "DNA_particle_types.h"
+#  include "DNA_pointcache_types.h"
 
 #  include "BLI_listbase.hh"
+#  include "BLI_math_vector_c.hh"
 #  include "BLI_string.hh"
 #  include "BLI_string_utf8.hh"
 
 #  include "BKE_bake_geometry_nodes_modifier.hh"
 #  include "BKE_cachefile.hh"
+#  include "BKE_cloth.hh"
 #  include "BKE_compute_contexts.hh"
 #  include "BKE_context.hh"
 #  include "BKE_curveprofile.h"
@@ -950,6 +953,38 @@ static std::optional<std::string> rna_Modifier_path(const PointerRNA *ptr)
 
   BLI_str_escape(name_esc, md->name, sizeof(name_esc));
   return fmt::format("modifiers[\"{}\"]", name_esc);
+}
+
+static bool rna_ClothModifier_preview_steps(ID *owner, ClothModifierData *clmd, Depsgraph *graph, int steps)
+{
+  if (!graph || DEG_is_evaluating(graph) || DEG_get_mode(graph) != DAG_EVAL_VIEWPORT ||
+      !DEG_is_original_id(owner)) {
+    return false;
+  }
+  auto *object = id_cast<Object *>(owner);
+  auto *md = BKE_modifier_get_evaluated(graph, object, &clmd->modifier);
+  if (!md || md == &clmd->modifier || md->type != eModifierType_Cloth ||
+      (steps >= 0 && (clmd->point_cache->flag & (PTCACHE_BAKED | PTCACHE_BAKING)))) {
+    return false;
+  }
+  cloth_preview_request(reinterpret_cast<ClothModifierData *>(md), steps);
+  DEG_id_tag_update_for_side_effect_request(graph, owner, ID_RECALC_GEOMETRY);
+  return true;
+}
+
+static int rna_ClothModifier_positions_length(const PointerRNA *ptr, int length[RNA_MAX_ARRAY_DIMENSION])
+{
+  const Cloth *cloth = cloth_display_state(static_cast<const ClothModifierData *>(ptr->data));
+  return (length[0] = cloth ? 3 * cloth->mvert_num : 0);
+}
+
+static void rna_ClothModifier_positions_get(PointerRNA *ptr, float *values)
+{
+  if (const Cloth *cloth = cloth_display_state(static_cast<const ClothModifierData *>(ptr->data))) {
+    for (const int i : IndexRange(cloth->mvert_num)) {
+      copy_v3_v3(values + 3 * i, cloth->verts[i].x);
+    }
+  }
 }
 
 static void rna_Modifier_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
@@ -4978,6 +5013,22 @@ static void rna_def_modifier_cloth(BlenderRNA *brna)
   RNA_def_struct_ui_text(srna, "Cloth Modifier", "Cloth simulation modifier");
   RNA_def_struct_sdna(srna, "ClothModifierData");
   RNA_def_struct_ui_icon(srna, ICON_MOD_CLOTH);
+
+  FunctionRNA *func = RNA_def_function(srna, "preview_steps", "rna_ClothModifier_preview_steps");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+  RNA_def_function_ui_description(func, "Advance a viewport-only solver without changing the timeline cache");
+  PropertyRNA *graph = RNA_def_pointer(func, "depsgraph", "Depsgraph", "", "Viewport dependency graph");
+  RNA_def_parameter_flags(graph, PROP_NEVER_NULL, PARM_REQUIRED);
+  RNA_def_int(func, "steps", 1, -1, 4, "", "Steps to request, or -1 to release the live preview", -1, 4);
+  RNA_def_function_return(func, RNA_def_boolean(func, "accepted", false, "", ""));
+
+  prop = RNA_def_property(srna, "simulation_positions", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_array(prop, RNA_MAX_ARRAY_LENGTH);
+  RNA_def_property_flag(prop, PROP_DYNAMIC);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_dynamic_array_funcs(prop, "rna_ClothModifier_positions_length");
+  RNA_def_property_float_funcs(prop, "rna_ClothModifier_positions_get", nullptr, nullptr);
+  RNA_def_property_ui_text(prop, "Simulation Positions", "Evaluated cloth vertex positions in world space");
 
   RNA_define_lib_overridable(true);
 

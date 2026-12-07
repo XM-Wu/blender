@@ -83,9 +83,19 @@ void ED_spacetype_rigging()
   register_panel_space<SPACE_RIGGING>("Rigging");
 }
 
+void ED_spacetype_animation_manager()
+{
+  register_panel_space<SPACE_ANIMATION_MANAGER>("Animation Manager");
+}
+
 void ED_spacetype_pose_driver()
 {
   register_panel_space<SPACE_POSE_DRIVER>("Pose Driver");
+}
+
+void ED_spacetype_ssdr()
+{
+  register_panel_space<SPACE_SSDR>("SSDR");
 }
 
 }  // namespace blender

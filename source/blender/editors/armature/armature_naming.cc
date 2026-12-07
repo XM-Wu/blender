@@ -167,12 +167,8 @@ static void constraint_bone_name_fix(Object *rename_ob,
 
 /* XBone dynamics is registered in Python. Work on its persisted property groups so a rename
  * also fixes disabled chains, and never initializes settings on an unrelated rig. */
-static void xbone_dynamics_bone_name_fix(Object &rig, const char *oldname, const char *newname)
+static void physics_bone_name_fix(Object &owner, const bArmature *arm, const char *oldname, const char *newname)
 {
-  IDProperty *settings = IDP_GetPropertyFromGroup_null(rig.id.system_properties, "xbone_dynamics");
-  if (!settings || settings->type != IDP_GROUP) {
-    return;
-  }
   const auto items = [](IDProperty &group, const char *field) -> MutableSpan<IDProperty> {
     if (IDProperty *array = IDP_GetPropertyTypeFromGroup(&group, field, IDP_IDPARRAY)) {
       return {IDP_property_array_get(array), array->len};
@@ -186,6 +182,26 @@ static void xbone_dynamics_bone_name_fix(Object &rig, const char *oldname, const
       }
     }
   };
+  if (owner.type == OB_MESH) {
+    IDProperty *cloth = IDP_GetPropertyFromGroup_null(owner.id.system_properties, "proxy_cloth");
+    const IDProperty *rig = IDP_GetPropertyFromGroup_null(cloth, "capsule_armature");
+    if (rig && rig->type == IDP_ID && IDP_ID_get(rig) && GS(IDP_ID_get(rig)->name) == ID_OB &&
+        reinterpret_cast<Object *>(IDP_ID_get(rig))->data == id_cast<const ID *>(arm)) {
+      rename(*cloth, "capsule_joint");
+      for (IDProperty &col : items(*owner.id.system_properties, "proxy_cloth_capsules")) {
+        rename(col, "bone");
+        rename(col, "end");
+      }
+    }
+    return;
+  }
+  if (owner.data != id_cast<const ID *>(arm)) {
+    return;
+  }
+  IDProperty *settings = IDP_GetPropertyFromGroup_null(owner.id.system_properties, "xbone_dynamics");
+  if (!settings || settings->type != IDP_GROUP) {
+    return;
+  }
   for (IDProperty &chain : items(*settings, "chains")) {
     rename(chain, "root");
     rename(chain, "tip");
@@ -261,9 +277,9 @@ void ED_armature_bone_rename(Main *bmain,
   /* Find all uses of the bone name in Main. Bones are usually referred to by name which is why we
    * need to fix the string in all possible places.  */
   for (ob = bmain->objects.first(); ob; ob = static_cast<Object *>(ob->id.next)) {
+    physics_bone_name_fix(*ob, arm, oldname, newname);
     /* We have an object using the armature. */
     if (id_cast<const ID *>(arm) == ob->data) {
-      xbone_dynamics_bone_name_fix(*ob, oldname, newname);
       /* Rename the pose channel, if it exists */
       if (ob->pose) {
         bPoseChannel *pchan = BKE_pose_channel_find_name(ob->pose, oldname);

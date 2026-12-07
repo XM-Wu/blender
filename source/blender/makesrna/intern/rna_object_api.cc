@@ -586,10 +586,15 @@ static void rna_Mesh_assign_verts_to_group(
 #  endif
 
 /* don't call inside a loop */
-static int mesh_corner_tri_to_face_index(Mesh *mesh_eval, const int tri_index)
+static int mesh_corner_tri_to_face_index(Mesh *mesh_eval,
+                                         const int tri_index,
+                                         const bool original_index = true)
 {
   const Span<int> tri_faces = mesh_eval->corner_tri_faces();
   const int face_i = tri_faces[tri_index];
+  if (!original_index) {
+    return face_i;
+  }
   const int *index_face_to_orig = static_cast<const int *>(
       CustomData_get_layer(&mesh_eval->face_data, CD_ORIGINDEX));
   return index_face_to_orig ? index_face_to_orig[face_i] : face_i;
@@ -629,6 +634,7 @@ static void rna_Object_ray_cast(Object *ob,
                                 const float direction[3],
                                 float distance,
                                 PointerRNA *rnaptr_depsgraph,
+                                bool original_index,
                                 bool *r_success,
                                 float r_location[3],
                                 float r_normal[3],
@@ -669,7 +675,7 @@ static void rna_Object_ray_cast(Object *ob,
 
         copy_v3_v3(r_location, hit->position(ray));
         copy_v3_v3(r_normal, math::normalize(hit->normal));
-        *r_index = mesh_corner_tri_to_face_index(mesh_eval, hit->index);
+        *r_index = mesh_corner_tri_to_face_index(mesh_eval, hit->index, original_index);
       }
     }
   }
@@ -1189,6 +1195,13 @@ void RNA_api_object(StructRNA *srna)
       "(only needed if current Context's depsgraph is not suitable)");
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_RNAPTR);
 
+  RNA_def_boolean(func,
+                  "original_index",
+                  true,
+                  "Original Index",
+                  "Use the original face index when a mapping exists. Disable to return the "
+                  "evaluated polygon index, including for generated faces");
+
   /* return location and normal */
   parm = RNA_def_boolean(
       func, "result", false, "", "Whether the ray successfully hit the geometry");
@@ -1217,8 +1230,15 @@ void RNA_api_object(StructRNA *srna)
                               1e4);
   RNA_def_parameter_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
   RNA_def_function_output(func, parm);
-  parm = RNA_def_int(
-      func, "index", 0, 0, 0, "", "The face index, -1 when original data isn't available", 0, 0);
+  parm = RNA_def_int(func,
+                     "index",
+                     0,
+                     0,
+                     0,
+                     "",
+                     "The hit face index, or -1 if the face has no source in the original mapping",
+                     0,
+                     0);
   RNA_def_function_output(func, parm);
 
   /* Nearest Point */

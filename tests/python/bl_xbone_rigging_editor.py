@@ -80,11 +80,34 @@ with bpy.context.temp_override(area=area, region=window_region(area)):
     skeleton.is_visible = True
     assert skeleton.is_visible_effectively and not rig.data.collections["Mechanism"].is_visible
     assert rig.data.bones.active == bend.bone and bend.select
+    # Legacy files can store the chest and its clothing in sibling skeleton groups.
+    for name in ("Chest", "Chest Cloth"):
+        assert bpy.ops.xbone.new_bone_group(name=name) == {'FINISHED'}
+    chest = rig.data.collections_all["Chest"]
+    joint = next(b for b in skeleton.bones if b.use_deform)
+    ui.bone_groups.assign(joint, chest)
+    joint["xbone_rig_group_override"] = chest.name
+    rig.data.collections_all["Chest Cloth"].is_visible = False
+    skeleton.is_visible = False
+    assert bpy.ops.xbone.toggle_bones() == {'FINISHED'}
+    assert not any(c.is_visible_effectively for c in joint.collections)
+    assert not any(c.is_visible for c in ui.control_collections(rig))
+    assert bpy.ops.xbone.new_bone_group(name="Scarf") == {'FINISHED'}
+    scarf = rig.data.collections_all["Scarf"]
+    assert not scarf.is_visible
+    assert bpy.ops.xbone.toggle_rig_group(group="Chest Cloth") == {'FINISHED'}
+    assert not rig.data.collections_all["Chest Cloth"].is_visible
+    assert bpy.ops.xbone.toggle_rig_group(group="Chest Cloth") == {'FINISHED'}
+    assert bpy.ops.xbone.toggle_bones() == {'FINISHED'}
+    assert chest.is_visible and scarf.is_visible and not skeleton.is_visible
+    assert not rig.data.collections_all["Chest Cloth"].is_visible
+    skeleton.is_visible = True
     assert bpy.ops.xbone.edit_source_guide() == {'FINISHED'}
     assert bpy.context.edit_object == guide
     assert bpy.ops.xbone.return_to_rig() == {'FINISHED'} and bpy.context.active_object == rig
     assert bpy.context.mode == 'POSE'
     assert {c.name: c.is_visible for c in ui.control_collections(rig)} == before
+    assert bpy.ops.xbone.toggle_bones() == {'FINISHED'}
     assert bpy.ops.xbone.edit_source_guide() == {'FINISHED'}
     assert bpy.ops.xbone.build_rig() == {'FINISHED'} and bpy.context.active_object == rig
     # Hiding controls manually during posing is still possible.
@@ -107,6 +130,9 @@ with tempfile.TemporaryDirectory() as temp:
         assert not any(c.is_visible for c in ui.control_collections(rig))
         assert bpy.ops.xbone.toggle_controls() == {'FINISHED'}
         assert {c.name: c.is_visible for c in ui.control_collections(rig)} == before
+        assert not any(c.is_visible for c in ui.bone_groups.skeleton_collections(rig.data))
+        assert bpy.ops.xbone.toggle_bones() == {'FINISHED'}
+        assert rig.data.collections_all["Chest"].is_visible and not rig.data.collections_all["Chest Cloth"].is_visible
         assert rig.data.collections["Skeleton"].is_visible
         assert bpy.ops.xbone.edit_source_guide.poll()
         bpy.ops.object.mode_set(mode='OBJECT')

@@ -29,14 +29,22 @@ class PreviewClock:
         return elapsed, steps, max(.001, self.step - self.remainder)
 
 
-def publish_sample(private_id, view_layer, *, redraw=True, evaluate=True, transform_only=False):
+def publish_sample(private_id, view_layer, *, redraw=True, evaluate=True, transform_only=False, pose_only=False):
     # Only tag the private simulation input. Editor-wide transform/geometry
     # notifiers invalidate gizmo picking between mouse hover and press.
     if transform_only:
         private_id.update_tag(refresh={'OBJECT'})
     else:
         private_id.update_tag()
-    if evaluate:
+    if evaluate and pose_only:
+        # pose_only is the simulated rig. Intermediate samples only feed bone reads:
+        # the flush defers skinned geometry to the next ordinary update.
+        private_id["_xbone_pose_only"] = int(pose_only)
+        try:
+            view_layer.update()
+        finally:
+            private_id["_xbone_pose_only"] = 0
+    elif evaluate:
         view_layer.update()
     if redraw and not bpy.app.background:
         # Evaluation updates geometry but may leave the last viewport image on

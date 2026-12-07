@@ -128,6 +128,10 @@ struct Depsgraph {
   /* Nodes which have been tagged as "directly modified". */
   Set<OperationNode *> entry_tags;
 
+  /* Session UIDs of IDs whose geometry an XBone pose-only flush skipped. The next ordinary
+   * flush tags their geometry, so a deferred deformation is never drawn stale. */
+  Set<uint32_t> pose_only_deferred_geometry;
+
   /* Convenience Data ................... */
 
   /* XXX: should be collected after building (if actually needed?) */

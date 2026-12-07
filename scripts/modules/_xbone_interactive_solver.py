@@ -66,10 +66,10 @@ class PoseInputs:
         if np.allclose(correction, np.eye(4), atol=1e-6, rtol=0.):
             if current is None:
                 return False
-            owner.constraints.remove(current[1])
-            bpy.data.objects.remove(current[2])
-            del self.proxies[index]
-            return True
+            # Keep a returned channel's offset as identity. Removing and re-adding the
+            # constraint and its target rebuilds the private graph's relations, which
+            # costs a full-rig rebuild per crossing while a control is dragged.
+            correction = Matrix.Identity(4)
         if current is None:
             obj = bpy.data.objects.new("Preview Input Offset", None)
             obj.is_runtime_data = True
@@ -189,6 +189,18 @@ class PoseInputs:
         self.previous, self.editor_frame, self.first, self.live = current, source_time, False, live_pose
         return refreshed or properties_changed
 
+    def neutralize(self):
+        """Clear every input offset; the copy's own channels carry the edits from now on."""
+        for owner, path, _ in self.property_drivers.values():
+            try:
+                owner.driver_remove(path)
+            except (ReferenceError, RuntimeError):
+                pass
+        self.property_drivers.clear()
+        for index, (owner, _con, _obj) in list(self.proxies.items()):
+            self._set(index, owner, Matrix.Identity(4))
+        self.first = True
+
     def close(self):
         for owner, path, _ in self.property_drivers.values():
             try:
@@ -206,6 +218,136 @@ class PoseInputs:
         if self.root is not None:
             _remove_object(self.root)
             self.root = None
+
+
+_CHANNELS = (("location", 3), ("rotation_quaternion", 4), ("rotation_euler", 3),
+             ("rotation_axis_angle", 4), ("scale", 3))
+
+
+def _copy_channels(src_bones, dst_bones, rows=None):
+    """Copy authored pose channels, keeping each bone's rotation mode and stored values."""
+    if rows is None:
+        count = len(src_bones)
+        modes = [b.rotation_mode for b in src_bones]
+        for bone, mode in zip(dst_bones, modes):
+            if bone.rotation_mode != mode:
+                bone.rotation_mode = mode
+        for name, width in _CHANNELS:
+            values = np.empty(count * width, np.float32)
+            src_bones.foreach_get(name, values)
+            dst_bones.foreach_set(name, values)
+        return
+    for i in rows:
+        src, dst = src_bones[int(i)], dst_bones[int(i)]
+        if dst.rotation_mode != src.rotation_mode:
+            dst.rotation_mode = src.rotation_mode
+        for name, _width in _CHANNELS:
+            setattr(dst, name, getattr(src, name))
+
+
+class CopyPosing:
+    """Let the preview pose the private rig copy and hand finished gestures to the editor rig.
+
+    Posing the editor's rig evaluates it in the editor graph, in the preview's control
+    graph and twice more in the private graph on every sample. Posing the copy evaluates
+    only the private graph while a gesture runs; the editor rig receives the result once.
+    Changes the editor makes itself (another viewport, a frame change) reach the copy.
+    """
+
+    def __init__(self, inputs):
+        self.inputs = inputs
+        self.gesture = lambda: False
+        self.on_write = None
+        inputs.neutralize()
+        self._take_all()
+
+    def _props(self):
+        return [entry[0].get(entry[2]) for entry in self.inputs.properties]
+
+    def _take_all(self):
+        """Make the copy the editor's current pose, including unkeyed hand edits."""
+        inputs = self.inputs
+        _copy_channels(inputs.source_rig.pose.bones, inputs.rig.pose.bones)
+        for src, dst in inputs.objects:
+            dst.matrix_basis = src.matrix_basis
+        for src, dst, key, _previous in inputs.properties:
+            value = src.get(key)
+            if value is not None and dst.get(key) != value:
+                dst[key] = value
+        self.synced = _bases(inputs.source_rig)
+        self.last_copy = self.synced.copy()
+        self.synced_objects = [src.matrix_basis.copy() for src, _ in inputs.objects]
+        self.synced_props = self._props()
+        self.time = inputs._frame()
+
+    def sync(self):
+        """Return whether the copy's authored input changed since the previous sample."""
+        inputs = self.inputs
+        src_rig, dst_rig = inputs.source_rig, inputs.rig
+        if inputs._frame() != self.time:
+            # The editor's animation replaced its pose; the copy evaluated the same frame.
+            self._take_all()
+            return True
+        source, copy = _bases(src_rig), _bases(dst_rig)
+        if len(source) != len(self.synced):
+            raise RuntimeError("Armature topology changed during dynamics preview")
+        external = np.flatnonzero(np.any(source != self.synced, axis=(1, 2)))
+        if len(external):
+            _copy_channels(src_rig.pose.bones, dst_rig.pose.bones, external)
+            self.synced[external] = source[external]
+            copy[external] = source[external]
+        changed = bool(len(external)) or not np.array_equal(copy, self.last_copy)
+        self.last_copy = copy
+        edits = np.flatnonzero(np.any(copy != self.synced, axis=(1, 2)))
+        object_edits = []
+        for i, (src, dst) in enumerate(inputs.objects):
+            if src.matrix_basis != self.synced_objects[i]:
+                dst.matrix_basis = self.synced_objects[i] = src.matrix_basis.copy()
+                changed = True
+            elif dst.matrix_basis != self.synced_objects[i]:
+                object_edits.append(i)
+        prop_edits = []
+        for i, (src, dst, key, _previous) in enumerate(inputs.properties):
+            value, mine = src.get(key), dst.get(key)
+            if value != self.synced_props[i]:
+                if value is not None:
+                    dst[key] = value
+                self.synced_props[i] = value
+                changed = True
+            elif mine is not None and mine != value:
+                prop_edits.append(i)
+        if (len(edits) or object_edits or prop_edits) and not self.gesture():
+            self._write(edits, object_edits, prop_edits)
+            changed = True
+        return changed
+
+    def _write(self, rows, object_rows, prop_rows):
+        inputs = self.inputs
+        if len(rows):
+            _copy_channels(inputs.rig.pose.bones, inputs.source_rig.pose.bones, rows)
+            self.synced[rows] = _bases(inputs.source_rig)[rows]
+        for i in object_rows:
+            src, dst = inputs.objects[i]
+            src.matrix_basis = dst.matrix_basis
+            self.synced_objects[i] = src.matrix_basis.copy()
+        for i in prop_rows:
+            src, dst, key, _previous = inputs.properties[i]
+            src[key] = self.synced_props[i] = dst[key]
+        # Selection follows the copy, so the editor shows what was posed.
+        bones = inputs.rig.pose.bones
+        select = np.empty(len(bones), bool)
+        bones.foreach_get("select", select)
+        inputs.source_rig.pose.bones.foreach_set("select", select)
+        if self.on_write:
+            self.on_write()
+
+    def flush(self):
+        """Hand pending edits to the editor rig, even inside a gesture."""
+        gesture, self.gesture = self.gesture, lambda: False
+        try:
+            self.sync()
+        finally:
+            self.gesture = gesture
 
 
 def _object_links(obj):
@@ -267,6 +409,7 @@ class InteractiveDynamics:
         self.source_layer = source_layer
         self.direct = None
         self.direct_active = False
+        self.copy_posing = None
         self.sources = {}
         self.host = self.preview = self.inputs = None
         self.scene = bpy.data.scenes.new("XBone Preview Solver")
@@ -335,6 +478,42 @@ class InteractiveDynamics:
     def object_for(self, original):
         return self.sources.get(original, original)
 
+    def begin_copy_posing(self, gesture=None, on_write=None):
+        """Pose the private copy from now on (see CopyPosing)."""
+        if self.copy_posing is None:
+            self.copy_posing = CopyPosing(self.inputs)
+            self.fixed_sample.clear()
+            self.frame = None
+            self.direct_active = False  # Its offsets are not needed while the copy is posed.
+        if gesture is not None:
+            self.copy_posing.gesture = gesture
+        self.copy_posing.on_write = on_write
+        return self.copy_posing
+
+    def end_copy_posing(self, *, flush=True):
+        """Hand pending edits to the editor rig and return to input offsets."""
+        posing, self.copy_posing = self.copy_posing, None
+        if posing is None:
+            return
+        if flush:
+            posing.flush()
+        # Seed the offsets at the editor time, as when leaving the direct palette.
+        source = self.inputs.source_scene
+        if self.preview:
+            self.preview.state["_xbone_enabled_depth"] = -1
+            self.preview.state.update_tag(refresh={'OBJECT'})
+        self.scene.frame_set(source.frame_current, subframe=source.frame_subframe)
+        self.inputs.first = True
+        if self.inputs.sync(source.frame_current, True, graph=self.graph):
+            self.layer.update()
+        self.fixed_sample.clear()
+        self.frame = None
+
+    def _sync_inputs(self, frame, live_pose):
+        if self.copy_posing is not None and live_pose:
+            return self.copy_posing.sync()
+        return self.inputs.sync(frame, live_pose, graph=self.graph)
+
     def prepare_pose_reader(self, reader):
         from _xbone_pose_palette import DirectPosePalette
         preview = self.preview
@@ -360,7 +539,8 @@ class InteractiveDynamics:
             preview.published_pose = None
             preview.collider_sample.clear()
             preview.scene_contacts.meshes.clear()
-        if self.direct and live_pose and xb._session is None and self.rig.data.pose_position == 'POSE':
+        if (self.direct and live_pose and self.copy_posing is None and xb._session is None and
+                self.rig.data.pose_position == 'POSE'):
             try:
                 changed = self.direct.snapshot()
             except (ValueError, np.linalg.LinAlgError):
@@ -412,12 +592,15 @@ class InteractiveDynamics:
             preview.state.update_tag(refresh={'OBJECT'})
         if change_time and live_pose:
             self.scene.frame_set(whole, subframe=subframe)
-            if self.inputs.sync(frame, live_pose, graph=self.graph):
+            if self.copy_posing is not None:
+                # Animation evaluation replaced the copy's keyed channels with keys.
+                self.copy_posing.time = None
+            if self._sync_inputs(frame, live_pose):
                 if preview:
                     preview.local_plan = None
                 self.layer.update()
         else:
-            dirty = self.inputs.sync(frame, live_pose, graph=self.graph)
+            dirty = self._sync_inputs(frame, live_pose)
             if dirty and preview:
                 preview.local_plan = None
             if dirty and self.fixed_sample:
@@ -442,7 +625,14 @@ class InteractiveDynamics:
                          fixed_sample=self.fixed_sample if live_pose else None)
         self.frame, self.last_live = frame, live_pose
 
-    def close(self):
+    def close(self, *, flush=True):
+        if self.copy_posing is not None:
+            try:
+                if flush:
+                    self.copy_posing.flush()
+            except ReferenceError:
+                pass  # The editor rig may already have been removed.
+            self.copy_posing = None
         try:
             if self.preview:
                 try:

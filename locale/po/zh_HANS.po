@@ -169696,6 +169696,12 @@ msgstr "已加入 {count} 个根骨，跳过 {skipped} 个"
 msgid "Scene Collision Meshes"
 msgstr "场景碰撞网格"
 
+msgid "Cache Modifiers Before Armature"
+msgstr "缓存骨架前的修改器"
+
+msgid "During the live simulation, replace skinned meshes with their modifiers before Armature applied, and switch those modifiers off until the simulation stops. The result is unchanged"
+msgstr "实时模拟期间，用已应用骨架修改器之前各修改器的网格替换蒙皮网格，并在模拟停止前关闭这些修改器。结果不变"
+
 msgid "Show Bone Colliders"
 msgstr "显示骨段碰撞体"
 

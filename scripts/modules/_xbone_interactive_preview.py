@@ -13,6 +13,25 @@ _session = None
 _keymap = None
 error = ""
 REALTIME_HZ = 120
+# Modal operators that pose bones or objects. Their result reaches the editor rig on release.
+_GESTURES = {"TRANSFORM", "POSE"}
+
+
+def _gesture_running():
+    wm = bpy.context.window_manager
+    for window in wm.windows if wm else ():
+        for op in window.modal_operators:
+            if op.bl_idname.split("_OT_")[0] in _GESTURES:
+                return True
+    return False
+
+
+def _pose_written():
+    # One undo step per finished gesture. The transform's own step only touched the copy.
+    try:
+        bpy.ops.ed.undo_push(message="Preview Pose")
+    except RuntimeError:
+        pass
 
 
 class Session:
@@ -59,6 +78,8 @@ class Session:
                     self.reader.objects = [self.solver.object_for(o) for o in originals]
                     self.solver.prepare_pose_reader(self.reader)
                     self.view.set_playback_controls(self.solver.object_for, self.solver.scene)
+                    if not self.playing:
+                        self._pose_copy()
             if self.view is None:
                 from _xblender_exact_preview import ExactView
                 self.view = ExactView(context, owner, self.start, self.end, simulate)
@@ -71,6 +92,11 @@ class Session:
         except Exception:
             self.close()
             raise
+
+    def _pose_copy(self):
+        self.view.pose_copies(self.solver.rig)
+        if self.view.copy_rig is not None:
+            self.solver.begin_copy_posing(gesture=_gesture_running, on_write=_pose_written)
 
     @property
     def period(self):
@@ -91,7 +117,11 @@ class Session:
         self.next_update = self.last_time + self.refresh_period
         self.draw_times.clear()
         if self.is_rig:
+            if playing and self.solver:
+                self.solver.end_copy_posing()
             self.view.set_posing(not playing)
+            if not playing and self.solver and self.view.copy_rig is not None:
+                self._pose_copy()
         self.tick(elapsed=0.)
         redraw_preview_controls()
 
@@ -116,7 +146,7 @@ class Session:
         elif not self.is_rig:
             return self.frame
         if self.solver:
-            if not self.playing and self.solver.direct:
+            if not self.playing and self.solver.direct and self.solver.copy_posing is None:
                 # The preview timer can run before the editor refreshes a tagged pose.
                 # Resolve pending source edits before the FK reader takes its snapshot.
                 with bpy.context.temp_override(scene=self.scene, view_layer=self.layer):
@@ -146,7 +176,8 @@ class Session:
             self.draw_times.append(now)
             self.last_drawn = self.sample_index
 
-    def close(self):
+    def close(self, *, flush=True):
+        """Close the window; flush hands the copy's pending pose edits to the editor rig."""
         if self.draw_handler is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self.draw_handler, 'WINDOW')
             self.draw_handler = None
@@ -158,7 +189,7 @@ class Session:
                 self.view.close()
         finally:
             if self.solver:
-                self.solver.close()
+                self.solver.close(flush=flush)
             self.view = self.solver = self.reader = None
 
 
@@ -205,14 +236,20 @@ def _update():
 
 
 @persistent
-def shutdown(*_):
+def shutdown(*_, flush=True):
     global _session
     s, _session = _session, None
     if bpy.app.timers.is_registered(_update):
         bpy.app.timers.unregister(_update)
     if s:
-        s.close()
+        s.close(flush=flush)
         redraw_preview_controls()
+
+
+@persistent
+def discard(*_):
+    """Undo, redo and loading replace the editor data; unsent copy edits are dropped."""
+    shutdown(flush=False)
 
 
 def toggle(context, owner):
@@ -282,7 +319,8 @@ def _header(self, context):
                  ("Pause" if s.playing else "Play Preview Animation"), icon='PAUSE' if s.playing else 'PLAY')
     if s.is_rig and not s.playing:
         row.label(text="Live Posing", icon='POSE_HLT')
-        if context.object == s.owner and s.owner.mode == 'OBJECT':
+        rig = s.view.copy_rig if getattr(s.view, "copy_rig", None) else s.owner
+        if context.object == rig and rig.mode == 'OBJECT':
             row.operator("object.posemode_toggle", text="Enter Pose Mode", icon='ARMATURE_DATA')
     row.label(text=f"{s.frame:.2f}".rstrip('0').rstrip('.'), translate=False)
     if len(s.draw_times) > 1 and time.monotonic() - s.draw_times[-1] < .5:
@@ -308,17 +346,19 @@ def register():
     if kc:
         km = kc.keymaps.new(name="3D View", space_type='VIEW_3D')
         _keymap = km, km.keymap_items.new(XBONE_OT_window_play.bl_idname, 'SPACE', 'PRESS', head=True)
-    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre,
-                     bpy.app.handlers.redo_pre, bpy.app.handlers.exit_pre):
+    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.exit_pre):
         handlers.append(shutdown)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.append(discard)
 
 
 def unregister():
     global _keymap
     shutdown()
-    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre,
-                     bpy.app.handlers.redo_pre, bpy.app.handlers.exit_pre):
+    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.exit_pre):
         handlers.remove(shutdown)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.remove(discard)
     if _keymap:
         _keymap[0].keymap_items.remove(_keymap[1])
         _keymap = None

@@ -216,10 +216,74 @@ static bool mesh_uses_bone(MeshWeights &cache, const OperationNode &target, cons
   return names.contains(bone);
 }
 
+/* An intermediate dynamics sample only needs evaluated bones: the solver reads the authored
+ * pose or a parent stage between publications. Deforming every skinned surface for these
+ * samples is wasted work. The final publication flushes through the same pose operations again
+ * without this flag, so the skipped geometry is still evaluated before it is drawn. */
+static bool is_skipped_pose_only_target(const OperationNode &target)
+{
+  if (target.owner->type != NodeType::GEOMETRY) {
+    return false;
+  }
+  const ID *id = target.owner->owner->id_orig;
+  return !(GS(id->name) == ID_OB && id_cast<const Object *>(id)->type == OB_ARMATURE);
+}
+
+/* A pose-only flush starts from an XBone preview input whose `_xbone_pose_only` holds the
+ * simulated rig's session UID. Edits of that rig itself, such as dragging the character, may
+ * share the flush. Returns the rig UID, or zero when anything else is being updated. */
+static uint32_t pose_only_rig(const FlushQueue &queue)
+{
+  const ID *state = nullptr;
+  uint32_t rig = 0;
+  for (const OperationNode *op : queue) {
+    const ID *id = op->owner->owner->id_orig;
+    if (GS(id->name) != ID_OB || id_cast<const Object *>(id)->type != OB_EMPTY) {
+      continue;
+    }
+    const IDProperty *prop = IDP_GetPropertyFromGroup_null(id->properties, "_xbone_pose_only");
+    if (prop && prop->type == IDP_INT && IDP_int_get(prop) &&
+        IDP_GetPropertyFromGroup_null(id->properties, "_xbone_pose_samples_v1"))
+    {
+      state = id;
+      rig = uint32_t(IDP_int_get(prop));
+      break;
+    }
+  }
+  if (state == nullptr) {
+    return 0;
+  }
+  for (const OperationNode *op : queue) {
+    const ID *id = op->owner->owner->id_orig;
+    if (id != state && id->session_uid != rig) {
+      return 0;
+    }
+  }
+  return rig;
+}
+
+/* Tag geometry that earlier pose-only flushes skipped. */
+static void schedule_pose_only_deferred(Depsgraph *graph, FlushQueue *queue)
+{
+  for (IDNode *id_node : graph->id_nodes) {
+    if (!graph->pose_only_deferred_geometry.contains(id_node->id_orig->session_uid)) {
+      continue;
+    }
+    ComponentNode *geometry = id_node->find_component(NodeType::GEOMETRY);
+    OperationNode *entry = geometry ? geometry->get_entry_operation() : nullptr;
+    if (entry && !entry->scheduled) {
+      entry->scheduled = true;
+      queue->push_back(entry);
+    }
+  }
+  graph->pose_only_deferred_geometry.clear();
+}
+
 /* Schedule the children for traversal, returning one directly to keep the queue small. */
 inline OperationNode *flush_schedule_children(OperationNode *op_node,
                                               FlushQueue *queue,
-                                              MeshWeights *weights)
+                                              MeshWeights *weights,
+                                              Set<uint32_t> *pose_only_deferred)
 {
   if (op_node->flag & DEPSOP_FLAG_USER_MODIFIED) {
     ComponentNode *component_node = op_node->owner;
@@ -241,6 +305,10 @@ inline OperationNode *flush_schedule_children(OperationNode *op_node,
       continue;
     }
     OperationNode *to_node = static_cast<OperationNode *>(rel->to);
+    if (pose_only_deferred && is_skipped_pose_only_target(*to_node)) {
+      pose_only_deferred->add(to_node->owner->owner->id_orig->session_uid);
+      continue;
+    }
     if (weights && (rel->flag & RELATION_FLAG_ORIGINAL_MESH_WEIGHT) &&
         !mesh_uses_bone(*weights, *to_node, op_node->owner->name))
     {
@@ -393,6 +461,10 @@ void deg_graph_flush_updates(Depsgraph *graph)
                               std::all_of(queue.begin(), queue.end(), [source](const OperationNode *op) {
                                 return op->owner->owner->id_orig == source;
                               });
+  const bool pose_only = pose_only_rig(queue) != 0;
+  if (!pose_only && !graph->pose_only_deferred_geometry.is_empty()) {
+    schedule_pose_only_deferred(graph, &queue);
+  }
   uint32_t fk_uid = 0;
   const IDProperty *fk_names = nullptr;
   if (preview_sample) {
@@ -426,7 +498,11 @@ void deg_graph_flush_updates(Depsgraph *graph)
                                   op_node,
                                   id_node->id_orig->session_uid == fk_uid ? fk_names : nullptr);
       /* Flush to nodes along links. */
-      op_node = flush_schedule_children(op_node, &queue, preview_sample ? &weights : nullptr);
+      op_node = flush_schedule_children(
+          op_node,
+          &queue,
+          preview_sample ? &weights : nullptr,
+          pose_only ? &graph->pose_only_deferred_geometry : nullptr);
     }
   }
   /* Inform editors about all changes. */

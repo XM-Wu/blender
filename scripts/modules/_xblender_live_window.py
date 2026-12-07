@@ -198,6 +198,7 @@ class LiveMeshWindow:
         view.space = None
         view.skin = view.controls = None
         view.surfaces = None
+        view.copy_rig = None
         view.hidden = []
         try:
             targets = character_targets(view.source, context.view_layer, rig)
@@ -219,7 +220,51 @@ class LiveMeshWindow:
     def alive(self):
         return self.window is not None and window_alive(self.window)
 
+    def pose_copies(self, rig_copy):
+        """Pose the solver's copies in the solver graph the playback already displays."""
+        if self.copy_rig is not None or not self.surfaces:
+            return
+        posing = self.controls.posing
+        if posing:
+            self._show_playback()
+        self.copy_rig = rig_copy
+        if posing:
+            self._activate_copies(True)
+
+    def _show_playback(self):
+        self.controls.set_posing(False)
+        scene = self.controls.playback_scene
+        scene.collection.children.link(self.surfaces)
+        self.window.scene = scene
+        layer = self.window.view_layer
+        visible = set(self.surfaces.objects) | set(self.controls.playback.objects)
+        for ob in list(layer.objects):
+            if ob not in visible and not ob.hide_get(view_layer=layer):
+                self.hidden.append(ob)
+                ob.hide_set(True, view_layer=layer)
+
+    def _activate_copies(self, enabled):
+        layer = self.window.view_layer
+        for obj in self.controls.playback.objects:
+            obj.hide_select = not enabled
+        self.controls.posing = enabled
+        if not enabled:
+            return
+        rig = self.copy_rig
+        layer.objects.active = rig
+        rig.select_set(True, view_layer=layer)
+        if rig.mode != 'POSE':
+            override = dict(scene=self.window.scene, view_layer=layer, active_object=rig, object=rig)
+            if not bpy.app.background:
+                override["window"] = self.window
+            with bpy.context.temp_override(**override):
+                bpy.ops.object.mode_set(mode='POSE')
+
     def set_posing(self, enabled):
+        if self.copy_rig is not None:
+            if self.controls.posing != enabled:
+                self._activate_copies(enabled)
+            return
         if self.controls.posing == enabled:
             return
         if enabled and self.surfaces:
@@ -230,17 +275,10 @@ class LiveMeshWindow:
             self.hidden.clear()
             self.window.scene = self.skin.playback_scene
             self.controls.playback_scene.collection.children.unlink(self.surfaces)
-        self.controls.set_posing(enabled)
         if not enabled and self.surfaces:
-            scene = self.controls.playback_scene
-            scene.collection.children.link(self.surfaces)
-            self.window.scene = scene
-            layer = self.window.view_layer
-            visible = set(self.surfaces.objects) | set(self.controls.playback.objects)
-            for ob in list(layer.objects):
-                if ob not in visible and not ob.hide_get(view_layer=layer):
-                    self.hidden.append(ob)
-                    ob.hide_set(True, view_layer=layer)
+            self._show_playback()
+        else:
+            self.controls.set_posing(enabled)
 
     def set_playback_controls(self, object_for, scene=None):
         self.controls.set_playback_controls(object_for, scene)

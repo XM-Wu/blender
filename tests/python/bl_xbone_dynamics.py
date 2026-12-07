@@ -2972,6 +2972,91 @@ def verify_chain_toggles_and_focus():
     print("PASS: per-row simulation toggles, live and baked bindings, nested root and tip focus")
 
 
+def verify_mesh_proxies():
+    """Live meshes borrow their pose-independent modifier prefix without changing the result."""
+    import numpy as np
+    import _xbone_mesh_proxy as mesh_proxy
+    rig, hair = make_demo()
+    layer = bpy.context.view_layer
+    # A referenced object acts in the mesh's space: the rig moves below, so unparent.
+    world = hair.matrix_world.copy()
+    hair.parent = None
+    hair.matrix_world = world
+    subsurf = hair.modifiers.new("Subdivision", 'SUBSURF')
+    subsurf.levels = 2
+    hair.modifiers.move(len(hair.modifiers) - 1, 0)
+    normal_target = bpy.data.objects.new("Normal Target", None)
+    bpy.context.collection.objects.link(normal_target)
+    normal_target.keyframe_insert("location", frame=1)
+    normal_target.location.z = 1
+    normal_target.keyframe_insert("location", frame=10)
+    normals = hair.modifiers.new("Normals", 'NORMAL_EDIT')
+    normals.target = normal_target
+    hair.modifiers.move(len(hair.modifiers) - 1, 1)
+    head = bpy.data.objects[data_("Head")]
+    mirror = head.modifiers.new("Mirror", 'MIRROR')
+    mirror.mirror_object = rig  # Follows the pose: must stay live.
+    head.modifiers.move(len(head.modifiers) - 1, 0)
+    body = bpy.data.objects[data_("Upper Body")]
+    body.modifiers.new("Subdivision", 'SUBSURF')
+    body.modifiers.move(len(body.modifiers) - 1, 0)
+    hair_mesh, head_mesh = hair.data, head.data
+    names = rig.name, hair.name, hair_mesh.name
+
+    def run(enabled):
+        rig.xbone_dynamics.use_mesh_proxies = enabled
+        layer.objects.active = rig
+        assert bpy.ops.xbone.dynamics_start() == {'FINISHED'}
+        for i in range(12):
+            rig.location.x = .02 * i
+            dynamics._session.tick(1)
+            layer.update()
+        mesh = hair.evaluated_get(layer.depsgraph).data
+        co = np.empty(3 * len(mesh.vertices), np.float32)
+        mesh.vertices.foreach_get("co", co)
+        nr = np.empty(3 * len(mesh.loops), np.float32)
+        mesh.corner_normals.foreach_get("vector", nr)
+        return co, nr
+
+    reference = run(False)
+    assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
+    rig.location.x = 0
+    proxied = run(True)
+    preview = dynamics._session
+    assert set(preview.mesh_proxies.objects) == {hair, body} and preview.mesh_proxies.time_dependent
+    assert hair.data != hair_mesh and hair.data[mesh_proxy.SOURCE_TAG] == hair_mesh
+    assert not subsurf.show_viewport and not normals.show_viewport and head.data == head_mesh
+    assert np.abs(reference[0] - proxied[0]).max() == 0 and np.abs(reference[1] - proxied[1]).max() < 1e-6
+    # A keyframed modifier input refreshes the proxy with the frame.
+    bpy.context.scene.frame_set(10)
+    assert hair.data[mesh_proxy.SOURCE_TAG] == hair_mesh
+    assert sum(m.get(mesh_proxy.SOURCE_TAG) is not None for m in bpy.data.meshes) == 2
+    bpy.context.scene.frame_set(1)
+    # Undo snapshots taken while live are cleaned, and the restarted preview proxies again.
+    bpy.ops.ed.undo_push(message="Live proxy step")
+    rig.location.x = 0
+    bpy.ops.ed.undo_push(message="Move rig")
+    assert bpy.ops.ed.undo() == {'FINISHED'}
+    rig, hair = bpy.data.objects[names[0]], bpy.data.objects[names[1]]
+    layer = bpy.context.view_layer
+    assert dynamics._session and hair in dynamics._session.mesh_proxies.objects
+    assert sum(m.get(mesh_proxy.SOURCE_TAG) is not None for m in bpy.data.meshes) == 2
+    # Selected meshes stay proxied while the rig is active.
+    hair.select_set(True)
+    dynamics.advance_timer()
+    assert hair in dynamics._session.mesh_proxies.objects
+    # Picking the mesh hands back its authored data before it can be edited.
+    layer.objects.active = hair
+    dynamics.advance_timer()
+    assert hair.data.name == names[2] and hair.modifiers["Subdivision"].show_viewport
+    assert dynamics._session.mesh_proxies.objects == [bpy.data.objects[data_("Upper Body")]]
+    layer.objects.active = rig
+    assert bpy.ops.xbone.dynamics_stop() == {'FINISHED'}
+    assert all(m.show_viewport for m in hair.modifiers)
+    assert not any(m.get(mesh_proxy.SOURCE_TAG) is not None for m in bpy.data.meshes)
+    print("PASS: live mesh proxies match the full stack, keep pose-dependent stacks, refresh, undo and release")
+
+
 def verify_timeline_bake():
     import numpy as np
     rig, _ = make_demo()
@@ -3048,6 +3133,89 @@ def make_pose_preview_demo(*, reset=True):
     rig.data.bones.active = controller.bone
     controller.select = True
     return rig, hair, controller
+
+
+def verify_copy_posing():
+    """Realtime previews pose the solver's copy and hand finished gestures to the editor rig."""
+    import numpy as np
+    import _xbone_interactive_preview as preview
+    from unittest.mock import patch
+
+    rig, hair, control = make_pose_preview_demo()
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    wm = bpy.context.window_manager
+    wm.xbone_preview_quality = 'REALTIME'
+    control["switch"] = 0.0
+
+    def head(obj, graph):
+        return obj.evaluated_get(graph).pose.bones["Head"].head.copy()
+
+    with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+        assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+    session = preview._session
+    try:
+        solver = session.solver
+        copy, posing = solver.rig, solver.copy_posing
+        assert posing and session.view.copy_rig == copy and copy.mode == 'POSE'
+        assert session.view.window.scene == solver.scene
+        session.tick(elapsed=1 / 24)
+        np.testing.assert_allclose(head(copy, solver.graph), head(rig, layer.depsgraph), atol=2e-5)
+        # A gesture on the copy reaches the editor rig only when it ends.
+        mine = copy.pose.bones[control.name]
+        held = [True]
+        posing.gesture = lambda: held[0]
+        before = control.location.copy()
+        mine.location.x += .3
+        session.tick(elapsed=1 / 24)
+        assert (control.location - before).length < 1e-7
+        moved = head(copy, solver.graph)
+        assert (moved - head(rig, layer.depsgraph)).length > .25
+        held[0] = False
+        session.tick(elapsed=1 / 24)
+        layer.update()
+        np.testing.assert_allclose(control.location, mine.location, atol=1e-7)
+        np.testing.assert_allclose(head(rig, layer.depsgraph), head(copy, solver.graph), atol=2e-5)
+        # Editor edits and custom properties reach the copy.
+        control.location.z -= .2
+        control["switch"] = 1.0
+        layer.update()
+        session.tick(elapsed=1 / 24)
+        np.testing.assert_allclose(mine.location, control.location, atol=1e-7)
+        assert mine["switch"] == 1.0
+        np.testing.assert_allclose(head(copy, solver.graph), head(rig, layer.depsgraph), atol=2e-5)
+        mine["switch"] = 0.5
+        session.tick(elapsed=1 / 24)
+        assert control["switch"] == 0.5
+        # A frame change replaces the keyed channel with its animation in both rigs.
+        scene.frame_set(1)
+        session.tick(elapsed=1 / 24)
+        np.testing.assert_allclose(mine.location, control.location, atol=1e-7)
+        np.testing.assert_allclose(head(copy, solver.graph), head(rig, layer.depsgraph), atol=2e-5)
+        scene.frame_set(4)
+        session.tick(elapsed=1 / 24)
+        # An edit still held when undo runs is discarded with the window.
+        posing.gesture = lambda: True
+        pending = control.location.copy()
+        mine.location.y += .1
+        session.tick(elapsed=1 / 24)
+        preview.discard()
+        assert preview._session is None and (control.location - pending).length < 1e-7
+    finally:
+        preview.shutdown()
+    with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+        assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+    session = preview._session
+    try:
+        session.solver.copy_posing.gesture = lambda: True
+        session.solver.rig.pose.bones[control.name].location.y += .1
+        expected = session.solver.rig.pose.bones[control.name].location.copy()
+        # Closing the window hands over the pending edit.
+        assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+        assert preview._session is None
+        np.testing.assert_allclose(control.location, expected, atol=1e-7)
+    finally:
+        preview.shutdown()
+    print("PASS: realtime preview poses its copy, follows editor edits and frames, and hands over finished gestures")
 
 
 def verify_mesh_preview_window():
@@ -3195,6 +3363,7 @@ def test_interactive_window():
     """Use native window and transform APIs in a disposable GUI instance."""
     import _xbone_interactive_preview as preview
     from unittest.mock import patch
+    import numpy as np
 
     main = bpy.context.window
     area = next(a for a in main.screen.areas if a.type == 'VIEW_3D')
@@ -3220,7 +3389,14 @@ def test_interactive_window():
             try:
                 window = session.view.window
                 assert len(wm.windows) == count + 1 and window != main
-                assert window.view_layer.objects.get(rig.name) == rig
+                # Realtime previews pose the solver's copy; the editor rig stays out of its graph.
+                copy = session.solver.rig if session.solver else None
+                if copy:
+                    assert window.scene == session.solver.scene and copy.mode == 'POSE'
+                    assert window.view_layer.objects.active == copy and rig.name not in window.view_layer.objects
+                else:
+                    assert window.view_layer.objects.get(rig.name) == rig
+                posed = copy or rig
                 source_pose()
                 def display_point():
                     obj = next(o for o in window.scene.objects if o.name.startswith(hair.name))
@@ -3235,22 +3411,48 @@ def test_interactive_window():
                 # Pose the same control through the preview's native 3D View context.
                 preview_area = next(a for a in window.screen.areas if a.type == 'VIEW_3D')
                 preview_region = next(r for r in preview_area.regions if r.type == 'WINDOW')
+                posing = session.solver.copy_posing if copy else None
+                before = control.matrix_basis.translation.copy()
                 with bpy.context.temp_override(window=window, area=preview_area, region=preview_region):
-                    assert bpy.context.active_object == rig and bpy.context.mode == 'POSE'
+                    assert bpy.context.active_object == posed and bpy.context.mode == 'POSE'
                     space = preview_area.spaces.active
                     assert space.show_object_viewport_armature and space.overlay.show_bones and space.overlay.show_overlays
-                    before = control.matrix_basis.translation.copy()
-                    assert bpy.ops.transform.translate(value=(.13, 0., 0.)) == {'FINISHED'}
-                    assert (control.matrix_basis.translation - before).length > .1
+                    if posing:
+                        gesture, posing.gesture = posing.gesture, lambda: True
+                    try:
+                        assert bpy.ops.transform.translate(value=(.13, 0., 0.)) == {'FINISHED'}
+                        if posing:
+                            session.tick(elapsed=1 / 24)
+                            # While the gesture runs only the copy moves.
+                            assert (control.matrix_basis.translation - before).length < 1e-6
+                            assert (display_point() - second).length > .07
+                    finally:
+                        if posing:
+                            posing.gesture = gesture
                 layer.update()
                 session.tick(elapsed=1 / 24)
-                third = display_point()
-                assert (third - second).length > .07
+                assert (control.matrix_basis.translation - before).length > .1
+                assert (display_point() - second).length > .07
+                if copy:
+                    edited = control.matrix_basis.copy()
+                    session.tick(elapsed=1 / 24)
+                    # The edit the editor received is not applied to the copy a second time.
+                    np.testing.assert_allclose(copy.pose.bones[control.name].matrix_basis, edited, atol=1e-6)
+                    np.testing.assert_allclose(control.matrix_basis, edited, atol=1e-6)
                 source_pose()
+                if copy:
+                    # A pending copy edit reaches the editor before independent playback.
+                    copy.pose.bones[control.name].location.x += .05
+                    pending = copy.pose.bones[control.name].location.x
                 session.set_playing(True)
+                if copy:
+                    assert abs(control.location.x - pending) < 1e-6
                 for _ in range(5):
                     session.tick(elapsed=1 / 24)
                 session.set_playing(False)
+                if copy:
+                    assert session.solver.copy_posing and copy.mode == 'POSE'
+                    assert window.view_layer.objects.active == copy
                 source_pose()
             finally:
                 if preview._session:
@@ -3326,6 +3528,8 @@ if __name__ == "__main__":
             verify_directional_root_swing()
             verify_position_follow()
             verify_timeline_bake()
+            verify_mesh_proxies()
             verify_mesh_preview_window()
+            verify_copy_posing()
             verify_chain_toggles_and_focus()
             verify_parameter_presets()

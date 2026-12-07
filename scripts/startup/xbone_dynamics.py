@@ -22,6 +22,7 @@ import _xbone_collision as collision
 import _xbone_collision_view as collision_view
 import _xbone_native as native
 import _xbone_lateral as lateral
+import _xbone_mesh_proxy as mesh_proxy
 import _xbone_position_follow as position_follow
 import _xbone_presets as presets
 import _xbone_timeline as timeline
@@ -265,6 +266,11 @@ class XBD_Settings(bpy.types.PropertyGroup):
     group_index: IntProperty(min=0, options=set(), update=select_group)
     colliders: CollectionProperty(type=XBD_Collider)
     use_scene_collision: BoolProperty(name="Scene Collision Meshes", default=True)
+    use_mesh_proxies: BoolProperty(
+        name="Cache Modifiers Before Armature",
+        description="During the live simulation, replace skinned meshes with their modifiers before Armature "
+                    "applied, and switch those modifiers off until the simulation stops. The result is unchanged",
+        default=True)
     show_bone_colliders: BoolProperty(name="Show Bone Colliders", default=True, update=redraw_colliders)
     show_colliders: BoolProperty(name="Show Attached Colliders", default=True, update=redraw_colliders)
     chain_index: IntProperty(min=0, options=set(), update=select_chain)
@@ -1261,6 +1267,7 @@ class Preview:
         self.published_pose = None
         self.published_links = []
         self.wake_timer = None
+        self.mesh_proxies = None
         self.had_animation_data = rig.animation_data is not None
         self.layer = layer
         self.scene_contacts = SceneContacts(rig, 1.)
@@ -1506,7 +1513,9 @@ class Preview:
         index_in_batch, batch_size, snapped, base, local, sampled_input = _batch or (
             0, 1, set(), None, None, authored_input)
         routes = collider_routes(cfg, self.chain_settings)
-        active_cols = {i: cfg.colliders[i] for i in sorted(set().union(*routes))}
+        # Intermediate samples only feed bone reads; scene contacts need deformed surfaces.
+        pose_only = rig.session_uid if publish and not cfg.use_scene_collision else 0
+        active_cols = {i:cfg.colliders[i] for i in sorted(set().union(*routes))}
         reuse = fixed_sample is not None and bool(fixed_sample) and not sampled_input and _batch is None
         if reuse:
             local, base, current_sample, keys, partial, parameters, world = fixed_sample
@@ -1522,7 +1531,7 @@ class Preview:
                 # Sample its authored pose once, then keep that graph active while
                 # the local FK solve advances every depth and interpolates contacts.
                 self.state["_xbone_enabled_depth"] = -1
-                publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                publish_sample(self.state, self.layer, redraw=False, transform_only=True, pose_only=pose_only)
                 sampled_input = True
             elif not sampled_input and not defer_output:
                 self.layer.update()
@@ -1572,7 +1581,7 @@ class Preview:
         graph_at_input = local is None and not fk and not base
         if graph_at_input and not sampled_input:
             self.state["_xbone_enabled_depth"] = -1
-            publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+            publish_sample(self.state, self.layer, redraw=False, transform_only=True, pose_only=pose_only)
         evaluated = editor_input[0] if editor_input is not None else rig.evaluated_get(self.layer.depsgraph)
         fk_matrices = self._fk_sources(evaluated) if fk else None
         if not reuse:
@@ -1643,7 +1652,7 @@ class Preview:
             if self.depths[index] != depth:
                 if local is None and stage_changed:
                     self.state["_xbone_enabled_depth"] = depth
-                    publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                    publish_sample(self.state, self.layer, redraw=False, transform_only=True, pose_only=pose_only)
                     bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
                 depth = self.depths[index]
             chain, settings = self.chains[index], self.chain_settings[index]
@@ -1776,6 +1785,9 @@ class Preview:
             except (ReferenceError, RuntimeError):
                 pass  # Its window may already have closed.
             self.wake_timer = None
+        if self.mesh_proxies:
+            self.mesh_proxies.restore()
+            self.mesh_proxies = None
         for chain in self.chains:
             for name, con in chain.outputs:
                 try:
@@ -1804,6 +1816,8 @@ def advance_timer():
         if elapsed > .5:
             for chain in _session.chains:
                 chain.positions.clear()
+        if _session.mesh_proxies:
+            _session.mesh_proxies.release_interacted()
         if steps:
             _session.tick(steps, _session.clock.step, defer_output=not bpy.app.background)
         return delay
@@ -1817,6 +1831,16 @@ def frame_range(scene):
     if scene.use_preview_range:
         return scene.frame_preview_start, scene.frame_preview_end
     return scene.frame_start, scene.frame_end
+
+
+# Most frames one late playback callback simulates. Beyond this the motion slows
+# down instead of stalling playback.
+PLAYBACK_CATCH_UP_FRAMES = 4
+
+
+def animation_playing():
+    wm = bpy.context.window_manager
+    return bool(wm and any(w.screen and w.screen.is_animation_playing for w in wm.windows))
 
 
 class TimelinePreview(Preview):
@@ -1847,7 +1871,8 @@ class TimelinePreview(Preview):
                 if scene.frame_current != first or scene.frame_subframe:
                     scene.frame_set(first)
                 self.state["_xbone_enabled_depth"] = -1
-                publish_sample(self.state, self.layer, redraw=False, transform_only=True)
+                publish_sample(self.state, self.layer, redraw=False, transform_only=True,
+                               pose_only=0 if self.rig.xbone_dynamics.use_scene_collision else self.rig.session_uid)
                 self.published_pose = None
                 self.collider_sample.clear()
                 self.scene_contacts.meshes.clear()
@@ -1855,10 +1880,22 @@ class TimelinePreview(Preview):
                     chain.positions.clear()
                 self.tick(0)
                 self.last_frame = first
+            steps = max(1, math.ceil(1. / (fps * self.clock.step) - 1.e-9))
+            skipped = target - self.last_frame - 1
+            if skipped > 0 and animation_playing():
+                # Playback dropped frames because the previous one ran late. Replaying
+                # each one re-evaluates the whole scene and only makes the next frame
+                # later. Advance from the current input instead, interpolating the
+                # root across the gap, and bound the catch-up work.
+                frames = min(skipped + 1, PLAYBACK_CATCH_UP_FRAMES)
+                if scene.frame_current != target:
+                    scene.frame_set(target)
+                self.tick(steps * frames, 1. / (fps * steps), continuous=True)
+                self.last_frame = target
+                return
             for frame in range(self.last_frame + 1, target + 1):
                 if scene.frame_current != frame:
                     scene.frame_set(frame)
-                steps = max(1, math.ceil(1. / (fps * self.clock.step) - 1.e-9))
                 self.tick(steps, 1. / (fps * steps))
                 self.last_frame = frame
         finally:
@@ -1868,6 +1905,14 @@ class TimelinePreview(Preview):
 @persistent
 def timeline_frame(scene, depsgraph=None):
     p = _session
+    if p and p.mesh_proxies and p.mesh_proxies.time_dependent and scene == p.scene:
+        # A keyframed object read by a baked modifier may have moved.
+        try:
+            p.mesh_proxies.refresh()
+        except Exception:
+            traceback.print_exc()
+            stop_preview()
+            return
     if not isinstance(p, TimelinePreview) or p.seeking or scene != p.scene:
         return
     if depsgraph and (depsgraph.mode != 'VIEWPORT' or depsgraph.view_layer != p.layer):
@@ -1902,6 +1947,10 @@ def start_preview(preview):
             preview.seek(preview.scene.frame_current)
             redraw_preview_controls()
             return
+        if preview.rig.xbone_dynamics.use_mesh_proxies:
+            # The timeline is paused: skinned meshes need only their pose-dependent modifiers.
+            preview.mesh_proxies = mesh_proxy.MeshProxies(preview.rig, preview.layer)
+            preview.mesh_proxies.install()
         preview.tick(0)
         # Application timers keep the solver running during other modal tools.
         # A window timer also gives the event loop a deadline, avoiding its
@@ -1959,8 +2008,15 @@ def before_undo(*_):
         stop_preview()
 
 
+@persistent
+def restore_mesh_proxies_on_load(_unused):
+    # An autosave written during a live simulation holds the proxies.
+    mesh_proxy.restore_all()
+
+
 def clean_restored_targets():
     # Undo snapshots taken while interacting with the rig can retain preview IDs.
+    mesh_proxy.restore_all()
     targets = {obj for obj in bpy.data.objects if obj.get(TARGET_TAG)}
     if targets:
         for obj in bpy.data.objects:
@@ -2940,6 +2996,7 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         if _session and _session.rig == rig:
             layout.operator("xbone.dynamics_stop", icon='PAUSE')
         else:
+            layout.operator("xbone.dynamics_start", icon='PLAY')
             layout.operator("xbone.dynamics_timeline_preview", icon='TIME')
         layout.operator("xbone.dynamics_timeline_bake", icon='ACTION')
         target = rig.xbone_dynamics.baked_target
@@ -3417,9 +3474,9 @@ class XBD_PT_debug(DynamicsPanel, bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         cfg = context.object.xbone_dynamics
-        layout.operator("xbone.dynamics_start", text="In-Scene Live Simulation", icon='PLAY')
         layout.prop(cfg, "show_bone_colliders")
         layout.prop(cfg, "show_colliders")
+        layout.prop(cfg, "use_mesh_proxies")
         if cfg.groups:
             column = layout.column(align=True)
             column.label(text="Show Horizontal Links")
@@ -3459,6 +3516,7 @@ handlers = ((bpy.app.handlers.frame_change_post, timeline_frame),
             (bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.load_post, position_follow.migrate_on_load),
             (bpy.app.handlers.load_post, migrate_collider_sets_on_load),
+            (bpy.app.handlers.load_post, restore_mesh_proxies_on_load),
             (bpy.app.handlers.blend_import_post, migrate_collider_sets_on_load),
             (bpy.app.handlers.undo_pre, before_undo), (bpy.app.handlers.redo_pre, before_undo),
             (bpy.app.handlers.undo_post, after_undo), (bpy.app.handlers.redo_post, after_undo))

@@ -2285,10 +2285,21 @@ void Armatures::draw_armature_pose(Armatures::DrawContext *ctx)
 
   const bool xbone = (arm.flag & ARM_XBONE) != 0;
   MultiValueMap<const bPoseChannel *, float3> child_origins;
+  Map<int, float3> fk_link_points;
+  const bool draw_fk_links = xbone && !ctx->res->is_selection() &&
+                             !(arm.flag & ARM_NO_CUSTOM) &&
+                             IDP_GetPropertyFromGroup_null(arm.id.properties, "_xbone_fk_links");
   float reference_size = 1.0f;
   if (xbone) {
     Vector<float> lengths;
     for (const bPoseChannel &child : ob->pose->chanbase) {
+      if (draw_fk_links) {
+        const IDProperty *point = IDP_GetPropertyFromGroup_null(child.bone_get(arm)->prop,
+                                                                "_xbone_link_point");
+        if (point && point->type == IDP_INT) {
+          fk_link_points.add_overwrite(IDP_int_get(point), float3(child.pose_head));
+        }
+      }
       lengths.append(child.bone_get(arm)->length);
       if (child.parent && animrig::bone_is_visible(&arm, {&child, child.bone_get(*ob)})) {
         child_origins.add(child.parent, float3(child.pose_head));
@@ -2306,6 +2317,21 @@ void Armatures::draw_armature_pose(Armatures::DrawContext *ctx)
     }
 
     Bone *bone = pchan->bone_get(arm);
+    if (draw_fk_links && bone->prop) {
+      const IDProperty *ends = IDP_GetPropertyFromGroup_null(bone->prop, "_xbone_link_ends");
+      if (ends && ends->type == IDP_ARRAY && ends->subtype == IDP_INT && ends->len == 2) {
+        const int *ids = static_cast<const int *>(ends->data.pointer);
+        const float3 *a = fk_link_points.lookup_ptr(ids[0]);
+        const float3 *b = fk_link_points.lookup_ptr(ids[1]);
+        if (a && b) {
+          const float4x4 &world = ob->object_to_world();
+          ctx->bone_buf->wire_buf.append(math::transform_point(world, *a),
+                                         math::transform_point(world, *b),
+                                         float4(0.19f, 0.19f, 0.19f, 1.0f),
+                                         ctx->res->select_id(*ctx->ob_ref, -1));
+        }
+      }
+    }
     const bool draw_dofs = !is_pose_select && ctx->do_relations &&
                            (ctx->draw_mode == ARM_DRAW_MODE_POSE) &&
                            (pchan->flag & POSE_SELECTED) &&

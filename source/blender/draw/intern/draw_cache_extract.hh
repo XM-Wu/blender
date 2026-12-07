@@ -315,6 +315,7 @@ struct MeshBatchCache {
   int mat_len;
   /* Instantly invalidates cache, skipping mesh check */
   bool is_dirty;
+  int preview_surface_sample = 0;
   bool is_editmode;
   bool is_uvsyncsel;
 

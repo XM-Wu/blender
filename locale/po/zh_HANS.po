@@ -170913,6 +170913,110 @@ msgstr "调试显示"
 msgid "Preview Mode"
 msgstr "预览模式"
 
+msgctxt "Operator"
+msgid "Open Mesh Preview"
+msgstr "打开独立网格预览"
+
+msgctxt "Operator"
+msgid "Open Dynamics Preview"
+msgstr "打开动骨预览窗口"
+
+msgid "Live Posing"
+msgstr "实时摆姿"
+
+msgctxt "Operator"
+msgid "Enter Pose Mode"
+msgstr "进入姿态模式"
+
+msgctxt "Operator"
+msgid "Play Preview Animation"
+msgstr "播放预览动画"
+
+msgctxt "Operator"
+msgid "Return to Posing"
+msgstr "返回摆姿"
+
+msgctxt "Mesh Preview"
+msgid "Show Wireframe"
+msgstr "显示线框"
+
+msgid "Overlay mesh edges on the current surface shading"
+msgstr "在当前实体或纹理表面叠加网格边线"
+
+msgctxt "Mesh Preview"
+msgid "Solid"
+msgstr "实体"
+
+msgctxt "Mesh Preview"
+msgid "Texture"
+msgstr "纹理"
+
+msgctxt "Operator"
+msgid "In-Scene Live Simulation"
+msgstr "场景内实时调试"
+
+msgid "Pose this rig and preview its dynamics in another viewport of the current editor"
+msgstr "在当前 Blender 的另一个视口中摆动骨骼并查看动骨效果"
+
+msgid "Mesh Preview Quality"
+msgstr "预览精度"
+
+msgid "Real-time Skinning"
+msgstr "实时蒙皮"
+
+msgid "Interactive mesh"
+msgstr "实时蒙皮 · 简化网格"
+
+msgid "Final Render Mesh"
+msgstr "最终渲染网格"
+
+msgid "Target 120 FPS with subframe animation on an interactive mesh"
+msgstr "以 120 FPS 为目标，在简化网格上按子帧预览动骨动画"
+
+msgid "Evaluate and cache the complete render modifier stack for each frame"
+msgstr "逐帧计算并缓存完整渲染修改器的结果"
+
+msgid "Preparing dynamics solver…"
+msgstr "正在准备动骨求解器…"
+
+msgid "Using final mesh: {reason}"
+msgstr "使用最终网格：{reason}"
+
+msgctxt "Operator"
+msgid "Close Mesh Preview"
+msgstr "关闭独立网格预览"
+
+msgctxt "Operator"
+msgid "Mesh Preview Window"
+msgstr "独立网格预览窗口"
+
+msgid "Play the evaluated meshes in another viewport of the current editor"
+msgstr "在当前 Blender 的另一个视口中播放最终网格"
+
+msgid "Play the evaluated meshes in an independent preview window"
+msgstr "在独立预览窗口播放求值后的网格"
+
+msgid "Opening mesh preview…"
+msgstr "正在打开网格预览…"
+
+msgid "Warm-up {done}/{total}"
+msgstr "模拟预热 {done}/{total}"
+
+msgid "Caching {done}/{total}"
+msgstr "缓存中 {done}/{total}"
+
+msgid "Cached playback"
+msgstr "缓存回放"
+
+msgid "Streaming playback"
+msgstr "逐帧播放"
+
+msgid "No renderable character mesh at this frame"
+msgstr "角色在当前帧没有可显示的网格"
+
+msgid "No renderable character mesh is bound to the dynamics armature"
+msgstr "动骨骨架未绑定可预览的角色网格"
+
 msgid "Simulate at the timeline frame, including skipped frames"
 msgstr "按时间轴帧模拟，跳帧时补算中间帧"
 

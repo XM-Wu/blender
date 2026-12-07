@@ -34,12 +34,9 @@ def check_chain(rig):
         joint, fk = pose[name], pose["FK." + name]
         assert joint.bone.use_deform and joint.parent.name == fk.parent.name == parent
         near(joint.head, fk.head)
-        link = pose["Display.Link." + name]
-        assert not link.bone.use_deform and link.bone.hide_select
-        assert link.bone.collections.get("Additional FK")
-        near(link.head, pose[parent].head)
-        near(link.matrix @ Vector((0, link.custom_shape_scale_xyz.y, 0)), joint.head)
-        near(link.bone.matrix_local @ Vector((0, link.custom_shape_scale_xyz.y, 0)), joint.bone.head_local)
+        assert "Display.Link." + name not in pose
+        assert list(fk.bone["_xbone_link_ends"]) == [
+            pose[parent].bone["_xbone_link_point"], joint.bone["_xbone_link_point"]]
         if direction is not None:
             normal = fk.bone.matrix_local.to_quaternion() @ (fk.custom_shape_rotation_euler.to_quaternion() @
                                                               Vector((0, 1, 0)))

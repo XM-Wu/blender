@@ -20,6 +20,12 @@
 namespace blender {
 
 struct Depsgraph;
+struct Main;
+struct Scene;
+struct ViewLayer;
+
+/** Scene-owned render-evaluation graph for sampling final meshes without rendering pixels. */
+Depsgraph *BKE_scene_ensure_preview_render_graph(Main *bmain, Scene *scene, ViewLayer *view_layer);
 
 namespace nodes::eval_log {
 class NodesEvalLog;

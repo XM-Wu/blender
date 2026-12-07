@@ -21,6 +21,7 @@
 #include "BLI_string.hh"
 #include "BLI_sys_types.hh"
 #include "BLI_task_c.hh"
+#include "BLI_task.hh"
 #include "BLI_threads.hh"
 
 #include "BLF_api.hh"
@@ -116,6 +117,21 @@
 #include "DRW_select_buffer.hh"
 
 namespace blender {
+
+Mesh &DRW_mesh_get_for_drawing(Mesh &mesh)
+{
+  /* The private preview streamer publishes identical coordinates to both copies.
+   * Its persistent mesh can retain the Workbench batches across depsgraph samples. */
+  ID *original = mesh.id.orig_id;
+  if (original && (original->tag & ID_TAG_RUNTIME) &&
+      IDP_GetPropertyFromGroup_null(original->properties, "_xbone_surface_sample")) {
+    return *id_cast<Mesh *>(original);
+  }
+  if (BKE_subsurf_modifier_has_gpu_subdiv(&mesh)) {
+    return mesh;
+  }
+  return *BKE_mesh_wrapper_ensure_subdivision(&mesh);
+}
 
 thread_local DRWContext *DRWContext::g_context = nullptr;
 
@@ -1837,6 +1853,28 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   draw_ctx.engines_init_and_sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
     /* Only iterate over objects for internal engines or when overlays are enabled */
     if (do_populate_loop) {
+      if ((DEG_get_original_id(&draw_ctx.scene->id)->tag & ID_TAG_RUNTIME) &&
+          IDP_GetPropertyFromGroup_null(draw_ctx.scene->id.properties, "_xblender_private_preview"))
+      {
+        /* Each preview surface owns its persistent mesh. Prepare changed normals in parallel;
+         * the following cache population uploads all GPU buffers on the draw thread. */
+        Set<Mesh *> meshes;
+        foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ref) {
+          if (!ref.is_dupli() && ref.object->type == OB_MESH) {
+            ID *original = id_cast<ID *>(ref.object->data)->orig_id;
+            if (original && (original->tag & ID_TAG_RUNTIME) &&
+                IDP_GetPropertyFromGroup_null(original->properties, "_xbone_surface_sample")) {
+              meshes.add(id_cast<Mesh *>(original));
+            }
+          }
+        });
+        Vector<Mesh *> visible(meshes.begin(), meshes.end());
+        threading::parallel_for(visible.index_range(), 1, [&](IndexRange range) {
+          for (const int i : range) {
+            DRW_mesh_preview_prepare_normals(*visible[i]);
+          }
+        });
+      }
       foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
         drw_engines_cache_populate(ob_ref, duplis, extraction);
       });

@@ -297,12 +297,13 @@ def verify_native_fork_steps(cfg):
     states = [dynamics.ChainState([str(i) for i in range(len(rest))], parents) for _ in range(2)]
     for state in states:
         state.reset(rest)
-    packed = dynamics.native.pack_capsules([])
     values = [None] + [(30., .24, 3., .35, 0.)] * (len(rest) - 1)
     for frame in range(40):
         pose = [p + Vector((0., .03 * math.sin(.2 * frame), 0.)) for p in rest]
+        contacts = [(Vector((.13, .02, -.025)), Vector((.18, .02, -.03)), .018, .028)]
+        packed = dynamics.native.pack_capsules(contacts)
         for state, capsules in zip(states, (None, packed)):
-            state.advance(pose, cfg, Vector((0, 0, -9.81)), [], values=values,
+            state.advance(pose, cfg, Vector((0, 0, -9.81)), contacts, values=values,
                           packed_capsules=capsules, repeats=1 + frame % 3)
         assert max((a - b).length for a, b in zip(states[0].positions, states[1].positions)) < .0005
         for p, kids in enumerate(states[1].children):
@@ -2147,6 +2148,106 @@ def verify_scene_and_capsule_collision():
     print("PASS: idle bone envelopes, joint-to-child capsule, authored height round trip and moving native Collision")
 
 
+def verify_private_solver_inputs():
+    import numpy as np
+    from _xbone_interactive_solver import InteractiveDynamics
+
+    rig, hair = make_demo()
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    rig.xbone_dynamics.use_scene_collision = True
+    anchor = bpy.data.objects.new("Animated attachment", None)
+    scene.collection.objects.link(anchor)
+    channel = anchor.driver_add('location', 0).driver
+    channel.type = 'SCRIPTED'
+    var = channel.variables.new()
+    var.name = "scene_frame"
+    target = var.targets[0]
+    target.id_type, target.id, target.data_path = 'SCENE', scene, 'frame_current'
+    channel.expression = "scene_frame * 0.01"
+    rig.constraints.new('COPY_LOCATION').target = anchor
+    floor = mesh_object("Moving collision surface", [(-2, -2, 0), (2, -2, 0), (2, 2, 0), (-2, 2, 0)],
+                        [(0, 1, 2, 3)], (.3, .3, .3))
+    floor.modifiers.new("Collision", 'COLLISION')
+    for frame, z in ((1, .5), (8, .7)):
+        floor.location.z = z
+        floor.keyframe_insert(data_path="location", frame=frame)
+    scene.frame_set(1)
+
+    def sample(graph, resolve=lambda obj: obj):
+        evaluated = resolve(rig).evaluated_get(graph)
+        return np.concatenate((np.asarray(evaluated.pose.bones["Hair.02"].matrix).ravel(),
+                               np.asarray(evaluated.matrix_world).ravel(),
+                               np.asarray(resolve(floor).evaluated_get(graph).matrix_world.translation),
+                               np.asarray(resolve(hair).evaluated_get(graph).matrix_world.translation)))
+
+    reference = dynamics.TimelinePreview(rig, scene, layer)
+    expected = []
+    reference.install()
+    try:
+        for frame in range(1, 9):
+            reference.seek(frame)
+            expected.append(sample(layer.depsgraph))
+    finally:
+        reference.close()
+    before = set(bpy.data.objects), set(bpy.data.scenes)
+    solver = InteractiveDynamics(rig, scene, layer, transform_objects=(hair,))
+    try:
+        assert solver.layer.objects.get(hair.name) is None
+        assert solver.layer.objects.get(solver.object_for(floor).name) == solver.object_for(floor)
+        for frame in range(1, 9):
+            solver.sample(frame, elapsed=1 / solver.fps, live_pose=False)
+            np.testing.assert_allclose(sample(solver.graph, solver.object_for), expected[frame - 1], atol=2e-5)
+        assert solver.object_for(floor).session_uid in solver.preview.scene_contacts.meshes
+        solver.sample(1, live_pose=False)
+        solver.sample(1.5, elapsed=.5 / solver.fps, live_pose=False)
+        assert solver.scene.frame_current == 1 and solver.scene.frame_subframe == .5
+        solver.sample(7, live_pose=False)
+        assert solver.frame == 7 and np.isfinite(sample(solver.graph, solver.object_for)).all()
+    finally:
+        solver.close()
+    assert (set(bpy.data.objects), set(bpy.data.scenes)) == before and scene.frame_current == 8
+    print("PASS: isolated rig solving preserves animated driver inputs, moving mesh collision and target transforms")
+
+
+def verify_direct_pose_palette():
+    import numpy as np
+    from _xbone_interactive_solver import InteractiveDynamics
+    from _xbone_preview_skin import RealtimePoseReader
+
+    rig, hair = make_demo()
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    mount = rig.pose.bones["Head"]
+    saved = mount.matrix_basis.copy()
+    joints = [group.name for group in hair.vertex_groups if group.name in rig.pose.bones]
+
+    def collect(direct):
+        solver = InteractiveDynamics(rig, scene, layer, transform_objects=(hair,))
+        try:
+            reader = RealtimePoseReader(solver.rig, scene, joints, [hair.name])
+            reader.objects = [solver.object_for(hair)]
+            if direct:
+                solver.prepare_pose_reader(reader)
+            rows = []
+            for i in range(18):
+                if i in (3, 9):
+                    mount.location.y += .02
+                    layer.update()
+                solver.sample(scene.frame_current, 1 / 120, live_pose=True)
+                rows.append(solver.read_pose(reader).copy())
+            if direct:
+                assert solver.direct_active
+            return np.asarray(rows)
+        finally:
+            solver.close()
+            mount.matrix_basis = saved
+            layer.update()
+
+    reference = collect(False)
+    np.testing.assert_allclose(collect(True), reference, atol=8e-5)
+    assert np.max(np.abs(reference[-1] - reference[-2])) > 1e-6
+    print("PASS: high-rate FK publication matches the evaluated skin palette during manual edits and settling")
+
+
 def verify_isolated_fk_publication():
     from unittest.mock import patch
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -2921,8 +3022,271 @@ def verify_timeline_bake():
     print("PASS: timeline preview, seeks, fractional FPS, constrained bake playback, range and unbind")
 
 
+def make_pose_preview_demo(*, reset=True):
+    rig, hair = make_demo(reset=reset)
+    bpy.ops.object.mode_set(mode='EDIT')
+    head = rig.data.edit_bones["Head"]
+    ctrl = rig.data.edit_bones.new("Head.Control")
+    ctrl.head, ctrl.tail = head.head, head.tail
+    ctrl.use_deform = False
+    bpy.ops.object.mode_set(mode='POSE')
+    controller = rig.pose.bones["Head.Control"]
+    mesh = bpy.data.meshes.new("Control shape")
+    mesh.from_pydata([(0, 0, 0), (.3, 0, 0), (0, .3, 0)], [(0, 1), (1, 2), (2, 0)], [])
+    controller.custom_shape = bpy.data.objects.new("Head handle", mesh)
+    con = rig.pose.bones["Head"].constraints.new('COPY_LOCATION')
+    con.target, con.subtarget = rig, controller.name
+    con.owner_space = con.target_space = 'POSE'
+    # Model an animated controller being posed between two keys, without auto-keying.
+    controller.keyframe_insert(data_path="location", index=0, frame=1)
+    controller.location.x = .2
+    controller.keyframe_insert(data_path="location", index=0, frame=11)
+    scene = bpy.context.scene
+    scene.frame_end = 11
+    scene.frame_set(4)
+    bpy.ops.pose.select_all(action='DESELECT')
+    rig.data.bones.active = controller.bone
+    controller.select = True
+    return rig, hair, controller
+
+
+def verify_mesh_preview_window():
+    from _xbone_interactive_solver import InteractiveDynamics
+    from unittest.mock import patch
+    import numpy as np
+
+    rig, hair, control = make_pose_preview_demo()
+    scene, layer = bpy.context.scene, bpy.context.view_layer
+    action = rig.animation_data.action
+    shape = control.custom_shape
+    source_objects, source_scenes = set(bpy.data.objects), set(bpy.data.scenes)
+    def head(obj, graph):
+        return obj.evaluated_get(graph).pose.bones["Head"].head.copy()
+
+    scene.frame_set(5)
+    authored_next = head(rig, layer.depsgraph)
+    scene.frame_set(4)
+    with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+        solver = InteractiveDynamics(rig, scene, layer, simulate=True, transform_objects=(hair,))
+        try:
+            for _ in range(5):
+                solver.sample(4, elapsed=1 / 24, live_pose=True)
+            before = head(rig, layer.depsgraph)
+            np.testing.assert_allclose(head(solver.rig, solver.graph), before, atol=2e-5)
+            control.location.x += .35
+            layer.update()
+            edited = control.matrix_basis.copy()
+            after = head(rig, layer.depsgraph)
+            assert (after - before).length > .3
+            solver.sample(4, elapsed=1 / 24, live_pose=True)
+            np.testing.assert_allclose(head(solver.rig, solver.graph), after, atol=2e-5)
+            assert not any(c.target and c.target.get(dynamics.TARGET_TAG)
+                           for b in rig.pose.bones for c in b.constraints if hasattr(c, "target"))
+            solver.sample(5, elapsed=1 / 24, live_pose=False)
+            assert scene.frame_current == 4 and rig.animation_data.action == action
+            np.testing.assert_allclose(head(solver.rig, solver.graph), authored_next + after - before, atol=2e-5)
+            np.testing.assert_allclose(control.matrix_basis, edited, atol=1e-6)
+            assert rig.data.bones.active == control.bone and control.custom_shape == shape
+        finally:
+            solver.close()
+    assert set(bpy.data.objects) == source_objects and set(bpy.data.scenes) == source_scenes
+    print("PASS: same-process dynamics follows a manually posed, keyed controller without changing its action or source frame")
+
+    # A 120 Hz viewport must produce new motion samples between authored frames.
+    # In particular, changing the display rate must not speed up a 24 fps action.
+    import _xbone_interactive_preview as preview
+    scene.render.fps, scene.render.fps_base = 24, 1.
+    bpy.context.window_manager.xbone_preview_quality = 'REALTIME'
+    assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+    player = preview._session
+    try:
+        player.set_playing(True)
+        assert abs(player.refresh_period - 1 / 120) < 1e-12
+        displayed = player.view.skin.objects[hair.name].data
+        last = np.array([v.co[:] for v in displayed.vertices])
+        for i in range(1, 6):
+            player.tick(elapsed=1 / 120)
+            assert abs(player.frame - (scene.frame_start + i / 5)) < 1e-6
+            nxt = np.array([v.co[:] for v in displayed.vertices])
+            assert np.max(np.abs(nxt - last)) > 1e-6
+            last = nxt
+        assert scene.frame_current == 4 and scene.render.fps == 24
+    finally:
+        preview.shutdown()
+    print("PASS: 120 Hz animation uses distinct subframe poses while preserving the scene clock")
+
+    # Run both public preview paths while the editor already owns a live solver.
+    scene.frame_set(1)
+    assert bpy.ops.xbone.dynamics_timeline_preview() == {'FINISHED'}
+    editor_session = dynamics._session
+    try:
+        samples = []
+        for frame in range(1, scene.frame_end + 1):
+            scene.frame_set(frame)
+            evaluated = hair.evaluated_get(layer.depsgraph)
+            samples.append(np.array([v.co[:] for v in evaluated.data.vertices]))
+        assert np.max(np.abs(samples[-1] - samples[0])) > .01
+        source_objects = set(bpy.data.objects)
+        with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+            for quality in ('REALTIME', 'FINAL'):
+                bpy.context.window_manager.xbone_preview_quality = quality
+                assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+                session = preview._session
+                session.set_playing(True)
+                for i, sample in enumerate(samples):
+                    if i:
+                        session.tick(elapsed=session.period)
+                    display = next(o for o in session.view.window.scene.objects if o.name.startswith(hair.name))
+                    np.testing.assert_allclose([v.co[:] for v in display.data.vertices], sample, atol=2e-5)
+                assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+                assert dynamics._session == editor_session and scene.frame_current == scene.frame_end
+                assert set(bpy.data.objects) == source_objects
+    finally:
+        preview.shutdown()
+        dynamics.stop_preview()
+    print("PASS: realtime and final meshes match the original solver and preserve the editor's active session")
+
+    # A cached final-mesh loop must also respond when the artist changes a
+    # controller *during* playback, even when revisiting a previously seen frame.
+    scene.frame_set(4)
+    body = next(obj for obj in scene.objects if obj.type == 'MESH' and obj.parent == rig and
+                obj.vertex_groups.get("Head"))
+    def surface_point(obj):
+        return obj.matrix_world @ obj.data.vertices[0].co
+    with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+        bpy.context.window_manager.xbone_preview_quality = 'FINAL'
+        import_events = []
+        def on_import(*_):
+            import_events.append(True)
+        hooks = bpy.app.handlers.blend_import_pre, bpy.app.handlers.blend_import_post
+        for callbacks in hooks:
+            callbacks.append(on_import)
+        try:
+            assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+            assert not import_events and all(on_import in callbacks for callbacks in hooks)
+        finally:
+            for callbacks in hooks:
+                callbacks.remove(on_import)
+        session = preview._session
+        try:
+            def displayed():
+                return surface_point(next(obj for obj in session.view.window.scene.objects if obj.name.startswith(body.name)))
+            control.location.x += .35
+            layer.update()
+            session.tick(elapsed=session.period)
+            np.testing.assert_allclose(displayed(), surface_point(body.evaluated_get(layer.depsgraph)), atol=2e-5)
+            session.set_playing(True)
+            session.tick(elapsed=session.period)
+            first_frame, first = session.frame, displayed()
+            source_point = surface_point(body.evaluated_get(layer.depsgraph))
+            control.location.x += .27
+            layer.update()
+            expected_delta = surface_point(body.evaluated_get(layer.depsgraph)) - source_point
+            for _ in range(scene.frame_end - scene.frame_start + 1):
+                session.tick(elapsed=session.period)
+            assert scene.frame_current == 4 and session.frame == first_frame
+            np.testing.assert_allclose(displayed() - first, expected_delta, atol=2e-5)
+        finally:
+            preview.shutdown()
+    print("PASS: final render-mesh pose and cached playback both follow live manual controller changes")
+
+
+def test_interactive_window():
+    """Use native window and transform APIs in a disposable GUI instance."""
+    import _xbone_interactive_preview as preview
+    from unittest.mock import patch
+
+    main = bpy.context.window
+    area = next(a for a in main.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    wm = bpy.context.window_manager
+    count = len(wm.windows)
+    with bpy.context.temp_override(window=main, area=area, region=region):
+        rig, hair, control = make_pose_preview_demo(reset=False)
+        wm.xbone_preview_quality = 'FINAL' if "--final" in sys.argv else 'REALTIME'
+        scene, layer = main.scene, main.view_layer
+        action, shape = rig.animation_data.action, control.custom_shape
+        ids = set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.scenes)
+        def source_pose():
+            assert main.scene == scene and main.view_layer == layer
+            assert layer.objects.active == rig and rig.mode == 'POSE'
+            assert rig.data.bones.active == control.bone and control.select
+            assert control.custom_shape == shape and rig.animation_data.action == action
+            assert scene.frame_current == 4
+
+        with patch("subprocess.Popen", side_effect=AssertionError("Preview launched a process")):
+            assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+            session = preview._session
+            try:
+                window = session.view.window
+                assert len(wm.windows) == count + 1 and window != main
+                assert window.view_layer.objects.get(rig.name) == rig
+                source_pose()
+                def display_point():
+                    obj = next(o for o in window.scene.objects if o.name.startswith(hair.name))
+                    return obj.matrix_world @ obj.data.vertices[0].co
+                session.tick(elapsed=1 / 24)
+                first = display_point()
+                control.location.x += .4
+                layer.update()
+                session.tick(elapsed=1 / 24)
+                second = display_point()
+                assert (second - first).length > .25, (first, second)
+                # Pose the same control through the preview's native 3D View context.
+                preview_area = next(a for a in window.screen.areas if a.type == 'VIEW_3D')
+                preview_region = next(r for r in preview_area.regions if r.type == 'WINDOW')
+                with bpy.context.temp_override(window=window, area=preview_area, region=preview_region):
+                    assert bpy.context.active_object == rig and bpy.context.mode == 'POSE'
+                    space = preview_area.spaces.active
+                    assert space.show_object_viewport_armature and space.overlay.show_bones and space.overlay.show_overlays
+                    before = control.matrix_basis.translation.copy()
+                    assert bpy.ops.transform.translate(value=(.13, 0., 0.)) == {'FINISHED'}
+                    assert (control.matrix_basis.translation - before).length > .1
+                layer.update()
+                session.tick(elapsed=1 / 24)
+                third = display_point()
+                assert (third - second).length > .07
+                source_pose()
+                session.set_playing(True)
+                for _ in range(5):
+                    session.tick(elapsed=1 / 24)
+                session.set_playing(False)
+                source_pose()
+            finally:
+                if preview._session:
+                    assert bpy.ops.xbone.dynamics_preview_window() == {'FINISHED'}
+    return main, count, ids, source_pose
+
+
+def begin_interactive_window_test():
+    # Window teardown finishes when the native event loop processes the close.
+    bpy.context.preferences.view.use_save_prompt = False
+    try:
+        _, count, ids, verify_source = test_interactive_window()
+    except Exception:
+        traceback.print_exc()
+        bpy.ops.wm.quit_blender()
+        return None
+    deadline = time.monotonic() + 8
+    def finished():
+        if len(bpy.context.window_manager.windows) != count and time.monotonic() < deadline:
+            return .05
+        try:
+            assert len(bpy.context.window_manager.windows) == count
+            verify_source()
+            assert (set(bpy.data.objects), set(bpy.data.meshes), set(bpy.data.scenes)) == ids
+            print("PASS: same-process window, editable original controls, live skinned output and clean teardown", flush=True)
+        finally:
+            bpy.ops.wm.quit_blender()
+        return None
+    bpy.app.timers.register(finished, first_interval=.1)
+    return None
+
+
 if __name__ == "__main__":
-    if "--gizmo-test" in sys.argv:
+    if "--interactive-preview-test" in sys.argv:
+        bpy.app.timers.register(begin_interactive_window_test, first_interval=.2)
+    elif "--gizmo-test" in sys.argv:
         move_gizmo_test()
     elif "--window-test" in sys.argv:
         def begin_window_test():
@@ -2950,6 +3314,8 @@ if __name__ == "__main__":
             verify_centered_collider_autosave()
             verify_collider_height_handle()
             verify_scene_and_capsule_collision()
+            verify_private_solver_inputs()
+            verify_direct_pose_palette()
             verify_scoped_colliders()
             verify_legacy_collider_sets()
             verify_collider_rebind_and_duplicate()
@@ -2960,5 +3326,6 @@ if __name__ == "__main__":
             verify_directional_root_swing()
             verify_position_follow()
             verify_timeline_bake()
+            verify_mesh_preview_window()
             verify_chain_toggles_and_focus()
             verify_parameter_presets()

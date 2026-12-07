@@ -187,10 +187,12 @@ def draw_overlay():
             continue
         evaluated = rig.evaluated_get(context.evaluated_depsgraph_get())
         live = session if session and session.rig == rig and session.layer == context.view_layer else None
+        if not live:
+            live = dynamics.mesh_player.overlay_solver(context.window, rig)
         if show_horizontal:
             horizontal.extend(lateral_lines(rig, evaluated, live))
         if cfg.show_bone_colliders:
-            links.extend(live.overlay_links if live and hasattr(live, "overlay_links") else bone_shapes(rig, evaluated))
+            links.extend(live.overlay_links if live and hasattr(live, "overlay_links") else bone_shapes(rig, evaluated, live))
         if cfg.show_colliders:
             indices = dynamics.selected_collider_indices(cfg) if cfg.filter_colliders_by_selection else range(len(cfg.colliders))
             for i in indices:

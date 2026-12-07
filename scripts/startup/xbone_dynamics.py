@@ -16,6 +16,7 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 from mathutils import Matrix, Quaternion, Vector
 
 from _xblender_live import PreviewClock, indented, publish_sample, redraw_preview_controls
+import _xbone_interactive_preview as mesh_player
 from _xblender_mesh_collision import SceneContacts
 import _xbone_collision as collision
 import _xbone_collision_view as collision_view
@@ -1037,7 +1038,7 @@ class ChainState:
         # Spread the nominal step's constraint work and bend relaxation across substeps.
         passes = max(1, math.ceil(8 * frame_dt / (STEP * substeps)))
         if (packed_capsules is not None and not meshes and rear_limit is None and uniform_swing(values) and
-                (self.is_linear or (not elastic and not len(packed_capsules) and not previous_colliders
+                (self.is_linear or (not elastic
                                     and not gravity.x and not gravity.y and native.fork_kernel()))):
             if previous_packed is None and previous_colliders is not None:
                 previous_packed = native.pack_capsules(previous_colliders)
@@ -1254,7 +1255,7 @@ def advance_lateral(inputs, links, strength, space, meshes, phase, frame_dt, ste
 
 
 class Preview:
-    def __init__(self, rig, scene, layer, *, chain_states=None):
+    def __init__(self, rig, scene, layer, *, chain_states=None, fixed_rig=False):
         self.rig = rig
         self.state = None
         self.published_pose = None
@@ -1298,6 +1299,15 @@ class Preview:
                                 for c in self.chains for n in c.names[:-1])
         self.moving = moving
         self.fk_signature = None
+        # The detached player owns an immutable rig snapshot. Its channel paths
+        # and rest transforms can be reused; pose channels and constraints remain animated.
+        self.local_rest = {} if fixed_rig else None
+        self.local_driver_checks = {} if fixed_rig else None
+        self.local_plan = None
+        self.direct_samples = {}
+        self.static_constraints = (fixed_rig and not rig.data.animation_data and
+                                   not any(c.type in {'IK', 'SPLINE_IK'} for b in rig.pose.bones for c in b.constraints))
+        self.partial_publication = None
         self.order = sorted(range(len(depths)), key=depths.__getitem__)
         self.stage_ends = {index for i, index in enumerate(self.order)
                            if i + 1 == len(self.order) or depths[index] != depths[self.order[i + 1]]}
@@ -1377,12 +1387,22 @@ class Preview:
             self.fk_signature = signature
         return self.fk_matrices
 
-    def _local_pose_inputs(self, evaluated):
+    def _local_pose_inputs(self, evaluated, *, installed=True):
         """Read FK channels whose local transform is independent of the preview output."""
         bones = evaluated.pose.bones
+        if installed and self.local_plan:
+            channels, parents = self.local_plan
+            relative = {name: rest @ bones[source].matrix_basis for name, source, rest in channels}
+            mounts = [(name, bones[name].matrix.copy()) for name in parents]
+            if (all(self._rigid_basis(mat) for mat in relative.values()) and
+                    all(parent is not None or self._rigid_basis(mat)
+                        for parent, (_, mat) in zip(self.parent_chains, mounts))):
+                return relative, mounts
+            return None
         relative = {}
         mounts = []
         controls = set()
+        channels = []
         for index, chain in enumerate(self.chains):
             parent = bones[chain.names[0]].parent
             ancestor = self.parent_chains[index]
@@ -1396,7 +1416,7 @@ class Preview:
                     continue
                 b = bones[name]
                 constraints = [con for con in b.constraints if not con.mute]
-                if name in self.moving:
+                if installed and name in self.moving:
                     if not constraints or constraints[-1].type != 'COPY_ROTATION':
                         return None
                     preview = constraints.pop()
@@ -1421,16 +1441,41 @@ class Preview:
                             or not bone.use_local_location or bone.use_connect):
                         return None
                 controls.update((b.name, source.name))
-                matrix = b.parent.bone.matrix_local.inverted_safe() @ b.bone.matrix_local @ source.matrix_basis
+                rest = self.local_rest.get(name) if self.local_rest is not None else None
+                if rest is None:
+                    rest = b.parent.bone.matrix_local.inverted_safe() @ b.bone.matrix_local
+                    if self.local_rest is not None:
+                        self.local_rest[name] = rest
+                matrix = rest @ source.matrix_basis
                 if not self._rigid_basis(matrix):
                     return None
                 relative[name] = matrix
+                channels.append((name, source.name, rest))
         # A driven channel can depend on another chain's solved pose at this depth.
         anim = evaluated.animation_data
         if anim and anim.drivers:
-            paths = tuple(bones[n].path_from_id() for n in controls)
-            if any(fc.data_path not in self.bake_driver_paths and fc.data_path.startswith(paths) for fc in anim.drivers):
+            key = frozenset(controls) if self.local_driver_checks is not None else None
+            driven = self.local_driver_checks.get(key) if key is not None else None
+            if driven is None:
+                paths = tuple(bones[n].path_from_id() for n in controls)
+                driven = any(fc.data_path not in self.bake_driver_paths and fc.data_path.startswith(paths)
+                             for fc in anim.drivers)
+                if key is not None:
+                    self.local_driver_checks[key] = driven
+            if driven:
                 return None
+        if installed and self.static_constraints:
+            # The clone's constraints do not change topology except when the
+            # manual-input adapter adds/removes an offset. Animated constraints
+            # still require full validation; only cache their plan if static.
+            safe = not anim or not anim.nla_tracks
+            if safe and anim and anim.action and anim.action_slot:
+                prefixes = tuple(bones[n].path_from_id() + ".constraints[" for n in controls)
+                safe = not any(fc.data_path.startswith(prefixes) for layer in anim.action.layers
+                               for strip in layer.strips if (bag := strip.channelbag(anim.action_slot))
+                               for fc in bag.fcurves)
+            if safe:
+                self.local_plan = channels, [name for name, _ in mounts]
         return relative, mounts
 
     @staticmethod
@@ -1450,28 +1495,36 @@ class Preview:
             matrices.append(matrix)
         return matrices
 
-    def tick(self, steps, frame_dt=STEP, *, defer_output=False, _batch=None):
+    def tick(self, steps, frame_dt=STEP, *, defer_output=False, _batch=None,
+             authored_input=False, continuous=False, fixed_sample=None, editor_input=None, publish=True):
         if not self.chains:
             return
         rig = self.rig
         if rig.mode == 'EDIT' or self.layer.objects.get(rig.name) != rig:
             raise ValueError("The armature is no longer available for preview")
         cfg = rig.xbone_dynamics
-        index_in_batch, batch_size, snapped, base, local, sampled_input = _batch or (0, 1, set(), None, None, False)
+        index_in_batch, batch_size, snapped, base, local, sampled_input = _batch or (
+            0, 1, set(), None, None, authored_input)
         routes = collider_routes(cfg, self.chain_settings)
         active_cols = {i: cfg.colliders[i] for i in sorted(set().union(*routes))}
-        if (_batch is None and self.direct_links and self.depths[self.order[-1]] and not self.has_follow_dependency
+        reuse = fixed_sample is not None and bool(fixed_sample) and not sampled_input and _batch is None
+        if reuse:
+            local, base, current_sample, keys, partial, parameters, world = fixed_sample
+            sampled_input = True
+        elif editor_input is not None:
+            local = editor_input[1]
+        elif (_batch is None and self.direct_links and self.depths[self.order[-1]] and not self.has_follow_dependency
                 and rig.data.pose_position == 'POSE'
                 and not cfg.use_scene_collision
                 and not any(axial_limits(c) for c in self.chain_settings)):
-            if active_cols:
+            if active_cols and not sampled_input:
                 # A collider can follow a solved bone indirectly through constraints.
                 # Sample its authored pose once, then keep that graph active while
                 # the local FK solve advances every depth and interpolates contacts.
                 self.state["_xbone_enabled_depth"] = -1
                 publish_sample(self.state, self.layer, redraw=False, transform_only=True)
                 sampled_input = True
-            elif not defer_output:
+            elif not sampled_input and not defer_output:
                 self.layer.update()
             local = self._local_pose_inputs(rig.evaluated_get(self.layer.depsgraph))
         if steps > 1 and self.depths[self.order[-1]]:
@@ -1483,10 +1536,10 @@ class Preview:
                           not active_cols and not cfg.use_scene_collision) else None
             for i in range(steps):
                 self.tick(1, frame_dt, _batch=(i, steps, snapped, base, local, sampled_input and i == 0),
-                          defer_output=defer_output)
+                          defer_output=defer_output, continuous=continuous)
             return
         phase = (index_in_batch / batch_size, 1. / batch_size)
-        fk = self.fk_input and rig.data.pose_position == 'POSE' and not any(
+        fk = publish and self.fk_input and rig.data.pose_position == 'POSE' and not any(
             c.bone in self.moving or c.end in self.moving for c in active_cols.values())
         if fk and cfg.use_scene_collision:
             fk = not any(obj.type == 'MESH' and obj.collision and obj.collision.use and
@@ -1501,24 +1554,35 @@ class Preview:
             bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
             fk = all(sum(not con.mute for con in bones[n].constraints) == (j < len(c.names) - 1)
                      for c in self.chains for j, n in enumerate(c.names))
-        if index_in_batch == 0:
+        if index_in_batch == 0 and not reuse:
             partial = fk
-            if local is not None:
-                bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
-                partial = all((b := bones.get(n)) is not None and not b.is_in_ik_chain
-                              and all(c.type in {'COPY_TRANSFORMS', 'COPY_ROTATION', 'COPY_LOCATION', 'STRETCH_TO'}
-                                      for c in b.constraints)
-                              for n in self.local_consumers)
-            self.state["_xbone_fk_rig_uid"] = rig.session_uid if partial else 0
+            if local is not None and publish:
+                if self.partial_publication is None:
+                    bones = rig.evaluated_get(self.layer.depsgraph).pose.bones
+                    partial = all((b := bones.get(n)) is not None and not b.is_in_ik_chain
+                                  and all(c.type in {'COPY_TRANSFORMS', 'COPY_ROTATION', 'COPY_LOCATION', 'STRETCH_TO'}
+                                          for c in b.constraints)
+                                  for n in self.local_consumers)
+                    if self.static_constraints:
+                        self.partial_publication = partial
+                else:
+                    partial = self.partial_publication
+            if publish:
+                self.state["_xbone_fk_rig_uid"] = rig.session_uid if partial else 0
         graph_at_input = local is None and not fk and not base
         if graph_at_input and not sampled_input:
             self.state["_xbone_enabled_depth"] = -1
             publish_sample(self.state, self.layer, redraw=False, transform_only=True)
-        evaluated = rig.evaluated_get(self.layer.depsgraph)
+        evaluated = editor_input[0] if editor_input is not None else rig.evaluated_get(self.layer.depsgraph)
         fk_matrices = self._fk_sources(evaluated) if fk else None
-        world = evaluated.matrix_world.copy()
+        if not reuse:
+            world = evaluated.matrix_world.copy()
         inverse = world.to_3x3().inverted_safe()
         bones = evaluated.pose.bones
+        capture = (fixed_sample is not None and not fixed_sample and sampled_input and _batch is None and
+                   not cfg.use_scene_collision and (local is not None or max(self.depths) == 0))
+        if capture:
+            base = {}
         if (graph_at_input or sampled_input) and base is not None and not base:
             for index in self.order:
                 if self.depths[index]:
@@ -1526,22 +1590,26 @@ class Preview:
                 base[index] = [bones[n].matrix.copy() for n in self.chains[index].names]
         # Match samples by attachment, never by collection position alone: an
         # edited or replaced collider must start from its own current geometry.
-        current_sample = {}
-        keys = {}
-        for i, col in active_cols.items():
-            shape = collision.capsule(evaluated, col)
-            if shape:
-                key = (col.as_pointer(), col.bone, col.end, col.shape)
-                keys[i] = key
-                current_sample[key] = shape
-        jumped = abs(self.scene.frame_current - self.frame) > 1
+        if not reuse:
+            current_sample = {}
+            keys = {}
+            for i, col in active_cols.items():
+                shape = collision.capsule(evaluated, col)
+                if shape:
+                    key = (col.as_pointer(), col.bone, col.end, col.shape)
+                    keys[i] = key
+                    current_sample[key] = shape
+        jumped = not continuous and abs(self.scene.frame_current - self.frame) > 1
         if jumped:
             self.collider_sample.clear()
         previous_sample = self.collider_sample
         if index_in_batch + 1 == batch_size:
             self.collider_sample = current_sample
-        parameters = ([chain.segment_values(c, rig) for chain, c in zip(self.chains, self.chain_settings)]
-                      if steps or cfg.show_bone_colliders else [])
+        if not reuse:
+            parameters = ([chain.segment_values(c, rig) for chain, c in zip(self.chains, self.chain_settings)]
+                          if steps or cfg.show_bone_colliders or capture else [])
+        if capture:
+            fixed_sample.extend((local, base, current_sample, keys, partial, parameters, world))
         if cfg.use_scene_collision and index_in_batch == 0:
             max_radius = max((v[4] for values in parameters for v in values[1:]), default=0.)
             self.scene_contacts.sample_layer(self.layer, self.layer.depsgraph, max(1, steps) * batch_size * frame_dt,
@@ -1560,7 +1628,7 @@ class Preview:
         self.clock.max_steps = 8 if high_rate else 4
         self.frame = self.scene.frame_current
         depth = 0
-        samples = self.state["_xbone_pose_samples_v1"]
+        samples = self.state["_xbone_pose_samples_v1"] if publish else self.direct_samples
         self.overlay_links = []
         signature = (tuple(c.group_id for c in self.chain_settings), tuple((g.name, g.lateral_mode) for g in cfg.groups))
         if signature != self.lateral_signature:
@@ -1643,7 +1711,7 @@ class Preview:
                                                         samples, parent_index)
                         attachments.update(zip(item.chain.names, solved))
                 pending.clear()
-        if index_in_batch + 1 == batch_size:
+        if index_in_batch + 1 == batch_size and publish:
             self.state["_xbone_enabled_depth"] = depth
             # Reading authored collider attachments disables the last published
             # pose, so even an identical final sample must be published again.
@@ -2681,6 +2749,29 @@ class XBD_OT_find_bone_chain(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XBD_OT_preview_window(bpy.types.Operator):
+    bl_idname = "xbone.dynamics_preview_window"
+    bl_label = "Open Dynamics Preview"
+    bl_description = "Pose this rig and preview its dynamics in another viewport of the current editor"
+
+    @classmethod
+    def poll(cls, context):
+        rig = context.object
+        if not is_xbone(rig):
+            return False
+        cfg = rig.xbone_dynamics
+        return mesh_player.open_for(context, rig) or (
+            rig.mode != 'EDIT' and cfg.enabled and (cfg.baked_target or any(chain_enabled(c) for c in cfg.chains)))
+
+    def execute(self, context):
+        try:
+            mesh_player.toggle(context, context.object)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class XBD_OT_start(bpy.types.Operator):
     bl_idname = "xbone.dynamics_start"
     bl_label = "Start Live Simulation"
@@ -2842,10 +2933,13 @@ class XBD_PT_physics(DynamicsPanel, bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         rig = context.object
+        quality = indented(layout)
+        quality.enabled = not mesh_player.open_for(context, rig)
+        quality.prop(context.window_manager, "xbone_preview_quality")
+        mesh_player.draw_controls(layout, context, "xbone.dynamics_preview_window", "Open Dynamics Preview")
         if _session and _session.rig == rig:
             layout.operator("xbone.dynamics_stop", icon='PAUSE')
         else:
-            layout.operator("xbone.dynamics_start", icon='PLAY')
             layout.operator("xbone.dynamics_timeline_preview", icon='TIME')
         layout.operator("xbone.dynamics_timeline_bake", icon='ACTION')
         target = rig.xbone_dynamics.baked_target
@@ -3323,6 +3417,7 @@ class XBD_PT_debug(DynamicsPanel, bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         cfg = context.object.xbone_dynamics
+        layout.operator("xbone.dynamics_start", text="In-Scene Live Simulation", icon='PLAY')
         layout.prop(cfg, "show_bone_colliders")
         layout.prop(cfg, "show_colliders")
         if cfg.groups:
@@ -3354,12 +3449,13 @@ classes = (XBD_JointOverride, XBD_TerminalJoint, XBD_ColliderLink, XBD_ChainGrou
            XBD_OT_edit, XBD_OT_chain_preset, XBD_OT_parameters, XBD_MT_parameter_presets,
            XBD_OT_chain_override, XBD_OT_copy_to_roots, XBD_PositionFollowTarget,
            XBD_OT_position_follow, XBD_OT_position_follow_add_selected, XBD_OT_position_follow_rebind,
-           XBD_OT_find_bone_chain, XBD_OT_start, XBD_OT_stop, XBD_OT_timeline_preview,
+           XBD_OT_find_bone_chain, XBD_OT_start, XBD_OT_stop, XBD_OT_timeline_preview, XBD_OT_preview_window,
            XBD_OT_timeline_bake, XBD_OT_clear_bake, XBD_OT_edit_bake,
            XBD_MT_add, XBD_UL_colliders,
            XBD_OT_mirror_chain, XBD_OT_depth_curve, XBD_OT_joint_override, XBD_PT_physics, XBD_PT_chains,
            XBD_PT_depth_curves, XBD_PT_joint_overrides, XBD_PT_colliders, XBD_PT_debug, *collision_view.classes)
 handlers = ((bpy.app.handlers.frame_change_post, timeline_frame),
+            (bpy.app.handlers.exit_pre, before_change),
             (bpy.app.handlers.save_pre, before_change), (bpy.app.handlers.load_pre, before_change),
             (bpy.app.handlers.load_post, position_follow.migrate_on_load),
             (bpy.app.handlers.load_post, migrate_collider_sets_on_load),
@@ -3394,8 +3490,14 @@ def register():
     bpy.types.Object.proxy_cloth_capsule = PointerProperty(type=XBD_Collider)
     bpy.types.Object.proxy_cloth_capsules = CollectionProperty(type=XBD_Collider)
     bpy.types.Object.xbone_dynamics = PointerProperty(type=XBD_Settings)
+    bpy.types.WindowManager.xbone_preview_quality = EnumProperty(
+        name="Mesh Preview Quality", options={'SKIP_SAVE'}, default='REALTIME', items=(
+            ('REALTIME', "Real-time Skinning", "Target 120 FPS with subframe animation on an interactive mesh"),
+            ('FINAL', "Final Render Mesh", "Evaluate and cache the complete render modifier stack for each frame"),
+        ))
     bpy.types.PoseBone.xbone_dynamics_override = PointerProperty(type=XBD_JointOverride)
     collision_view.register()
+    mesh_player.register()
     for callbacks, fn in handlers:
         callbacks.append(fn)
     bpy.types.VIEW3D_HT_header.prepend(header_stop)
@@ -3408,6 +3510,7 @@ def register():
 
 def unregister():
     stop_preview()
+    mesh_player.unregister()
     for km, item in _find_keymap:
         km.keymap_items.remove(item)
     _find_keymap.clear()
@@ -3420,6 +3523,7 @@ def unregister():
     del bpy.types.Object.proxy_cloth_capsule
     del bpy.types.Object.proxy_cloth_capsules
     del bpy.types.Object.xbone_dynamics
+    del bpy.types.WindowManager.xbone_preview_quality
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     bpy.app.translations.unregister(__name__)

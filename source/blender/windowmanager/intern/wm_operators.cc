@@ -2507,6 +2507,37 @@ static void WM_OT_window_new_main(wmOperatorType *ot)
   ot->poll = wm_operator_winactive_normal;
 }
 
+static void WM_OT_xbone_preview_window_open(wmOperatorType *ot)
+{
+  ot->name = "XBone Preview Window";
+  ot->idname = "WM_OT_xbone_preview_window_open";
+  ot->description = "Open an independent temporary 3D view for the dynamics preview";
+  ot->flag = OPTYPE_INTERNAL;
+  ot->poll = wm_operator_winactive_normal;
+  ot->exec = [](bContext *C, wmOperator *op) {
+    wmWindow *source = CTX_wm_window(C);
+    ScrArea *area = CTX_wm_area(C);
+    ARegion *region = CTX_wm_region(C);
+    const rcti rect = {0, 960, 0, 640};
+    /* A parented Blender window shares scene selection with its parent. Give the
+     * preview its own scene selection and allocate a fresh layout, then mark it
+     * temporary so closing it releases the layout too. */
+    wmWindow *win = WM_window_open(C, IFACE_("XBone Dynamics Preview"), &rect, SPACE_VIEW3D,
+                                   true, false, false, WIN_ALIGN_PARENT_CENTER, nullptr, nullptr);
+    if (win) {
+      WM_window_get_active_screen(win)->temp = true;
+    }
+    CTX_wm_window_set(C, source);
+    CTX_wm_area_set(C, area);
+    CTX_wm_region_set(C, region);
+    if (!win) {
+      BKE_report(op->reports, RPT_ERROR, "Could not open the dynamics preview window");
+      return OPERATOR_CANCELLED;
+    }
+    return OPERATOR_FINISHED;
+  };
+}
+
 static void WM_OT_window_fullscreen_toggle(wmOperatorType *ot)
 {
   ot->name = "Toggle Window Fullscreen";
@@ -4373,6 +4404,7 @@ void wm_operatortypes_register()
   WM_operatortype_append(WM_OT_window_close);
   WM_operatortype_append(WM_OT_window_new);
   WM_operatortype_append(WM_OT_window_new_main);
+  WM_operatortype_append(WM_OT_xbone_preview_window_open);
   WM_operatortype_append(WM_OT_read_history);
   WM_operatortype_append(WM_OT_read_homefile);
   WM_operatortype_append(WM_OT_read_factory_settings);

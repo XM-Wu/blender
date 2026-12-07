@@ -19,6 +19,33 @@
 #  define XBONE_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
+/* Row-major matrices; bind_points contains (x*w, y*w, z*w, w) per influence.
+ * Point ranges and bone indices are packed once by the isolated mesh player. */
+XBONE_EXPORT void xbone_preview_skin_v1(const float *matrices,
+                                        const float *bind_points,
+                                        const int *joints,
+                                        const int *offsets,
+                                        const int *vertices,
+                                        const float *residual,
+                                        float *output,
+                                        const int count)
+{
+  for (int i = 0; i < count; i++) {
+    const int v = vertices[i] * 3;
+    float x = residual[v], y = residual[v + 1], z = residual[v + 2];
+    for (int k = offsets[i]; k < offsets[i + 1]; k++) {
+      const float *m = matrices + 16 * joints[k];
+      const float *p = bind_points + 4 * k;
+      x += m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3] * p[3];
+      y += m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7] * p[3];
+      z += m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11] * p[3];
+    }
+    output[v] = x;
+    output[v + 1] = y;
+    output[v + 2] = z;
+  }
+}
+
 namespace {
 using Vec = Eigen::Vector3d;
 using ReadVec = Eigen::Map<const Vec>;
@@ -310,14 +337,15 @@ struct Strand {
   }
   /* All outgoing bones share a rotation. Fit in world space only when the
    * adapter has verified a similarity transform and no axial deformation. */
-  void fit_fork(int p, const std::vector<int> &kids)
+  void fit_fork(int p, const std::vector<int> &kids, const double *contacts, int count)
   {
     for (int j : kids) {
       Link &l = links[j];
       const double limit = params[5 * (j - 1) + 3];
       l.direction = unit_or(x[j] - x[p], l.axis);
       if (l.length > eps) {
-        l.direction = clamp_swing(l.direction, l.axis, limit);
+        l.direction = capsule_contact(clamp_swing(l.direction, l.axis, limit),
+                                      x[p], l, params + 5 * (j - 1), contacts, count);
       }
     }
     if (kids.size() == 1) {
@@ -364,7 +392,9 @@ struct Strand {
           continue;
         }
         const Vec edge = turn * l.axis;
-        const Vec limited = clamp_swing(edge, l.axis, params[5 * (j - 1) + 3]);
+        const double *v = params + 5 * (j - 1);
+        const Vec limited = capsule_contact(clamp_swing(edge, l.axis, v[3]),
+                                            x[p], l, v, contacts, count);
         if ((limited - edge).squaredNorm() > 1e-10) {
           turn = Eigen::Quaterniond::FromTwoVectors(edge, limited) * turn;
           changed = true;
@@ -409,7 +439,7 @@ struct Strand {
     if (parents) {
       for (int p = 0; p < n; p++) {
         if (!children[p].empty()) {
-          fit_fork(p, children[p]);
+          fit_fork(p, children[p], contacts, count);
         }
       }
     }
@@ -523,12 +553,15 @@ XBONE_EXPORT void xbone_chain_step_v4(const int n,
   chain.write(current, previous);
 }
 
-XBONE_EXPORT int xbone_fork_step_v1(const int n,
+XBONE_EXPORT int xbone_fork_step_v2(const int n,
                                     const int *parents,
                                     const double *pose,
                                     double *current,
                                     double *previous,
                                     const double *params,
+                                    const double *previous_capsules,
+                                    const double *capsules,
+                                    const int count,
                                     const double gravity_z,
                                     const int substeps,
                                     const int passes,
@@ -546,9 +579,26 @@ XBONE_EXPORT int xbone_fork_step_v1(const int n,
   }
   Strand chain(
       n, pose, current, previous, params, gravity_z, passes, dt, previous_dt, 1., 1., parents);
-  solve(&chain, 1, nullptr, nullptr, 0, substeps, passes, frames, {}, 0.);
+  solve(&chain, 1, previous_capsules, capsules, count, substeps, passes, frames, {}, 0.);
   chain.write(current, previous);
   return 1;
+}
+
+XBONE_EXPORT int xbone_fork_step_v1(const int n,
+                                    const int *parents,
+                                    const double *pose,
+                                    double *current,
+                                    double *previous,
+                                    const double *params,
+                                    const double gravity_z,
+                                    const int substeps,
+                                    const int passes,
+                                    const double dt,
+                                    const double previous_dt,
+                                    const int frames)
+{
+  return xbone_fork_step_v2(n, parents, pose, current, previous, params, nullptr, nullptr, 0,
+                            gravity_z, substeps, passes, dt, previous_dt, frames);
 }
 
 XBONE_EXPORT int xbone_lateral_step_v3(int chains,

@@ -15,6 +15,7 @@
 #include "DNA_color_types.h"
 #include "DNA_listBase.h"
 #include "DNA_object_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
 #include "DNA_userdef_types.h"
@@ -29,8 +30,10 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_rect.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_context.hh"
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_layer.hh"
 #include "BKE_scene.hh"
@@ -1731,7 +1734,24 @@ void wm_draw_update(bContext *C)
   wm_window_clear_drawable(wm);
 #endif
 
+  /* Submit the interactive preview before a costly redraw of its source viewport.
+   * Preserve the window manager's event order and draw each window exactly once. */
+  Vector<wmWindow *, 4> draw_order;
+  int preview_count = 0;
   for (wmWindow &win : wm->windows) {
+    const bScreen *screen = WM_window_get_active_screen(&win);
+    const Scene *scene = WM_window_get_active_scene(&win);
+    if (screen && screen->temp && scene && scene->id.properties &&
+        IDP_GetPropertyFromGroup(scene->id.properties, "_xbone_live_pose_display"))
+    {
+      draw_order.insert(preview_count++, &win);
+    }
+    else {
+      draw_order.append(&win);
+    }
+  }
+  for (wmWindow *window : draw_order) {
+    wmWindow &win = *window;
 #ifdef WIN32
     const GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win.runtime->ghostwin);
     const GHOST_TWindowState state = ghost_window->getState();

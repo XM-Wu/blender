@@ -3061,6 +3061,12 @@ static PointCache *ptcache_copy(PointCache *cache, const bool copy_data)
   else {
     for (PTCacheMem &pm : cache->mem_cache) {
       PTCacheMem *pmn = MEM_dupalloc(&pm);
+      pmn->extradata.clear_no_delete();
+      for (const PTCacheExtra &extra : pm.extradata) {
+        PTCacheExtra *copy = MEM_dupalloc(&extra);
+        copy->data = extra.data ? MEM_dupalloc_void(extra.data) : nullptr;
+        BLI_addtail(&pmn->extradata, copy);
+      }
       int i;
 
       for (i = 0; i < BPHYS_TOT_DATA; i++) {

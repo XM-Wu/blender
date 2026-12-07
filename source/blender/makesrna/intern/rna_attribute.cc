@@ -264,6 +264,7 @@ const EnumPropertyItem rna_enum_attribute_curves_domain_items[] = {
 #  include "BKE_curves.hh"
 #  include "BKE_customdata.hh"
 #  include "BKE_editmesh.hh"
+#  include "BKE_idprop.hh"
 #  include "BKE_mesh_types.hh"
 #  include "BKE_report.hh"
 
@@ -725,8 +726,31 @@ static void rna_Attribute_update_data(Main * /*bmain*/, Scene * /*scene*/, Point
 {
   ID *id = ptr->owner_id;
 
+  /* A private preview surface has fixed topology and no downstream modifiers.
+   * The viewer publishes to both the persistent rest-topology mesh and the
+   * evaluated drawable mesh. Don't recopy the mesh or notify other windows. */
+  if (GS(id->name) == ID_ME && ((id->orig_id ? id->orig_id : id)->tag & ID_TAG_RUNTIME) &&
+      ptr->type == RNA_FloatVectorAttribute && rna_Attribute_name_get(*ptr) == "position") {
+    IDProperty *sample = IDP_GetPropertyFromGroup_null(id->properties, "_xbone_surface_sample");
+    if (sample && sample->type == IDP_INT) {
+      id_cast<Mesh *>(id)->tag_positions_changed();
+      IDP_int_set(sample, IDP_int_get(sample) == INT_MAX ? 1 : IDP_int_get(sample) + 1);
+      return;
+    }
+  }
+
   /* cheating way for importers to avoid slow updates */
   if (id->us > 0) {
+    /* Coordinates are streamed into a mesh owned only by the XBone viewer.
+     * Preserve its topology caches, and leave redraw scheduling to that window. */
+    if ((id->tag & ID_TAG_RUNTIME) && GS(id->name) == ID_ME &&
+        ptr->type == RNA_FloatVectorAttribute &&
+        IDP_GetPropertyFromGroup_null(id->properties, "_xblender_private_preview") &&
+        rna_Attribute_name_get(*ptr) == "position") {
+      id_cast<Mesh *>(id)->tag_positions_changed();
+      DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+      return;
+    }
     tag_any_attribute_changed(id);
     DEG_id_tag_update(id, 0);
     WM_main_add_notifier(NC_GEOM | ND_DATA, id);

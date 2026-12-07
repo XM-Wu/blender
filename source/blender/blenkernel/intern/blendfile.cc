@@ -1870,12 +1870,14 @@ void PartialWriteContext::process_added_id(ID *ctx_id,
   }
 }
 
-ID *PartialWriteContext::id_add_copy(const ID *id, const bool regenerate_session_uid)
+ID *PartialWriteContext::id_add_copy(const ID *id,
+                                     const bool regenerate_session_uid,
+                                     const bool copy_caches)
 {
   ID *ctx_root_id = nullptr;
   BLI_assert(BKE_main_idmap_lookup_uid(matching_uid_map_, id->session_uid) == nullptr);
   const int copy_flags = (LIB_ID_CREATE_LOCALIZE |
-                          /* NOTE: Could make this an option if needed in the future */
+                          (copy_caches ? LIB_ID_COPY_CACHES : 0) |
                           LIB_ID_COPY_ASSET_METADATA);
   ctx_root_id = BKE_id_copy_in_lib(nullptr, id->lib, id, std::nullopt, nullptr, copy_flags);
   if (!ctx_root_id) {
@@ -2031,7 +2033,7 @@ ID *PartialWriteContext::id_add(
    * parameter otherwise). */
   Vector<std::pair<ID *, PartialWriteContext::IDAddOperations>> post_process_ids_todo;
 
-  ctx_root_id = id_add_copy(id, false);
+  ctx_root_id = id_add_copy(id, false, options.operations & COPY_CACHES);
   if (!ctx_root_id) {
     CLOG_ERROR(&LOG_PARTIALWRITE,
                "Failed to copy ID '%s', could not add it to the partial write context",
@@ -2128,7 +2130,7 @@ ID *PartialWriteContext::id_add(
         *id_ptr = nullptr;
         return IDWALK_RET_NOP;
       }
-      ctx_deps_id = this->id_add_copy(orig_deps_id, duplicate_dependencies);
+      ctx_deps_id = this->id_add_copy(orig_deps_id, duplicate_dependencies, operations_final & COPY_CACHES);
       local_ctx_id_map.add(orig_deps_id, ctx_deps_id);
       if (!ctx_deps_id) {
         CLOG_ERROR(&LOG_PARTIALWRITE,

@@ -28,9 +28,11 @@
 #  include "BKE_editmesh.hh"
 #  include "BKE_global.hh"
 #  include "BKE_image.hh"
+#  include "BKE_idprop.hh"
 #  include "BKE_image_format.hh"
 #  include "BKE_main.hh"
 #  include "BKE_scene.hh"
+#  include "BKE_scene_runtime.hh"
 #  include "BKE_screen.hh"
 
 #  include "DEG_depsgraph_query.hh"
@@ -52,6 +54,26 @@
 #  endif
 
 namespace blender {
+
+static Depsgraph *rna_Scene_preview_render_frame(Scene *scene, Main *bmain, ViewLayer *layer, int frame)
+{
+  if (!BKE_scene_has_view_layer(scene, layer) || !DEG_is_original_id(&scene->id)) {
+    return nullptr;
+  }
+  Depsgraph *graph = BKE_scene_ensure_preview_render_graph(bmain, scene, layer);
+  if (DEG_is_evaluating(graph)) {
+    return nullptr;
+  }
+#  ifdef WITH_PYTHON
+  BPy_BEGIN_ALLOW_THREADS;
+#  endif
+  BKE_scene_frame_set(scene, frame);
+  BKE_scene_graph_update_for_newframe(graph);
+#  ifdef WITH_PYTHON
+  BPy_END_ALLOW_THREADS;
+#  endif
+  return graph;
+}
 
 static void rna_Scene_frame_set(Scene *scene, Main *bmain, int frame, float subframe)
 {
@@ -85,7 +107,9 @@ static void rna_Scene_frame_set(Scene *scene, Main *bmain, int frame, float subf
 
   /* don't do notifier when we're rendering, avoid some viewport crashes
    * redrawing while the data is being modified for render */
-  if (!G.is_rendering) {
+  if (!G.is_rendering &&
+      !((scene->id.tag & ID_TAG_RUNTIME) &&
+        IDP_GetPropertyFromGroup_null(scene->id.properties, "_xblender_private_preview"))) {
     /* can't use NC_SCENE|ND_FRAME because this causes wm_event_do_notifiers to call
      * BKE_scene_graph_update_for_newframe which will lose any un-keyed changes #24690. */
     // WM_main_add_notifier(NC_SCENE|ND_FRAME, scene);
@@ -222,6 +246,16 @@ void RNA_api_scene(StructRNA *srna)
 {
   FunctionRNA *func;
   PropertyRNA *parm;
+
+  func = RNA_def_function(srna, "preview_render_frame", "rna_Scene_preview_render_frame");
+  RNA_def_function_flag(func, FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Set the frame and evaluate a view layer with render modifiers and visibility");
+  parm = RNA_def_pointer(func, "view_layer", "ViewLayer", "", "View layer of this scene");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+  parm = RNA_def_int(func, "frame", 1, MINAFRAME, MAXFRAME, "", "Animation frame", MINAFRAME, MAXFRAME);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "depsgraph", "Depsgraph", "", "Evaluated render dependency graph");
+  RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "frame_set", "rna_Scene_frame_set");
   RNA_def_function_ui_description(

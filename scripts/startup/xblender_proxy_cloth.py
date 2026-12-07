@@ -10,7 +10,8 @@ from _xblender_cloth_layers import cloth_binding
 from _xblender_soft_body_region import DEFORM_TYPES, group_weights
 import _xbone_collision as collision
 from _xcloth_capsule import sync_shape
-from _xblender_live import PreviewClock, indented, redraw_preview_controls
+from _xblender_live import indented, redraw_preview_controls
+import _xbone_interactive_preview as mesh_player
 
 TAG = "_xblender_proxy_cloth"
 THICKNESS = ".proxy_cloth_thickness"
@@ -192,7 +193,7 @@ class ProxyClothSettings(bpy.types.PropertyGroup):
     show_capsules: BoolProperty(name="Show Cloth Capsules", default=True, options=set(), update=update_capsule_display)
     simulation_mode: EnumProperty(name="Preview Mode", items=(
         ('TIMELINE', "Timeline", "Simulate at the timeline frame, including skipped frames"),
-        ('LIVE', "Real Time", "Simulate while the timeline is paused")),
+        ('LIVE', "Real Time", "Play the evaluated meshes in an independent preview window")),
         default='TIMELINE', options=set(), update=change_preview_mode)
     enabled: BoolProperty(name="Proxy Mesh Cloth", get=get_enabled, set=set_enabled,
                           description="Enable proxy cloth in the viewport and renders",
@@ -692,9 +693,6 @@ class ClothPreview:
         self.owner = owner
         self.scene = context.scene
         self.layer = context.view_layer
-        self.window = context.window
-        self.live = owner.proxy_cloth.simulation_mode == 'LIVE'
-        self.clock = PreviewClock(self.scene.render.fps_base / self.scene.render.fps, 4)
         self.last = None
         self.seeking = False
 
@@ -737,11 +735,9 @@ class ClothPreview:
                 self.seeking = False
 
 
-def stop_preview(*, in_timer=False, evaluate=True):
+def stop_preview(*, evaluate=True):
     global _preview
     session, _preview = _preview, None
-    if not in_timer and bpy.app.timers.is_registered(live_tick):
-        bpy.app.timers.unregister(live_tick)
     if session:
         try:
             cloth = proxy_solver(session.owner)
@@ -752,33 +748,10 @@ def stop_preview(*, in_timer=False, evaluate=True):
         redraw_preview_controls()
 
 
-def live_tick():
-    session = _preview
-    if not session or not session.live:
-        return None
-    try:
-        if (not session.owner.proxy_cloth.enabled or session.window.scene != session.scene or
-                session.window.view_layer != session.layer or session.window.screen.is_animation_playing):
-            stop_preview(in_timer=True)
-            return None
-        session.clock.step = session.scene.render.fps_base / session.scene.render.fps
-        _, steps, delay = session.clock.poll()
-        if steps:
-            session.request(steps)
-            for area in session.window.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
-        return delay
-    except (ReferenceError, RuntimeError) as exc:
-        print("Proxy cloth preview:", exc)
-        stop_preview(in_timer=True)
-        return None
-
-
 @bpy.app.handlers.persistent
 def preview_frame(scene, graph=None):
     session = _preview
-    if session and not session.live and scene == session.scene and not session.seeking:
+    if session and scene == session.scene and not session.seeking:
         if graph and (graph.mode != 'VIEWPORT' or graph.view_layer != session.layer):
             return
         try:
@@ -802,29 +775,48 @@ class XCLOTH_OT_preview(bpy.types.Operator):
         if not obj or not obj.proxy_cloth.enabled or (_preview and _preview.owner != obj):
             return False
         cloth = proxy_solver(obj)
-        return bool(cloth and not cloth.point_cache.is_baked and not cloth.point_cache.is_baking)
+        return bool(cloth and not cloth.point_cache.is_baking and
+                    (obj.proxy_cloth.simulation_mode == 'LIVE' or not cloth.point_cache.is_baked))
 
     def execute(self, context):
         global _preview
+        if context.object.proxy_cloth.simulation_mode == 'LIVE':
+            return bpy.ops.object.proxy_cloth_preview_window()
         if _preview:
             stop_preview()
             return {'FINISHED'}
         session = _preview = ClothPreview(context, context.object)
         try:
             session.layer.update()
-            if session.live:
-                if context.screen.is_animation_playing:
-                    bpy.ops.screen.animation_cancel(restore_frame=False)
-                session.request(0)
-                bpy.app.timers.register(live_tick, first_interval=session.clock.step)
-            else:
-                session.seek()
+            session.seek()
             redraw_preview_controls()
             return {'FINISHED'}
         except (RuntimeError, ReferenceError) as exc:
             stop_preview()
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
+
+
+class XCLOTH_OT_preview_window(bpy.types.Operator):
+    bl_idname = "object.proxy_cloth_preview_window"
+    bl_label = "Mesh Preview Window"
+    bl_description = "Play the evaluated meshes in another viewport of the current editor"
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        if obj and mesh_player.open_for(context, obj):
+            return True
+        cloth = proxy_solver(obj) if obj and obj.type == 'MESH' and obj.proxy_cloth.enabled else None
+        return bool(cloth and not cloth.point_cache.is_baking)
+
+    def execute(self, context):
+        try:
+            mesh_player.toggle(context, context.object)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
 
 def draw_proxy_wires():
@@ -1009,12 +1001,13 @@ class PHYSICS_PT_xcloth(bpy.types.Panel):
                 playback = indented(playback)
                 playback.prop(cfg, "simulation_mode")
                 active = bool(_preview and _preview.owner == obj)
-                label = "Start Live Simulation" if cfg.simulation_mode == 'LIVE' else "Start Timeline Preview"
-                playback.operator("object.proxy_cloth_preview", text="Stop Preview" if active else label,
-                                  icon='PAUSE' if active else 'PLAY')
+                if cfg.simulation_mode == 'TIMELINE' and not cache.is_baked:
+                    playback.operator("object.proxy_cloth_preview", text="Stop Preview" if active else "Start Timeline Preview",
+                                      icon='PAUSE' if active else 'PLAY')
                 if cfg.simulation_mode == 'TIMELINE' or cache.is_baked:
                     playback.operator("screen.play_proxy_cloth", text="Pause" if context.screen.is_animation_playing else "Play Cloth from Start",
                                       icon='PAUSE' if context.screen.is_animation_playing else 'PLAY')
+                mesh_player.draw_controls(playback, context, "object.proxy_cloth_preview_window", "Open Mesh Preview")
             header, bake = layout.panel("xcloth_bake", default_closed=False)
             header.label(text="Bake")
             if bake:
@@ -1032,7 +1025,8 @@ class PHYSICS_PT_xcloth(bpy.types.Panel):
 
 classes = (ProxyClothSettings, XCLOTH_OT_add, XCLOTH_OT_build, XCLOTH_OT_remove, XCLOTH_OT_add_capsule,
            XCLOTH_OT_capsule_list_edit, XCLOTH_UL_capsules, XCLOTH_OT_fit_capsule,
-           XCLOTH_OT_play, XCLOTH_OT_preview, XCLOTH_OT_bake, PHYSICS_PT_xcloth, PHYSICS_PT_xcloth_capsule)
+           XCLOTH_OT_play, XCLOTH_OT_preview, XCLOTH_OT_preview_window, XCLOTH_OT_bake,
+           PHYSICS_PT_xcloth, PHYSICS_PT_xcloth_capsule)
 _register, _unregister = bpy.utils.register_classes_factory(classes)
 
 

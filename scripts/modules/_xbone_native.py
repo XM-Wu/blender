@@ -37,11 +37,11 @@ def pack_capsules(colliders):
 
 @lru_cache(maxsize=1)
 def fork_kernel():
-    fn = getattr(_library(), 'xbone_fork_step_v1', None)
+    fn = getattr(_library(), 'xbone_fork_step_v2', None)
     if fn:
         array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
         indices = np.ctypeslib.ndpointer(dtype=np.int32, ndim=1, flags='C_CONTIGUOUS')
-        fn.argtypes = [ct.c_int, indices, array, array, array, array, ct.c_double, ct.c_int, ct.c_int,
+        fn.argtypes = [ct.c_int, indices, array, array, array, array, array, array, ct.c_int, ct.c_double, ct.c_int, ct.c_int,
                        ct.c_double, ct.c_double, ct.c_int]
         fn.restype = ct.c_int
     return fn
@@ -98,7 +98,7 @@ def advance(state, pose, values, capsules, gravity_z, substeps, passes, dt, fram
                        passes, dt, state.previous_dt, frames, *(elastic or (1., 1.)))
     else:
         parents = np.asarray(state.parents, dtype=np.int32)
-        if not fork_kernel()(count, parents, p, x, prev, params, gravity_z, substeps, passes, dt,
+        if not fork_kernel()(count, parents, p, x, prev, params, previous_capsules, capsules, len(capsules), gravity_z, substeps, passes, dt,
                              state.previous_dt, frames):
             raise ValueError("Invalid XBone fork topology")
     state.positions = [Vector(row) for row in x]

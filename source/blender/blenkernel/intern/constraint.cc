@@ -119,6 +119,7 @@ static CLG_LogRef LOG = {"object.constraint"};
  * type-info structs.
  */
 
+static void locktrack_apply(float matrix[4][4], const float target[3], int lock_axis, int track_axis);
 static void damptrack_do_transform(float matrix[4][4], const float tarvec[3], int track_axis);
 
 static bConstraint *constraint_find_original(Object *ob,
@@ -2419,6 +2420,35 @@ static void translike_evaluate(bConstraint *con,
 
     /* Finally, combine the matrices. */
     switch (data->mix_mode) {
+      case TRANSLIKE_XBONE_FRAME:
+      case TRANSLIKE_XBONE_SCALE: {
+        /* The old rig aimed X at the first matrix column, then tracked Y with X locked.
+         * Its scale readers measured the three columns in that orthonormal frame. */
+        float frame[4][4];
+        unit_m4(frame);
+        copy_v3_v3(frame[3], target_mat[3]);
+        float markers[3][3];
+        for (int i = 0; i < 3; i++) {
+          add_v3_v3v3(markers[i], target_mat[3], target_mat[i]);
+        }
+        float axis[3];
+        sub_v3_v3v3(axis, markers[0], frame[3]);
+        damptrack_do_transform(frame, axis, TRACK_X);
+        locktrack_apply(frame, markers[1], LOCK_X, TRACK_Y);
+        if (data->mix_mode == TRANSLIKE_XBONE_SCALE) {
+          float inverse[4][4];
+          invert_m4_m4(inverse, frame);
+          unit_m4(cob->matrix);
+          for (int i = 0; i < 3; i++) {
+            mul_m4_v3(inverse, markers[i]);
+            cob->matrix[i][i] = markers[i][i];
+          }
+        }
+        else {
+          copy_m4_m4(cob->matrix, frame);
+        }
+        break;
+      }
       case TRANSLIKE_MIX_REPLACE:
         copy_m4_m4(cob->matrix, target_mat);
         break;
@@ -3216,6 +3246,258 @@ static void locktrack_flush_tars(bConstraint *con,
   }
 }
 
+static void locktrack_apply(float matrix[4][4], const float target[3], int lock_axis, int track_axis)
+{
+  float vec[3], vec2[3];
+  float totmat[3][3];
+  float tmpmat[3][3];
+  float invmat[3][3];
+  float mdet;
+
+  /* Vector object -> target */
+  sub_v3_v3v3(vec, target, matrix[3]);
+  switch (lock_axis) {
+    case LOCK_X: /* LOCK X */
+    {
+      switch (track_axis) {
+        case TRACK_Y: /* LOCK X TRACK Y */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[0]);
+          sub_v3_v3v3(totmat[1], vec, vec2);
+          normalize_v3(totmat[1]);
+
+          /* the x axis is fixed */
+          normalize_v3_v3(totmat[0], matrix[0]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
+          break;
+        }
+        case TRACK_Z: /* LOCK X TRACK Z */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[0]);
+          sub_v3_v3v3(totmat[2], vec, vec2);
+          normalize_v3(totmat[2]);
+
+          /* the x axis is fixed */
+          normalize_v3_v3(totmat[0], matrix[0]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
+          break;
+        }
+        case TRACK_nY: /* LOCK X TRACK -Y */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[0]);
+          sub_v3_v3v3(totmat[1], vec, vec2);
+          normalize_v3(totmat[1]);
+          negate_v3(totmat[1]);
+
+          /* the x axis is fixed */
+          normalize_v3_v3(totmat[0], matrix[0]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
+          break;
+        }
+        case TRACK_nZ: /* LOCK X TRACK -Z */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[0]);
+          sub_v3_v3v3(totmat[2], vec, vec2);
+          normalize_v3(totmat[2]);
+          negate_v3(totmat[2]);
+
+          /* the x axis is fixed */
+          normalize_v3_v3(totmat[0], matrix[0]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
+          break;
+        }
+        default: {
+          unit_m3(totmat);
+          break;
+        }
+      }
+      break;
+    }
+    case LOCK_Y: /* LOCK Y */
+    {
+      switch (track_axis) {
+        case TRACK_X: /* LOCK Y TRACK X */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[1]);
+          sub_v3_v3v3(totmat[0], vec, vec2);
+          normalize_v3(totmat[0]);
+
+          /* the y axis is fixed */
+          normalize_v3_v3(totmat[1], matrix[1]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
+          break;
+        }
+        case TRACK_Z: /* LOCK Y TRACK Z */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[1]);
+          sub_v3_v3v3(totmat[2], vec, vec2);
+          normalize_v3(totmat[2]);
+
+          /* the y axis is fixed */
+          normalize_v3_v3(totmat[1], matrix[1]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
+          break;
+        }
+        case TRACK_nX: /* LOCK Y TRACK -X */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[1]);
+          sub_v3_v3v3(totmat[0], vec, vec2);
+          normalize_v3(totmat[0]);
+          negate_v3(totmat[0]);
+
+          /* the y axis is fixed */
+          normalize_v3_v3(totmat[1], matrix[1]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
+          break;
+        }
+        case TRACK_nZ: /* LOCK Y TRACK -Z */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[1]);
+          sub_v3_v3v3(totmat[2], vec, vec2);
+          normalize_v3(totmat[2]);
+          negate_v3(totmat[2]);
+
+          /* the y axis is fixed */
+          normalize_v3_v3(totmat[1], matrix[1]);
+
+          /* the z axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
+          break;
+        }
+        default: {
+          unit_m3(totmat);
+          break;
+        }
+      }
+      break;
+    }
+    case LOCK_Z: /* LOCK Z */
+    {
+      switch (track_axis) {
+        case TRACK_X: /* LOCK Z TRACK X */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[2]);
+          sub_v3_v3v3(totmat[0], vec, vec2);
+          normalize_v3(totmat[0]);
+
+          /* the z axis is fixed */
+          normalize_v3_v3(totmat[2], matrix[2]);
+
+          /* the x axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
+          break;
+        }
+        case TRACK_Y: /* LOCK Z TRACK Y */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[2]);
+          sub_v3_v3v3(totmat[1], vec, vec2);
+          normalize_v3(totmat[1]);
+
+          /* the z axis is fixed */
+          normalize_v3_v3(totmat[2], matrix[2]);
+
+          /* the x axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
+          break;
+        }
+        case TRACK_nX: /* LOCK Z TRACK -X */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[2]);
+          sub_v3_v3v3(totmat[0], vec, vec2);
+          normalize_v3(totmat[0]);
+          negate_v3(totmat[0]);
+
+          /* the z axis is fixed */
+          normalize_v3_v3(totmat[2], matrix[2]);
+
+          /* the x axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
+          break;
+        }
+        case TRACK_nY: /* LOCK Z TRACK -Y */
+        {
+          /* Projection of Vector on the plane */
+          project_v3_v3v3(vec2, vec, matrix[2]);
+          sub_v3_v3v3(totmat[1], vec, vec2);
+          normalize_v3(totmat[1]);
+          negate_v3(totmat[1]);
+
+          /* the z axis is fixed */
+          normalize_v3_v3(totmat[2], matrix[2]);
+
+          /* the x axis gets mapped onto a third orthogonal vector */
+          cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
+          break;
+        }
+        default: {
+          unit_m3(totmat);
+          break;
+        }
+      }
+      break;
+    }
+    default: {
+      unit_m3(totmat);
+      break;
+    }
+  }
+  /* Block to keep matrix heading */
+  copy_m3_m4(tmpmat, matrix);
+  normalize_m3(tmpmat);
+  invert_m3_m3(invmat, tmpmat);
+  mul_m3_m3m3(tmpmat, totmat, invmat);
+  totmat[0][0] = tmpmat[0][0];
+  totmat[0][1] = tmpmat[0][1];
+  totmat[0][2] = tmpmat[0][2];
+  totmat[1][0] = tmpmat[1][0];
+  totmat[1][1] = tmpmat[1][1];
+  totmat[1][2] = tmpmat[1][2];
+  totmat[2][0] = tmpmat[2][0];
+  totmat[2][1] = tmpmat[2][1];
+  totmat[2][2] = tmpmat[2][2];
+
+  mdet = determinant_m3(totmat[0][0],
+                        totmat[0][1],
+                        totmat[0][2],
+                        totmat[1][0],
+                        totmat[1][1],
+                        totmat[1][2],
+                        totmat[2][0],
+                        totmat[2][1],
+                        totmat[2][2]);
+  if (mdet == 0) {
+    unit_m3(totmat);
+  }
+
+  /* apply out transformation to the object */
+  mul_m4_m3m4(matrix, totmat, matrix);
+}
+
 static void locktrack_evaluate(bConstraint *con,
                                bConstraintOb *cob,
                                ListBaseT<bConstraintTarget> *targets)
@@ -3224,254 +3506,7 @@ static void locktrack_evaluate(bConstraint *con,
   bConstraintTarget *ct = targets->first();
 
   if (VALID_CONS_TARGET(ct)) {
-    float vec[3], vec2[3];
-    float totmat[3][3];
-    float tmpmat[3][3];
-    float invmat[3][3];
-    float mdet;
-
-    /* Vector object -> target */
-    sub_v3_v3v3(vec, ct->matrix[3], cob->matrix[3]);
-    switch (data->lockflag) {
-      case LOCK_X: /* LOCK X */
-      {
-        switch (data->trackflag) {
-          case TRACK_Y: /* LOCK X TRACK Y */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[0]);
-            sub_v3_v3v3(totmat[1], vec, vec2);
-            normalize_v3(totmat[1]);
-
-            /* the x axis is fixed */
-            normalize_v3_v3(totmat[0], cob->matrix[0]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
-            break;
-          }
-          case TRACK_Z: /* LOCK X TRACK Z */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[0]);
-            sub_v3_v3v3(totmat[2], vec, vec2);
-            normalize_v3(totmat[2]);
-
-            /* the x axis is fixed */
-            normalize_v3_v3(totmat[0], cob->matrix[0]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
-            break;
-          }
-          case TRACK_nY: /* LOCK X TRACK -Y */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[0]);
-            sub_v3_v3v3(totmat[1], vec, vec2);
-            normalize_v3(totmat[1]);
-            negate_v3(totmat[1]);
-
-            /* the x axis is fixed */
-            normalize_v3_v3(totmat[0], cob->matrix[0]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
-            break;
-          }
-          case TRACK_nZ: /* LOCK X TRACK -Z */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[0]);
-            sub_v3_v3v3(totmat[2], vec, vec2);
-            normalize_v3(totmat[2]);
-            negate_v3(totmat[2]);
-
-            /* the x axis is fixed */
-            normalize_v3_v3(totmat[0], cob->matrix[0]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
-            break;
-          }
-          default: {
-            unit_m3(totmat);
-            break;
-          }
-        }
-        break;
-      }
-      case LOCK_Y: /* LOCK Y */
-      {
-        switch (data->trackflag) {
-          case TRACK_X: /* LOCK Y TRACK X */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[1]);
-            sub_v3_v3v3(totmat[0], vec, vec2);
-            normalize_v3(totmat[0]);
-
-            /* the y axis is fixed */
-            normalize_v3_v3(totmat[1], cob->matrix[1]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
-            break;
-          }
-          case TRACK_Z: /* LOCK Y TRACK Z */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[1]);
-            sub_v3_v3v3(totmat[2], vec, vec2);
-            normalize_v3(totmat[2]);
-
-            /* the y axis is fixed */
-            normalize_v3_v3(totmat[1], cob->matrix[1]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
-            break;
-          }
-          case TRACK_nX: /* LOCK Y TRACK -X */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[1]);
-            sub_v3_v3v3(totmat[0], vec, vec2);
-            normalize_v3(totmat[0]);
-            negate_v3(totmat[0]);
-
-            /* the y axis is fixed */
-            normalize_v3_v3(totmat[1], cob->matrix[1]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[2], totmat[0], totmat[1]);
-            break;
-          }
-          case TRACK_nZ: /* LOCK Y TRACK -Z */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[1]);
-            sub_v3_v3v3(totmat[2], vec, vec2);
-            normalize_v3(totmat[2]);
-            negate_v3(totmat[2]);
-
-            /* the y axis is fixed */
-            normalize_v3_v3(totmat[1], cob->matrix[1]);
-
-            /* the z axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
-            break;
-          }
-          default: {
-            unit_m3(totmat);
-            break;
-          }
-        }
-        break;
-      }
-      case LOCK_Z: /* LOCK Z */
-      {
-        switch (data->trackflag) {
-          case TRACK_X: /* LOCK Z TRACK X */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[2]);
-            sub_v3_v3v3(totmat[0], vec, vec2);
-            normalize_v3(totmat[0]);
-
-            /* the z axis is fixed */
-            normalize_v3_v3(totmat[2], cob->matrix[2]);
-
-            /* the x axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
-            break;
-          }
-          case TRACK_Y: /* LOCK Z TRACK Y */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[2]);
-            sub_v3_v3v3(totmat[1], vec, vec2);
-            normalize_v3(totmat[1]);
-
-            /* the z axis is fixed */
-            normalize_v3_v3(totmat[2], cob->matrix[2]);
-
-            /* the x axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
-            break;
-          }
-          case TRACK_nX: /* LOCK Z TRACK -X */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[2]);
-            sub_v3_v3v3(totmat[0], vec, vec2);
-            normalize_v3(totmat[0]);
-            negate_v3(totmat[0]);
-
-            /* the z axis is fixed */
-            normalize_v3_v3(totmat[2], cob->matrix[2]);
-
-            /* the x axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[1], totmat[2], totmat[0]);
-            break;
-          }
-          case TRACK_nY: /* LOCK Z TRACK -Y */
-          {
-            /* Projection of Vector on the plane */
-            project_v3_v3v3(vec2, vec, cob->matrix[2]);
-            sub_v3_v3v3(totmat[1], vec, vec2);
-            normalize_v3(totmat[1]);
-            negate_v3(totmat[1]);
-
-            /* the z axis is fixed */
-            normalize_v3_v3(totmat[2], cob->matrix[2]);
-
-            /* the x axis gets mapped onto a third orthogonal vector */
-            cross_v3_v3v3(totmat[0], totmat[1], totmat[2]);
-            break;
-          }
-          default: {
-            unit_m3(totmat);
-            break;
-          }
-        }
-        break;
-      }
-      default: {
-        unit_m3(totmat);
-        break;
-      }
-    }
-    /* Block to keep matrix heading */
-    copy_m3_m4(tmpmat, cob->matrix);
-    normalize_m3(tmpmat);
-    invert_m3_m3(invmat, tmpmat);
-    mul_m3_m3m3(tmpmat, totmat, invmat);
-    totmat[0][0] = tmpmat[0][0];
-    totmat[0][1] = tmpmat[0][1];
-    totmat[0][2] = tmpmat[0][2];
-    totmat[1][0] = tmpmat[1][0];
-    totmat[1][1] = tmpmat[1][1];
-    totmat[1][2] = tmpmat[1][2];
-    totmat[2][0] = tmpmat[2][0];
-    totmat[2][1] = tmpmat[2][1];
-    totmat[2][2] = tmpmat[2][2];
-
-    mdet = determinant_m3(totmat[0][0],
-                          totmat[0][1],
-                          totmat[0][2],
-                          totmat[1][0],
-                          totmat[1][1],
-                          totmat[1][2],
-                          totmat[2][0],
-                          totmat[2][1],
-                          totmat[2][2]);
-    if (mdet == 0) {
-      unit_m3(totmat);
-    }
-
-    /* apply out transformation to the object */
-    mul_m4_m3m4(cob->matrix, totmat, cob->matrix);
+    locktrack_apply(cob->matrix, ct->matrix[3], data->lockflag, data->trackflag);
   }
 }
 

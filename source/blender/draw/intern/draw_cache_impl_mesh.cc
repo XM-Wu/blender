@@ -14,6 +14,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_index_range.hh"
+#include "BLI_array_utils.hh"
 #include "BLI_listbase.hh"
 #include "BLI_span.hh"
 #include "BLI_string_ref.hh"
@@ -37,9 +38,11 @@
 #include "BKE_subdiv_modifier.hh"
 
 #include "GPU_batch.hh"
+#include "GPU_attribute_convert.hh"
 #include "GPU_material.hh"
 
 #include "DRW_render.hh"
+#include "DEG_depsgraph_query.hh"
 
 #include "draw_cache_extract.hh"
 #include "draw_cache_inline.hh"
@@ -468,14 +471,119 @@ static void mesh_batch_cache_init(Mesh &mesh)
   drw_mesh_weight_state_clear(&cache->weight_state);
 }
 
+/* An XBone viewer surface keeps its rest topology, face/material assignments and UVs.
+ * Stream the moving attributes into the same buffers used by Workbench and overlays.
+ * Loose geometry and any auxiliary drawing pass can still use normal extraction. */
+static bool refresh_preview_surface(Mesh &mesh, MeshBatchCache &cache)
+{
+  auto &vbos = cache.final.buff.vbos;
+  if (cache.is_editmode || cache.subdiv_cache || cache.surface_blas ||
+      !cache.cage.buff.vbos.is_empty())
+  {
+    return false;
+  }
+  for (const VBOType type : vbos.keys()) {
+    if (ELEM(type,
+             VBOType::EditUVStretchAngle,
+             VBOType::EditUVStretchArea,
+             VBOType::MeshAnalysis,
+             VBOType::FaceDotPosition,
+             VBOType::FaceDotNormal,
+             VBOType::Tangents))
+    {
+      return false;
+    }
+  }
+  const Span<int> corners = mesh.corner_verts();
+  for (const VBOType type : {VBOType::Position, VBOType::CornerNormal, VBOType::VertexNormal}) {
+    auto *entry = vbos.lookup_ptr(type);
+    if (!entry) {
+      continue;
+    }
+    gpu::VertBuf *vbo = entry->get();
+    if (vbo->vertex_len != corners.size()) {
+      return false;
+    }
+    GPU_vertbuf_use(vbo);
+    if (type == VBOType::Position) {
+      Array<float3> positions(corners.size());
+      array_utils::gather(mesh.vert_positions(), corners, positions.as_mutable_span());
+      GPU_vertbuf_update_sub(vbo, 0, positions.as_span().size_in_bytes(), positions.data());
+    }
+    else {
+      Array<float3> vertex_normals;
+      Span<float3> normals;
+      if (type == VBOType::VertexNormal) {
+        vertex_normals.reinitialize(corners.size());
+        array_utils::gather(mesh.vert_normals(), corners, vertex_normals.as_mutable_span());
+        normals = vertex_normals;
+      }
+      else {
+        normals = mesh.corner_normals();
+      }
+      if (normals.size() != corners.size()) {
+        return false;
+      }
+      if (vbo->format.stride == sizeof(int1010102_norm)) {
+        Array<int1010102_norm> packed(normals.size());
+        gpu::convert_normals(normals, packed.as_mutable_span());
+        GPU_vertbuf_update_sub(vbo, 0, packed.as_span().size_in_bytes(), packed.data());
+      }
+      else if (vbo->format.stride == sizeof(short4)) {
+        Array<short4> packed(normals.size());
+        gpu::convert_normals(normals, packed.as_mutable_span());
+        GPU_vertbuf_update_sub(vbo, 0, packed.as_span().size_in_bytes(), packed.data());
+      }
+      else {
+        return false;
+      }
+    }
+  }
+  if (vbos.contains(VBOType::EdgeFactor)) {
+    discard_buffers(cache, {VBOType::EdgeFactor}, {});
+  }
+  return true;
+}
+
+void DRW_mesh_preview_prepare_normals(Mesh &mesh)
+{
+  const IDProperty *sample = IDP_GetPropertyFromGroup_null(mesh.id.properties,
+                                                           "_xbone_surface_sample");
+  const MeshBatchCache *cache = mesh.runtime->batch_cache;
+  if (!cache || !sample || sample->type != IDP_INT ||
+      cache->preview_surface_sample == IDP_int_get(sample))
+  {
+    return;
+  }
+  if (cache->final.buff.vbos.contains(VBOType::CornerNormal)) {
+    mesh.corner_normals();
+  }
+  if (cache->final.buff.vbos.contains(VBOType::VertexNormal)) {
+    mesh.vert_normals();
+  }
+}
+
 void DRW_mesh_batch_cache_validate(Mesh &mesh)
 {
-  if (!mesh_batch_cache_valid(mesh)) {
+  const IDProperty *sample = (DEG_get_original_id(&mesh.id)->tag & ID_TAG_RUNTIME) ?
+                                 IDP_GetPropertyFromGroup_null(mesh.id.properties,
+                                                               "_xbone_surface_sample") :
+                                 nullptr;
+  const int revision = sample && sample->type == IDP_INT ? IDP_int_get(sample) : 0;
+  bool valid = mesh_batch_cache_valid(mesh);
+  if (revision != 0 && valid) {
+    MeshBatchCache &cache = *mesh.runtime->batch_cache;
+    if (cache.preview_surface_sample != revision) {
+      valid = refresh_preview_surface(mesh, cache);
+    }
+  }
+  if (!valid) {
     if (mesh.runtime->batch_cache) {
       mesh_batch_cache_clear(*mesh.runtime->batch_cache);
     }
     mesh_batch_cache_init(mesh);
   }
+  mesh.runtime->batch_cache->preview_surface_sample = revision;
 }
 
 static MeshBatchCache *mesh_batch_cache_get(Mesh &mesh)

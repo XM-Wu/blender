@@ -60,6 +60,7 @@ void DRW_curve_batch_cache_free(Curve *cu);
 
 void DRW_mesh_batch_cache_dirty_tag(Mesh *mesh, eMeshBatchDirtyMode mode);
 void DRW_mesh_batch_cache_validate(Mesh &mesh);
+void DRW_mesh_preview_prepare_normals(Mesh &mesh);
 void DRW_mesh_batch_cache_free(draw::MeshBatchCache *batch_cache);
 
 void DRW_lattice_batch_cache_dirty_tag(Lattice *lt, int mode);

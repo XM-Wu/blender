@@ -413,8 +413,8 @@ np.testing.assert_allclose(positions(garments[0])[:, 2], .04, atol=1e-5)
 assert positions(garments[1])[:, 2].mean() > .065
 print("PASS: unrigged capsule supports the interior of a coarse cloth face and is isolated to its garment")
 
-# The two preview clocks share the native solver but never author timeline frames
-# into each other's cache. Only the requested garment is baked.
+# The in-process player samples private render data. Background mode uses the
+# same solver and cache without allocating an OS window.
 import xblender_proxy_cloth as xcloth
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -426,14 +426,52 @@ assert bpy.ops.object.build_proxy_cloth() == {'FINISHED'}
 assert set(bpy.data.objects) == initial_objects
 cloth = proxy_solver(owner)
 owner.proxy_cloth.simulation_mode = 'LIVE'
-assert bpy.ops.object.proxy_cloth_preview() == {'FINISHED'}
 rest = positions(owner)
-for _ in range(5):
-    xcloth._preview.clock.last_time -= xcloth._preview.clock.step
-    assert xcloth.live_tick() is not None
-assert scene.frame_current == 1 and positions(owner)[:, 2].mean() < rest[:, 2].mean() - .02
+from unittest.mock import patch as patch_function
+import subprocess
+
+bpy.ops.mesh.primitive_cube_add()
+detail = bpy.context.object
+detail.name = "Render detail"
+surface = detail.modifiers.new("Render Subdivision", 'SUBSURF')
+surface.show_viewport = False
+surface.render_levels = 1
+material = bpy.data.materials.new("Preview image material")
+detail.data.materials.append(material)
+bpy.context.view_layer.objects.active = owner
+source_objects = set(bpy.data.objects)
+source_meshes = set(bpy.data.meshes)
+source_path = bpy.data.filepath
+source_dirty = bpy.data.is_dirty
+calls = []
+def save_callback(*_):
+    calls.append(1)
+
+bpy.app.handlers.save_pre.append(save_callback)
+try:
+    with patch_function.object(subprocess, 'Popen', side_effect=AssertionError("Preview started a process")):
+        assert bpy.ops.object.proxy_cloth_preview() == {'FINISHED'}
+        session = xcloth.mesh_player._session
+        display = session.view.window.scene
+        assert display != scene and bpy.context.scene == scene
+        mesh = next(o.data for o in display.objects if o.name.startswith("Render detail"))
+        assert len(mesh.polygons) == 24 and mesh.uv_layers and mesh.materials[0].name.startswith('Preview image material')
+        out = next(o for o in display.objects if o.name.startswith('Cloth shells'))
+        first_z = out.data.vertices[0].co.z
+        for _ in range(session.end - session.start):
+            session.tick(elapsed=session.period)
+        assert out.data.vertices[0].co.z < first_z - .02
+        session.tick(elapsed=session.period)
+        assert session.frame == session.start and abs(out.data.vertices[0].co.z - first_z) < .0001
+finally:
+    bpy.app.handlers.save_pre.remove(save_callback)
+    xcloth.mesh_player.shutdown()
+assert not calls and bpy.data.filepath == source_path and scene.frame_current == 1
+assert bpy.data.is_dirty == source_dirty
+assert set(bpy.data.objects) == source_objects and set(bpy.data.meshes) == source_meshes
+np.testing.assert_allclose(positions(owner), rest, atol=1e-5)
 owner.proxy_cloth.enabled = False
-assert xcloth._preview is None and not bpy.app.timers.is_registered(xcloth.live_tick)
+assert xcloth._preview is None
 np.testing.assert_allclose(positions(owner), rest, atol=1e-5)
 owner.proxy_cloth.enabled = True
 owner.proxy_cloth.simulation_mode = 'TIMELINE'
@@ -469,4 +507,4 @@ with tempfile.TemporaryDirectory() as tmp:
     with bpy.context.temp_override(point_cache=cache):
         assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
     assert not cache.is_baked
-print("PASS: internal cage, stationary live preview, timeline seeks, per-garment bake, disable/enable and baked reload")
+print("PASS: independent render-mesh window, surface wire overlay, persistent view navigation, cached playback, timeline seeks and baked reload")

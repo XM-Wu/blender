@@ -257,6 +257,8 @@ class PartialWriteContext : NonCopyable, NonMovable {
      * data for a 'paste ID' operation.
      */
     SET_CLIPBOARD_MARK = 1 << 4,
+    /** Preserve simulation caches for playback in a standalone copy. */
+    COPY_CACHES = 1 << 5,
 
     /**
      * Clear all dependency IDs that are not in the partial write context. Mutually exclusive with
@@ -290,7 +292,8 @@ class PartialWriteContext : NonCopyable, NonMovable {
      * \note This will be (partially) superseded by masked-out values from #MASK_PER_ID_USAGES
      * below.
      */
-    MASK_INHERITED = (MAKE_LOCAL | CLEAR_DEPENDENCIES | ADD_DEPENDENCIES | DUPLICATE_DEPENDENCIES),
+    MASK_INHERITED = (MAKE_LOCAL | CLEAR_DEPENDENCIES | ADD_DEPENDENCIES | DUPLICATE_DEPENDENCIES |
+                      COPY_CACHES),
     /**
      * Operation flags that are defined by the #dependencies_filter_cb callback, if given.
      *
@@ -423,7 +426,7 @@ class PartialWriteContext : NonCopyable, NonMovable {
    * Utils for #PartialWriteContext::id_add, only adds (duplicate) the given source ID into
    * current context.
    */
-  ID *id_add_copy(const ID *id, bool regenerate_session_uid);
+  ID *id_add_copy(const ID *id, bool regenerate_session_uid, bool copy_caches = false);
   /** Make given context ID local to the context. */
   void make_local(ID *ctx_id, int make_local_flags);
   /**

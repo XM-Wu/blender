@@ -3515,13 +3515,14 @@ void BKE_scene_ppm_get(const RenderData *rd, double r_ppm[2])
 /* This is a key which identifies depsgraph. */
 struct DepsgraphKey {
   const ViewLayer *view_layer;
+  eEvaluationMode mode = DAG_EVAL_VIEWPORT;
   /* TODO(sergey): Need to include window somehow (same layer might be in a
    * different states in different windows).
    */
 
   uint64_t hash() const
   {
-    return get_default_hash(this->view_layer);
+    return get_default_hash(this->view_layer, int(mode));
   }
 
   friend bool operator==(const DepsgraphKey &a, const DepsgraphKey &b) = default;
@@ -3560,9 +3561,10 @@ void BKE_scene_free_depsgraph_hash(Scene *scene)
 void BKE_scene_free_view_layer_depsgraph(Scene *scene, ViewLayer *view_layer)
 {
   if (scene->depsgraph_hash != nullptr) {
-    DepsgraphKey key = {view_layer};
-    if (Depsgraph *depsgraph = scene->depsgraph_hash->pop_default(key, nullptr)) {
-      DEG_graph_free(depsgraph);
+    for (const eEvaluationMode mode : {DAG_EVAL_VIEWPORT, DAG_EVAL_RENDER}) {
+      if (Depsgraph *depsgraph = scene->depsgraph_hash->pop_default({view_layer, mode}, nullptr)) {
+        DEG_graph_free(depsgraph);
+      }
     }
   }
 }
@@ -3639,6 +3641,17 @@ Depsgraph *BKE_scene_get_depsgraph(const Scene *scene, const ViewLayer *view_lay
   DepsgraphKey key;
   key.view_layer = view_layer;
   return scene->depsgraph_hash->lookup_default(key, nullptr);
+}
+
+Depsgraph *BKE_scene_ensure_preview_render_graph(Main *bmain, Scene *scene, ViewLayer *view_layer)
+{
+  BLI_assert(BKE_scene_has_view_layer(scene, view_layer));
+  BKE_scene_ensure_depsgraph_hash(scene);
+  return scene->depsgraph_hash->lookup_or_add_cb({view_layer, DAG_EVAL_RENDER}, [&]() {
+    Depsgraph *graph = DEG_graph_new(bmain, scene, view_layer, DAG_EVAL_RENDER);
+    DEG_debug_name_set(graph, "Animation Mesh Preview");
+    return graph;
+  });
 }
 
 Depsgraph *BKE_scene_ensure_depsgraph(Main *bmain, Scene *scene, ViewLayer *view_layer)

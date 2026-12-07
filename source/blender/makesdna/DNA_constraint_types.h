@@ -278,6 +278,8 @@ enum eCopyTransforms_MixMode : char {
   TRANSLIKE_MIX_BEFORE_FULL = 5,
   /* Multiply the copied transformation on the right, using simple matrix multiplication. */
   TRANSLIKE_MIX_AFTER_FULL = 6,
+  TRANSLIKE_XBONE_FRAME = 7,
+  TRANSLIKE_XBONE_SCALE = 8,
 };
 
 /* bTransformConstraint.to/from */

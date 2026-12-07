@@ -13,6 +13,7 @@
 #include "BKE_camera.h"
 #include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
+#include "BKE_idprop.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_types.hh"
 #include "BKE_paint.hh"
@@ -205,7 +206,13 @@ void SceneState::init(const DRWContext *context,
 
   view_forward = View::default_get().forward();
 
-  bool is_playback = context->is_playback();
+  /* The live pose viewer advances independently of the editor's timeline. It
+   * has no playback timer on the screen for Workbench to discover. Accumulating
+   * TAA history across its moving surfaces wastes redraws and can cause trails. */
+  const bool preview_playback = v3d && (DEG_get_original_id(&scene->id)->tag & ID_TAG_RUNTIME) &&
+                                IDP_GetPropertyFromGroup_null(scene->id.properties,
+                                                             "_xblender_private_preview");
+  bool is_playback = context->is_playback() || preview_playback;
   bool is_navigating = context->is_navigating();
 
   /* Reset complete drawing when navigating or during viewport playback or when

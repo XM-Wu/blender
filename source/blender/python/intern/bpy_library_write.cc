@@ -42,7 +42,7 @@ PyDoc_STRVAR(
     /* Wrap. */
     bpy_lib_write_doc,
     ".. method:: write(filepath, datablocks, *, "
-    "path_remap='NONE', fake_user=False, compress=False)\n"
+    "path_remap='NONE', fake_user=False, compress=False, copy_caches=False)\n"
     "\n"
     "   Write data-blocks into a blend file.\n"
     "\n"
@@ -65,7 +65,10 @@ PyDoc_STRVAR(
     "   :param fake_user: When True, data-blocks will be written with fake-user flag enabled.\n"
     "   :type fake_user: bool\n"
     "   :param compress: When True, write a compressed blend file.\n"
-    "   :type compress: bool\n");
+    "   :type compress: bool\n"
+    "   :param copy_caches: Preserve simulation caches, including baked point-cache data. "
+    "External cache files are not copied.\n"
+    "   :type copy_caches: bool\n");
 static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *kw)
 {
   /* args */
@@ -82,7 +85,7 @@ static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *
   };
   PyC_StringEnum path_remap = {path_remap_items, BLO_WRITE_PATH_REMAP_NONE};
 
-  bool use_fake_user = false, use_compress = false;
+  bool use_fake_user = false, use_compress = false, copy_caches = false;
 
   static const char *_keywords[] = {
       "filepath",
@@ -90,6 +93,7 @@ static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *
       "path_remap",
       "fake_user",
       "compress",
+      "copy_caches",
       nullptr,
   };
   static _PyArg_Parser _parser = {
@@ -99,6 +103,7 @@ static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *
       "O&" /* `path_remap` */
       "O&" /* `fake_user` */
       "O&" /* `compress` */
+      "O&" /* `copy_caches` */
       ":write",
       _keywords,
       nullptr,
@@ -115,7 +120,9 @@ static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *
                                         PyC_ParseBool,
                                         &use_fake_user,
                                         PyC_ParseBool,
-                                        &use_compress))
+                                        &use_compress,
+                                        PyC_ParseBool,
+                                        &copy_caches))
   {
     return nullptr;
   }
@@ -143,10 +150,10 @@ static PyObject *bpy_lib_write(BPy_PropertyRNA *self, PyObject *args, PyObject *
   }
 
   PartialWriteContext partial_write_ctx{*bmain_src};
-  const PartialWriteContext::IDAddOptions add_options{
-      (PartialWriteContext::IDAddOperations::ADD_DEPENDENCIES |
-       PartialWriteContext::IDAddOperations(
-           use_fake_user ? PartialWriteContext::IDAddOperations::SET_FAKE_USER : 0))};
+  using Ops = PartialWriteContext::IDAddOperations;
+  const PartialWriteContext::IDAddOptions add_options{Ops::ADD_DEPENDENCIES |
+                                                      (use_fake_user ? Ops::SET_FAKE_USER : Ops::NOP) |
+                                                      (copy_caches ? Ops::COPY_CACHES : Ops::NOP)};
 
   if (PySet_GET_SIZE(datablocks) > 0) {
     PyObject *it = PyObject_GetIter(datablocks);

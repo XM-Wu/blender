@@ -12,6 +12,7 @@ Constraints are the `uvpack_*` face attributes read by `uv.texel_pack`, written 
 import bpy
 import blf
 import gpu
+import numpy as np
 from bpy.props import (
     BoolProperty,
     EnumProperty,
@@ -58,12 +59,14 @@ def group_entries(context, all_meshes=False, kind='GROUP'):
                       if info[i] == 4.0 and int(info[i+1]) == _KINDS.index(kind)]
         else:
             attribute = mesh.attributes.get(ATTRIBUTES[kind])
-            counts_map = {}
-            if attribute and attribute.domain == 'FACE' and attribute.data_type == 'INT':
-                for item in attribute.data:
-                    if item.value > 0:
-                        counts_map[item.value] = counts_map.get(item.value, 0) + 1
-            counts = counts_map.items()
+            if not attribute or attribute.domain != 'FACE' or attribute.data_type != 'INT':
+                continue
+            # This also runs from a depsgraph callback. Reading one RNA value per
+            # face can stall an unrelated rig drag whenever a mesh is tagged.
+            values = np.empty(len(attribute.data), dtype=np.int32)
+            attribute.data.foreach_get('value', values)
+            indices, totals = np.unique(values[values > 0], return_counts=True)
+            counts = zip(indices.tolist(), totals.tolist())
         for index, count in counts:
             entry = entries.setdefault(index, {'faces': 0, 'selected': False})
             entry['faces'] += count
@@ -93,7 +96,7 @@ _cleaning = False
 @persistent
 def _cleanup_groups(_scene_or_filepath=None, depsgraph=None):
     global _cleaning
-    if _cleaning:
+    if _cleaning or (depsgraph is not None and depsgraph.scene.original.is_runtime_data):
         return
     # Pose evaluation can deform mesh objects without changing the source faces
     # that own UV groups. Collection and scene edits can remove their last user.
@@ -103,7 +106,7 @@ def _cleanup_groups(_scene_or_filepath=None, depsgraph=None):
     _cleaning = True
     try:
         for scene in bpy.data.scenes:
-            if scene.is_editable:
+            if scene.is_editable and not scene.is_runtime_data:
                 cleanup_empty_groups(scene)
     finally:
         _cleaning = False

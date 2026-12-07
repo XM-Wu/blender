@@ -242,7 +242,7 @@ def build(rig, guide, output, skeleton, mechanism, fk):
     for name, (parent, *_) in output.items():
         if parent:
             edit[name].parent = edit[parent]
-    custom_links = []
+    link_points = {}
     for source in guide.data.bones:
         if "biped_locator" in source or source.name not in fk or not source.use_deform or not source.parent:
             continue
@@ -258,34 +258,17 @@ def build(rig, guide, output, skeleton, mechanism, fk):
                     b.parent = edit[parent]
         # Draw the attachment also when the skin skeleton is hidden. Using
         # the solved pivots keeps this line correct for animated translations.
-        offset = edit[source.name].head - edit[parent].head
-        frame = offset.to_track_quat('Y', 'Z').to_matrix().to_4x4()
-        frame.translation = edit[parent].head
-        link = joint("Display.Link." + source.name, frame, mechanism)
-        mechanism.unassign(edit[link])
-        for collection in edit[fk[source.name]].collections:
-            collection.assign(edit[link])
-        edit[link].hide_select = True
-        custom_links.append((link, parent, source.name, fk[source.name], max(offset.length, 1e-6)))
+        ends = []
+        for name in (parent, source.name):
+            if name not in link_points:
+                link_points[name] = len(link_points) + 1
+                edit[name]["_xbone_link_point"] = link_points[name]
+            ends.append(link_points[name])
+        edit[fk[source.name]]["_xbone_link_ends"] = ends
+    if link_points:
+        arm["_xbone_fk_links"] = True
     bpy.ops.object.mode_set(mode='POSE')
     for name, target in followers.items():
         follow = rig.pose.bones[name].constraints.new('COPY_TRANSFORMS')
         follow.target, follow.subtarget = rig, target
         follow.owner_space = follow.target_space = 'POSE'
-    if custom_links:
-        from . import biped_display
-        widget = biped_display.shape(rig.name + ".FK Link", [[(0, 0, 0), (0, 1, 0)]])
-        for name, start, end, control, length in custom_links:
-            link = rig.pose.bones[name]
-            biped_display.configure(link, widget, "link")
-            link.custom_shape_scale_xyz = (1, length, 1)
-            origin = link.constraints.new('COPY_LOCATION')
-            origin.target, origin.subtarget = rig, start
-            aim = link.constraints.new('STRETCH_TO')
-            aim.target, aim.subtarget = rig, end
-            aim.rest_length, aim.volume = length, 'NO_VOLUME'
-            driver = link.driver_add("hide").driver
-            driver.type = 'AVERAGE'
-            var = driver.variables.new()
-            var.targets[0].id = rig
-            var.targets[0].data_path = rig.pose.bones[control].path_from_id("hide")

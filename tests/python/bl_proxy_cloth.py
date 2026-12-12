@@ -235,6 +235,24 @@ for collision in (True, False):
         assert z.max() < -.1, z
 print("PASS: XPBD ground contact and unconstrained fall")
 
+# XPBD time is scene seconds: half a second of free fall drops as far at 24 fps as at 60 fps,
+# close to g t^2 / 2, instead of 6.25 times farther at 60 fps.
+cloth.collision_settings.use_collision = False
+drops = {}
+for fps in (24, 60):
+    scene.render.fps = fps
+    cloth.settings.quality = cloth.settings.quality  # Changing the frame rate keeps stale cache frames.
+    scene.frame_set(1)
+    start = positions(patch)[:, 2].mean()
+    for f in range(2, 2 + fps // 2):
+        scene.frame_set(f)
+    drops[fps] = start - positions(patch)[:, 2].mean()
+assert abs(drops[24] - drops[60]) < .05 * drops[60], drops
+assert .9 < drops[60] < 1.3, drops
+scene.render.fps = 24
+cloth.collision_settings.use_collision = True
+print(f"PASS: XPBD falls {drops[24]:.3f} m at 24 fps and {drops[60]:.3f} m at 60 fps in half a second")
+
 cloth.collision_settings.use_collision = True
 floor.location.z = 0
 floor.keyframe_insert(data_path='location', frame=1)
@@ -508,3 +526,153 @@ with tempfile.TemporaryDirectory() as tmp:
         assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
     assert not cache.is_baked
 print("PASS: independent render-mesh window, surface wire overlay, persistent view navigation, cached playback, timeline seeks and baked reload")
+
+# The cloth handler runs before XBone's. During a timeline preview it poses the dynamic
+# bones for the frame first, so the cloth never steps against the previous frame's pose.
+import sys
+owner = bpy.context.object
+owner.proxy_cloth.simulation_mode = 'TIMELINE'
+assert bpy.ops.object.proxy_cloth_preview() == {'FINISHED'}
+handlers = [h.__module__ for h in bpy.app.handlers.frame_change_post]
+assert handlers.index("xblender_proxy_cloth") < handlers.index("xbone_dynamics"), handlers
+order = []
+with patch_function.object(sys.modules["xbone_dynamics"], "timeline_frame", lambda *_: order.append("xbone")), \
+        patch_function.object(xcloth.ClothPreview, "seek", lambda _self: order.append("cloth")):
+    xcloth.preview_frame(bpy.context.scene)
+assert order == ["xbone", "cloth"], order
+xcloth.stop_preview()
+print("PASS: timeline preview poses XBone dynamics before stepping the cloth")
+
+# A simulation group from the bones a cloth replaces: their share of each vertex's skin weights.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+arm = bpy.data.armatures.new("Body")
+rig = bpy.data.objects.new("Body", arm)
+bpy.context.scene.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+for name, z in (("spine", 0.), ("flap_1", -.2), ("flap_2", -.4)):
+    bone = arm.edit_bones.new(name)
+    bone.head, bone.tail = (0, 0, z), (0, 0, z - .2)
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=3, y_subdivisions=5, size=1.)
+flap = bpy.context.object
+flap.modifiers.new("Body", 'ARMATURE').object = rig
+groups = {n: flap.vertex_groups.new(name=n) for n in ("spine", "flap_1", "flap_2")}
+flap.vertex_groups.new(name="Unrelated").add(range(len(flap.data.vertices)), 1., 'REPLACE')
+expected = []
+for v in flap.data.vertices:
+    share = float(np.clip(.5 - v.co.y, 0., 1.))  # top row on the spine, bottom row on the flap bones
+    groups["spine"].add([v.index], 1. - share, 'REPLACE')
+    groups["flap_1"].add([v.index], .25 * share, 'REPLACE')
+    groups["flap_2"].add([v.index], .75 * share, 'REPLACE')
+    expected.append(share)
+flap.proxy_cloth.enabled = True
+try:
+    bpy.ops.object.proxy_cloth_region_from_bones(prefix="none_")
+    raise AssertionError("A prefix without bones made a region")
+except RuntimeError as exc:
+    assert "No bone" in str(exc)
+assert bpy.ops.object.proxy_cloth_region_from_bones(prefix="flap_") == {'FINISHED'}
+assert flap.proxy_cloth.region == "flap Cloth"
+group = flap.vertex_groups["flap Cloth"]
+got = [next((e.weight for e in v.groups if e.group == group.index), 0.) for v in flap.data.vertices]
+np.testing.assert_allclose(got, expected, atol=1e-3)
+assert bpy.ops.object.build_proxy_cloth() == {'FINISHED'}
+print("PASS: region from bone weights normalizes the replaced bones' share of skin weights")
+
+# A garment that rides on another proxy cloth: the leader publishes its displacement after its
+# late Armature, and the follower's pinned part moves exactly with it before its own simulation.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+arm = bpy.data.armatures.new("Body")
+rig = bpy.data.objects.new("Body", arm)
+scene.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+bone = arm.edit_bones.new("chest")
+bone.head, bone.tail = (0, 0, 0), (0, 0, .2)
+bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def garment(name, size, z, cuts):
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=size, location=(0, 0, z))
+    ob = bpy.context.object
+    ob.name = name
+    bpy.ops.object.transform_apply(location=True)
+    ob.vertex_groups.new(name="chest").add(range(len(ob.data.vertices)), 1., 'REPLACE')
+    ob.modifiers.new("Smooth", 'SUBSURF').levels = 0
+    ob.modifiers.new("Body", 'ARMATURE').object = rig
+    return ob
+
+
+shirt = garment("Shirt", 1., 0., 13)
+scarf = garment("Scarf", .3, .004, 7)
+fabric = shirt.vertex_groups.new(name="Fabric")
+fabric.add([v.index for v in shirt.data.vertices if v.co.y < .45], 1., 'REPLACE')
+swing = scarf.vertex_groups.new(name="Swing")
+swing.add([v.index for v in scarf.data.vertices if v.co.x > .05], 1., 'REPLACE')
+for ob, group in ((shirt, fabric), (scarf, swing)):
+    bpy.context.view_layer.objects.active = ob
+    assert bpy.ops.object.add_proxy_cloth() == {'FINISHED'}
+    ob.proxy_cloth.region = group.name
+scarf.proxy_cloth.follow = shirt
+try:
+    bpy.ops.object.build_proxy_cloth()
+    raise AssertionError("Followed an unbuilt cloth")
+except RuntimeError as exc:
+    assert "Build the proxy cloth to ride on first" in str(exc)
+bpy.context.view_layer.objects.active = shirt
+assert bpy.ops.object.build_proxy_cloth() == {'FINISHED'}
+bpy.context.view_layer.objects.active = scarf
+assert bpy.ops.object.build_proxy_cloth() == {'FINISHED'}
+assert [m.name for m in scarf.modifiers][0] == "Ride On Cloth"
+rest_scarf = positions(scarf)
+pinned = np.array([v.co.x <= .05 for v in scarf.data.vertices])
+scene.frame_set(1)
+for f in range(2, 13):
+    scene.frame_set(f)
+dg = bpy.context.evaluated_depsgraph_get()
+offset = shirt.evaluated_get(dg).data.attributes["proxy_cloth_offset"]
+lead = np.array([a.vector for a in offset.data])
+ids = np.stack([[a.value for a in scarf.data.attributes[k].data] for k in
+                (".proxy_cloth_follow_0", ".proxy_cloth_follow_1", ".proxy_cloth_follow_2")], 1)
+weights = np.array([a.vector for a in scarf.data.attributes[".proxy_cloth_follow_weights"].data])
+expected = rest_scarf + (lead[ids] * weights[:, :, None]).sum(1)
+moved = positions(scarf)
+assert lead[:, 2].min() < -.05, lead[:, 2].min()
+np.testing.assert_allclose(moved[pinned], expected[pinned], atol=2e-4)
+assert (rest_scarf[pinned, 2] - moved[pinned, 2]).max() > .02
+assert np.isfinite(moved).all() and moved[~pinned, 2].mean() < rest_scarf[~pinned, 2].mean() - .02
+scarf.proxy_cloth.follow = None
+assert bpy.ops.object.build_proxy_cloth() == {'FINISHED'}
+assert "Ride On Cloth" not in scarf.modifiers and ".proxy_cloth_follow_0" not in scarf.data.attributes
+print("PASS: a follower cloth rides on its leader's published displacement and unbinds on rebuild")
+
+# A lining that continues past its outer layer and turns away, as at an opening, still pairs.
+# Its continuation reattaches to the kept side with a consistent winding.
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+from collections import Counter
+from _xblender_cloth_layers import cloth_binding
+size, count, thick = 9, 81, .0008
+front, faces = sheet_grid(size, thick / 2, 0)
+back, second = sheet_grid(size, -thick / 2, count, True)
+turn = [(x, -.012, -.014) for x, _, _ in back[:size]]  # one row beyond the lining's y = 0 edge
+start = 2 * count
+for i in range(size - 1):
+    a, b = count + i, count + i + 1
+    second.append((b, start + i + 1, start + i))
+    second.append((a, b, start + i))
+verts = front + back + turn
+lined = cloth_object(verts, faces + second)
+weights = np.ones(len(verts))
+region, partners, _, ids, bary, thickness, sheets = cloth_binding(
+    lined, weights, None, np.array(verts), 'ORIGINAL', True, 0.)
+assert sheets == 1, "The lining's continuation blocked the pairing"
+assert len(region.ids) == count + size
+edges = Counter(tuple(sorted((a, b))) for f in region.faces for a, b in zip(f, np.roll(f, -1)))
+assert max(edges.values()) == 2
+directed = Counter((a, b) for f in region.faces for a, b in zip(f, np.roll(f, -1)))
+assert max(directed.values()) == 1, "Reattached faces wind against the kept side"
+np.testing.assert_allclose(bary.sum(axis=1), 1., atol=1e-6)
+print("PASS: a lining that turns away past its outer layer pairs and reattaches its continuation")

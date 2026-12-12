@@ -123,12 +123,6 @@ def fold_sheets(points, faces, radius):
         if (any(hit[2] is None or hit[3] > radius + epsilon for hit in nearest) or
                 any(back_tree.find_nearest(points[v])[3] > radius + epsilon for v in front)):
             continue
-        # Remove a Solidify-style rim only when both ends belong to this pair.
-        # Reject partial contact with a longer, independent fold.
-        exclusive = np.setdiff1d(back, front)
-        touched = np.isin(faces, exclusive).any(axis=1)
-        if np.any(touched & ~np.isin(faces, vertices).all(axis=1)):
-            continue
         front_kd = nearest_vertices(points, front)
         back_kd = nearest_vertices(points, back)
         direct = {}
@@ -136,8 +130,37 @@ def fold_sheets(points, faces, radius):
             _, u, d = front_kd.find(points[v])
             if d <= radius + epsilon and back_kd.find(points[u])[1] == v:
                 direct[int(v)] = u
+        # Remove a Solidify-style rim only when both ends belong to this pair.
+        exclusive = np.setdiff1d(back, front)
+        touched = np.isin(faces, exclusive).any(axis=1)
+        external = touched & ~np.isin(faces, vertices).all(axis=1)
+        if np.any(external):
+            # The removed side continues past the pair, as a lining turns away at an opening.
+            # Reattach that continuation to the kept side at the matching vertices. Without a
+            # partner for every shared vertex, the contact is part of a longer independent fold.
+            shared = np.unique(faces[external][np.isin(faces[external], exclusive)])
+            if not all(int(v) in direct for v in shared):
+                continue
+            moved = faces[external].copy()
+            for v in shared:
+                moved[moved == v] = direct[int(v)]
+            if any(len(set(f.tolist())) < 3 for f in moved):
+                continue
+            # The continuation winds like the lining, against the kept side. Flip it as a whole
+            # when any face runs along a kept edge in the same direction.
+            directed = {(int(a), int(b)) for f in front_faces for a, b in zip(f, np.roll(f, -1))}
+            if any((int(a), int(b)) in directed for f in moved for a, b in zip(f, np.roll(f, -1))):
+                moved = moved[:, ::-1].copy()
+            trial = faces.copy()
+            trial[external] = moved
+            survivors = keep & ~(touched & ~external)
+            survivors[sides[1]] = False
+            if max(Counter(tuple(sorted(e)) for f in trial[survivors]
+                           for e in zip(f, np.roll(f, -1))).values()) > 2:
+                continue
+            faces = trial
         # Shared boundary vertices stay on the surviving sheet.
-        keep[touched] = False
+        keep[touched & ~external] = False
         keep[sides[1]] = False
         claimed[vertices] = True
         sheets.append(Sheet(front, back, direct, np.array([hit[0][:] for hit in nearest]),

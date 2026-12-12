@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run Blender Cloth on a reduced skinned surface and transfer displacements to its display mesh."""
+import sys
 import uuid
 
 import bpy
@@ -19,6 +20,10 @@ SOURCE = ".proxy_cloth_source"
 PARTNER = ".proxy_cloth_partner"
 BARY = ".proxy_cloth_weights"
 IDS = [".proxy_cloth_index_" + str(i) for i in range(3)]
+# Public: what this cloth adds to its skinned surface, for garments that ride on it.
+OFFSET = "proxy_cloth_offset"
+FOLLOW_IDS = [".proxy_cloth_follow_" + str(i) for i in range(3)]
+FOLLOW_WEIGHTS = ".proxy_cloth_follow_weights"
 _preview = None
 _wire_handler = None
 
@@ -213,6 +218,11 @@ class ProxyClothSettings(bpy.types.PropertyGroup):
                                     min=0., max=1., update=sync_proxy)
     merge_layers: BoolProperty(name="Merge Cloth Layers", default=True, options=set(),
                                description="Simulate matching front and back surfaces of this mesh as one sheet")
+    follow: PointerProperty(name="Ride On", type=bpy.types.Object,
+                            poll=lambda self, obj: obj.type == 'MESH' and obj != self.id_data,
+                            description="Move with this proxy cloth before simulating, like a scarf lying on a shirt. "
+                                        "Its displacement at the nearest surface carries this mesh, pinned parts "
+                                        "included, so the two do not clip. Rebuild to apply")
     layer_distance: FloatProperty(name="Max Layer Gap", subtype='DISTANCE', min=0., precision=4,
                                   description="Maximum separation of paired surfaces; zero chooses it from the region size and edge length",
                                   options=set())
@@ -224,7 +234,7 @@ def owned_mods(obj):
 
 def transfer_mods(obj):
     return [m for m in obj.modifiers if m.type == 'NODES' and m.node_group and
-            m.node_group.get(TAG) in {'capture', 'transfer', 'finish'}]
+            m.node_group.get(TAG) in {'capture', 'transfer', 'finish', 'follow'}]
 
 
 def transfer_graph(tree, role, rest, delta):
@@ -260,11 +270,85 @@ def transfer_graph(tree, role, rest, delta):
         move = node('GeometryNodeSetPosition', 660)
         link(geometry, move.inputs['Geometry'])
         link(value, move.inputs['Position' if role == 'transfer' else 'Offset'])
+        if role == 'finish':
+            public = node('GeometryNodeStoreNamedAttribute', 770, 120)
+            public.data_type = 'FLOAT_VECTOR'
+            public.inputs['Name'].default_value = OFFSET
+            link(move.outputs[0], public.inputs['Geometry'])
+            link(value, public.inputs['Value'])
+            move = public
         clean = node('GeometryNodeRemoveAttribute', 880)
         clean.inputs['Name'].default_value = rest if role == 'transfer' else delta
         link(move.outputs[0], clean.inputs[0])
         geometry = clean.outputs[0]
     link(geometry, node('NodeGroupOutput', 1100).inputs[0])
+
+
+def follow_graph(tree, leader):
+    """Offset each vertex by the leader's published cloth displacement at its bound vertices."""
+    for io in ('INPUT', 'OUTPUT'):
+        tree.interface.new_socket(name="Geometry", in_out=io, socket_type='NodeSocketGeometry')
+    def node(kind, x, y=0):
+        n = tree.nodes.new(kind)
+        n.location = (x, y)
+        return n
+    link = tree.links.new
+    info = node('GeometryNodeObjectInfo', 0, 300)
+    info.inputs['Object'].default_value = leader
+    offset = node('GeometryNodeInputNamedAttribute', 0, 100)
+    offset.data_type = 'FLOAT_VECTOR'
+    offset.inputs['Name'].default_value = OFFSET
+    weights = node('GeometryNodeInputNamedAttribute', 0, -500)
+    weights.data_type = 'FLOAT_VECTOR'
+    weights.inputs['Name'].default_value = FOLLOW_WEIGHTS
+    split = node('ShaderNodeSeparateXYZ', 200, -500)
+    link(weights.outputs['Attribute'], split.inputs[0])
+    total = None
+    for i, key in enumerate(FOLLOW_IDS):
+        index = node('GeometryNodeInputNamedAttribute', 0, -100 - 120 * i)
+        index.data_type = 'INT'
+        index.inputs['Name'].default_value = key
+        sample = node('GeometryNodeSampleIndex', 400, -150 * i)
+        sample.data_type = 'FLOAT_VECTOR'
+        sample.domain = 'POINT'
+        link(info.outputs['Geometry'], sample.inputs['Geometry'])
+        link(offset.outputs['Attribute'], sample.inputs['Value'])
+        link(index.outputs['Attribute'], sample.inputs['Index'])
+        scale = node('ShaderNodeVectorMath', 600, -150 * i)
+        scale.operation = 'SCALE'
+        link(sample.outputs[0], scale.inputs[0])
+        link(split.outputs[i], scale.inputs['Scale'])
+        if total is None:
+            total = scale.outputs[0]
+        else:
+            add = node('ShaderNodeVectorMath', 800, -150 * i)
+            add.operation = 'ADD'
+            link(total, add.inputs[0])
+            link(scale.outputs[0], add.inputs[1])
+            total = add.outputs[0]
+    move = node('GeometryNodeSetPosition', 1000)
+    link(node('NodeGroupInput', 0, 500).outputs[0], move.inputs['Geometry'])
+    link(total, move.inputs['Offset'])
+    link(move.outputs[0], node('NodeGroupOutput', 1200).inputs[0])
+
+
+def follow_binding(obj, leader):
+    """Three nearest leader vertices per vertex in the rest pose, inverse-distance weighted."""
+    from mathutils import kdtree
+    if leader.matrix_world.to_3x3() != obj.matrix_world.to_3x3():
+        raise ValueError("The cloth to ride on must have the same rotation and scale")
+    tree = kdtree.KDTree(len(leader.data.vertices))
+    for v in leader.data.vertices:
+        tree.insert(leader.matrix_world @ v.co, v.index)
+    tree.balance()
+    ids = np.zeros((len(obj.data.vertices), 3), dtype=np.int32)
+    weights = np.zeros((len(obj.data.vertices), 3), dtype=np.float32)
+    for v in obj.data.vertices:
+        found = tree.find_n(obj.matrix_world @ v.co, 3)
+        inv = np.array([1. / max(d, 1e-5) for _, _, d in found])
+        ids[v.index, :len(found)] = [i for _, i, _ in found]
+        weights[v.index, :len(found)] = inv / inv.sum()
+    return ids, weights
 
 
 def remove_transfers(owner, modifiers):
@@ -413,6 +497,30 @@ def build(context, obj):
                     place_before(mod, stack[after] if after < len(stack) else None)
         elif "late_deforms" in cfg:
             del cfg["late_deforms"]
+        if cfg.follow:
+            if not (cfg.follow.proxy_cloth.enabled and transfer_mods(cfg.follow)):
+                raise ValueError("Build the proxy cloth to ride on first. It needs a deform modifier, "
+                                 "such as its Armature, after the simulation")
+            follow_ids, follow_weights = follow_binding(obj, cfg.follow)
+            for i, key in enumerate(FOLLOW_IDS):
+                if key in obj.data.attributes:
+                    obj.data.attributes.remove(obj.data.attributes[key])
+                set_attr(obj.data, key, 'INT', follow_ids[:, i])
+            if FOLLOW_WEIGHTS in obj.data.attributes:
+                obj.data.attributes.remove(obj.data.attributes[FOLLOW_WEIGHTS])
+            set_attr(obj.data, FOLLOW_WEIGHTS, 'FLOAT_VECTOR', follow_weights)
+            mod = obj.modifiers.new("Ride On Cloth", 'NODES')
+            new_transfers.append(mod)
+            tree = bpy.data.node_groups.new("Ride On Cloth", 'GeometryNodeTree')
+            tree[TAG] = 'follow'
+            mod.node_group = tree
+            follow_graph(tree, cfg.follow)
+            first = next((m for m in new_transfers if m.node_group[TAG] == 'capture'), cloth)
+            place_before(mod, first)
+        else:
+            for key in (*FOLLOW_IDS, FOLLOW_WEIGHTS):
+                if key in obj.data.attributes:
+                    obj.data.attributes.remove(obj.data.attributes[key])
         if not old_solver:
             cloth.settings.solver_method = 'XPBD'
             cloth.point_cache.frame_start = context.scene.frame_start
@@ -492,6 +600,73 @@ class XCLOTH_OT_build(bpy.types.Operator):
         except (ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def bone_region_weights(obj, prefix):
+    """Final skin weights of the bones whose names start with `prefix`, as a share of all bone weights."""
+    rig = obj.find_armature()
+    bones = set(rig.data.bones.keys()) if rig else None
+    picked = np.zeros(len(obj.data.vertices), dtype=np.float32)
+    total = np.zeros_like(picked)
+    found = False
+    for group in obj.vertex_groups:
+        if bones is not None and group.name not in bones:
+            continue
+        values = painted_weights(obj, group.name, "")
+        total += values
+        if group.name.startswith(prefix):
+            picked += values
+            found = True
+    if not found:
+        raise ValueError("No bone with skin weights on this mesh starts with that prefix")
+    return np.where(total > 1e-6, picked / np.maximum(total, 1e-6), 0.)
+
+
+class XCLOTH_OT_region_from_bones(bpy.types.Operator):
+    bl_idname = "object.proxy_cloth_region_from_bones"
+    bl_label = "Region from Bone Weights"
+    bl_description = ("Make the simulation group from the final skin weights of bones that share a name prefix, "
+                      "such as the dynamic bones this cloth replaces. Their full weight simulates freely, "
+                      "partial weight blends into the skinning")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    prefix: StringProperty(name="Bone Name Prefix")
+    extend: BoolProperty(name="Add to Current Region",
+                         description="Keep the current simulation group's weights and add these bones' region, "
+                                     "so separate panels of one mesh simulate together")
+
+    @classmethod
+    def poll(cls, context):
+        return XCLOTH_OT_build.poll(context)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        obj = context.object
+        if not self.prefix:
+            self.report({'ERROR'}, "Enter a bone name prefix")
+            return {'CANCELLED'}
+        try:
+            weights = bone_region_weights(obj, self.prefix)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        name = self.prefix.rstrip("_.- ") + " Cloth"
+        current = obj.proxy_cloth.region
+        if self.extend and current and current in obj.vertex_groups:
+            weights = np.maximum(weights, painted_weights(obj, current, ""))
+            name = "Proxy Cloth Region" if current != "Proxy Cloth Region" else current
+        group = obj.vertex_groups.get(name)
+        if group:
+            group.remove(range(len(obj.data.vertices)))
+        else:
+            group = obj.vertex_groups.new(name=name)
+        for i in np.flatnonzero(weights > .01):
+            group.add([int(i)], float(min(weights[i], 1.)), 'REPLACE')
+        obj.proxy_cloth.region = group.name
+        self.report({'INFO'}, f"{group.name}: {int((weights > .01).sum())} vertices, {int((weights > .99).sum())} free")
         return {'FINISHED'}
 
 
@@ -754,6 +929,12 @@ def preview_frame(scene, graph=None):
     if session and scene == session.scene and not session.seeking:
         if graph and (graph.mode != 'VIEWPORT' or graph.view_layer != session.layer):
             return
+        # This handler is registered before XBone's. Pose its dynamic bones for this frame
+        # first, or the cloth steps against the previous frame's chest. XBone skips the
+        # second call for the same frame.
+        dynamics = sys.modules.get("xbone_dynamics")
+        if dynamics:
+            dynamics.timeline_frame(scene, graph)
         try:
             session.seek()
         except (RuntimeError, ReferenceError):
@@ -920,8 +1101,11 @@ class PHYSICS_PT_xcloth(bpy.types.Panel):
         header.label(text="Proxy Setup")
         if setup:
             setup = indented(setup)
-            setup.prop_search(cfg, 'region', obj, 'vertex_groups')
+            row = setup.row(align=True)
+            row.prop_search(cfg, 'region', obj, 'vertex_groups')
+            row.operator("object.proxy_cloth_region_from_bones", text="", icon='BONE_DATA')
             setup.prop_search(cfg, 'pins', obj, 'vertex_groups')
+            setup.prop(cfg, 'follow')
             setup.prop(cfg, 'detail')
             setup.prop(cfg, 'merge_layers')
             if cfg.merge_layers:
@@ -1023,7 +1207,8 @@ class PHYSICS_PT_xcloth(bpy.types.Panel):
                     bake.operator("object.proxy_cloth_bake", icon='REC')
 
 
-classes = (ProxyClothSettings, XCLOTH_OT_add, XCLOTH_OT_build, XCLOTH_OT_remove, XCLOTH_OT_add_capsule,
+classes = (ProxyClothSettings, XCLOTH_OT_add, XCLOTH_OT_build, XCLOTH_OT_region_from_bones, XCLOTH_OT_remove,
+           XCLOTH_OT_add_capsule,
            XCLOTH_OT_capsule_list_edit, XCLOTH_UL_capsules, XCLOTH_OT_fit_capsule,
            XCLOTH_OT_play, XCLOTH_OT_preview, XCLOTH_OT_preview_window, XCLOTH_OT_bake,
            PHYSICS_PT_xcloth, PHYSICS_PT_xcloth_capsule)

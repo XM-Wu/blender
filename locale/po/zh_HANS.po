@@ -171118,3 +171118,40 @@ msgstr "允许配对的最大层间距，设为零时按区域尺寸和边长自
 
 msgid "Keep all simulation surface vertices"
 msgstr "保留模拟面上的全部顶点"
+
+msgctxt "Operator"
+msgid "Region from Bone Weights"
+msgstr "从骨骼权重生成区域"
+
+msgid "Region from Bone Weights"
+msgstr "从骨骼权重生成区域"
+
+msgid "Bone Name Prefix"
+msgstr "骨骼名称前缀"
+
+msgid "Enter a bone name prefix"
+msgstr "请输入骨骼名称前缀"
+
+msgid "No bone with skin weights on this mesh starts with that prefix"
+msgstr "此网格上没有以该前缀开头且带蒙皮权重的骨骼"
+
+msgid "Make the simulation group from the final skin weights of bones that share a name prefix, such as the dynamic bones this cloth replaces. Their full weight simulates freely, partial weight blends into the skinning"
+msgstr "用名称前缀相同的骨骼（例如这块布料要替代的动骨）的最终蒙皮权重生成模拟组。权重为 1 的部分自由模拟，部分权重与蒙皮过渡"
+
+msgid "Add to Current Region"
+msgstr "加入当前区域"
+
+msgid "Keep the current simulation group's weights and add these bones' region, so separate panels of one mesh simulate together"
+msgstr "保留当前模拟组的权重并加入这些骨骼的区域，使同一网格上分开的布片一起模拟"
+
+msgid "Ride On"
+msgstr "依附布料"
+
+msgid "Move with this proxy cloth before simulating, like a scarf lying on a shirt. Its displacement at the nearest surface carries this mesh, pinned parts included, so the two do not clip. Rebuild to apply"
+msgstr "模拟前先随这块代理布料移动，例如搭在衬衫上的围巾。它在最近表面处的位移带动本网格（包括固定部分），两者不会互相穿插。重建后生效"
+
+msgid "Build the proxy cloth to ride on first. It needs a deform modifier, such as its Armature, after the simulation"
+msgstr "请先生成要依附的代理布料。它的模拟之后需要有形变修改器，例如骨架"
+
+msgid "The cloth to ride on must have the same rotation and scale"
+msgstr "要依附的布料必须具有相同的旋转和缩放"

@@ -1346,7 +1346,13 @@ static int cloth_solve_xpbd(Depsgraph *depsgraph,
   const ClothSimSettings &p = *clmd->sim_parms;
   const int count = cloth.mvert_num;
   const int steps = std::max(1, int(p.stepsPerFrame));
-  const float dt = p.timescale / steps;
+  Scene *scene = DEG_get_evaluated_scene(depsgraph);
+  /* The point cache advances in frames. Blender's cloth gravity of 0.001 g per squared time
+   * unit makes that unit sqrt(0.001) s, so measure it in scene seconds: a setup then moves the
+   * same at 24, 30 or 60 fps instead of falling and springing 3.6 times faster at 60 fps. */
+  const float fps = scene->r.frs_sec_base > 0.0f ? scene->r.frs_sec / scene->r.frs_sec_base : 0.0f;
+  const float time_unit = fps > 0.0f ? 1.0f / (fps * sqrtf(0.001f)) : 1.0f;
+  const float dt = p.timescale * time_unit / steps;
   if (dt <= 1.e-9f) {
     return 1;
   }
@@ -1426,7 +1432,6 @@ static int cloth_solve_xpbd(Depsgraph *depsgraph,
     }
   }
 
-  Scene *scene = DEG_get_evaluated_scene(depsgraph);
   const float3 gravity = (scene->physics_settings.flag & PHYS_GLOBAL_GRAVITY) ?
                              float3(scene->physics_settings.gravity) *
                                  (.001f * p.effector_weights->global_gravity) :

@@ -14,7 +14,6 @@ from . import biped_display
 # displacement of the lower segment relative to the upper segment.
 BASE_TRAVEL = 0.035  # fraction of lower segment length at unit gain
 MAX_GAIN = 4
-PROFILE = "smoothstep(-0.5,0.906307787,-c)"  # cosine of flexion, 60 to 155 degrees
 BEND_POLE_LIMIT = 8.0
 BEND_BISECTOR_FULL = 15.0
 
@@ -177,7 +176,6 @@ def create_bend_supports(arm, guide):
         length = .12 * ray_length
         u, v = upper.normalized(), lower.normalized()
         spec = limb(comp)
-        prefix = spec.joint + "_outer"
         side = comp[-2].lower()
         outer = u - v
         if u.dot(v) >= math.cos(math.radians(BEND_POLE_LIMIT)):
@@ -193,10 +191,17 @@ def create_bend_supports(arm, guide):
                     outer = along.orthogonal()
         outer.normalize()
         parent = arm.edit_bones[comp + "_0_jnt"]
-        support = support_bone(arm, prefix + "_" + side, pivot, pivot + outer * length, parent, "Skeleton", True)
-        end = support_bone(arm, "MCH." + support.name + ".end", support.tail,
-                           support.tail + outer * length * .15, support, "Skeleton")
-        end.hide_select = True
+        supports = []
+        directions = [("outer", outer, 'TRACK_Y')]
+        if spec == KNEE:
+            directions.append(("inner", -outer, 'TRACK_NEGATIVE_Y'))
+        for label, direction, track_axis in directions:
+            name = f"{spec.joint}_{label}_{side}"
+            support = support_bone(arm, name, pivot, pivot + direction * length, parent, "Skeleton", True)
+            end = support_bone(arm, "MCH." + name + ".end", support.tail,
+                               support.tail + direction * length * .15, support, "Skeleton")
+            end.hide_select = True
+            supports.append((name, track_axis))
 
         def ray(label, point, axis):
             return support_bone(arm, "MCH." + comp + ".bisector" + label,
@@ -213,15 +218,14 @@ def create_bend_supports(arm, guide):
         center = ray("Center", pivot, y_axis)
         target = ray("Aim", pivot + outer * length, y_axis)
         probe = ray("Delta", Vector((0, 0, 0)), y_axis)
-        bindings.append((comp, tip.name, support.name, pivots, rays, center, target, probe, ray_length))
+        bindings.append((comp, tip.name, supports, pivots, rays, center, target, probe, ray_length))
     return bindings
 
 
 def configure_bend_supports(rig, bindings):
     pose = rig.pose.bones
     bind_points = []
-    for comp, tip, name, pivots, rays, center, target, probe, length in bindings:
-        spec = limb(comp)
+    for comp, tip, supports, pivots, rays, center, target, probe, length in bindings:
         for marker, source in pivots:
             copy_pose(pose[marker], rig, source)
             bind_points.append(marker)
@@ -249,13 +253,14 @@ def configure_bend_supports(rig, bindings):
             t = var.targets[0]
             t.id, t.bone_target = rig, probe
             t.transform_space, t.transform_type = 'LOCAL_SPACE', 'LOC_' + axis
-        support = pose[name]
-        copy_pose(support, rig, center, 'COPY_LOCATION')
-        aim = copy_pose(support, rig, target, 'DAMPED_TRACK')
-        aim.track_axis = 'TRACK_Y'
         inputs = {"bend": (delta, "bend_degrees")}
-        drive(aim, "influence", f"smoothstep({BEND_POLE_LIMIT},{BEND_BISECTOR_FULL},bend)", inputs)
-        stretch_driver(support, pose["IK." + tip], spec.joint + "_outer", "bend", 60., 150., inputs)
+        for name, track_axis in supports:
+            support = pose[name]
+            copy_pose(support, rig, center, 'COPY_LOCATION')
+            aim = copy_pose(support, rig, target, 'DAMPED_TRACK')
+            aim.track_axis = track_axis
+            drive(aim, "influence", f"smoothstep({BEND_POLE_LIMIT},{BEND_BISECTOR_FULL},bend)", inputs)
+            stretch_driver(support, pose["IK." + tip], name.rsplit("_", 1)[0], "bend", 60., 150., inputs)
     return bind_points
 
 
@@ -448,7 +453,22 @@ def solve(rig, target, comp, fk, calc, a, b, d, length):
     chord = distance(owner, "ray_chord", up, end)
     cos_fk = calc("fk_" + spec.joint + "_cos", "clamp((u*u+v*v-w*w)/max(1e-12,2*u*v),-1,1)", u=upper, v=lower, w=chord)
     gain = calc("glide_gain", f"clamp(g,0,{MAX_GAIN})", g=(target, glide))
-    fk_weight = calc("glide_fk_weight", "g*" + PROFILE, g=gain, c=cos_fk)
+    peak = calc("glide_peak", f"{BASE_TRAVEL}*b*g", b=b, g=gain)
+    folded = peak
+    profile = "smoothstep(-0.5,0.906307787,-c)"  # Elbow flexion from 60 to 155 degrees.
+    profile_inputs = {}
+    if spec == KNEE:
+        target["knee_glide_start"] = 90.0
+        target.id_properties_ui("knee_glide_start").update(
+            min=0., max=180., default=90., description="Knee flexion in degrees at which sliding begins (0 = straight)")
+        start = (target, "knee_glide_start")
+        profile_inputs["start_cos"] = calc("glide_start_cos", "-cos(radians(min(start,90)))", start=start)
+        profile_inputs["delay"] = calc("glide_delay", "radians(max(0,start-90))", start=start)
+        # Keep a gradual ramp even when the animator delays onset until deep flexion.
+        knee_profile = "smoothstep(start_cos,0.906307787,-cos(max(0,{}-delay)))"
+        profile = knee_profile.format("acos(clamp(c,-1,1))")
+        folded = calc("glide_folded", "p*" + knee_profile.format("pi"), p=peak, **profile_inputs)
+    fk_weight = calc("glide_fk_weight", "g*" + profile, g=gain, c=cos_fk, **profile_inputs)
     drive(pose[slider], "location", f"{rest_length * BASE_TRAVEL:.12g}*w", {"w": fk_weight}, 0)
     copy_pose(pose[pivot], rig, slider, 'COPY_LOCATION')
 
@@ -456,15 +476,14 @@ def solve(rig, target, comp, fk, calc, a, b, d, length):
     # to TA. Thus FA^2=b^2+s^2. Solve HFA, then recover T analytically.
     # The slide depends on the true angle between HF and TA. Fixed-point
     # refinement covers travel up to 14 percent of the lower segment.
-    peak = calc("glide_peak", f"{BASE_TRAVEL}*b*g", b=b, g=gain)
-    reach = calc("triangle_reach", "clamp(d,max(1e-7,sqrt((a-b)*(a-b)+p*p)),a+b)", d=d, a=a, b=b, p=peak)
+    reach = calc("triangle_reach", "clamp(d,max(1e-7,sqrt((a-b)*(a-b)+p*p)),a+b)", d=d, a=a, b=b, p=folded)
     s = calc("glide_seed", "0.0")
     for i in range(7):
         effective = calc(f"glide_length_{i}", "sqrt(b*b+s*s)", b=b, s=s)
         projected = calc(f"glide_cos_{i}", "clamp((d*d-a*a-e*e)/max(1e-12,2*a*e),-1,1)",
                          d=reach, a=a, e=effective)
         cosine = calc(f"bend_cos_{i}", "(q*b-sqrt(max(0,1-q*q))*s)/max(1e-9,e)", q=projected, b=b, s=s, e=effective)
-        s = calc(f"glide_{i}", "p*" + PROFILE, p=peak, c=cosine)
+        s = calc(f"glide_{i}", "p*" + profile, p=peak, c=cosine, **profile_inputs)
     # The secondary axial rotation uses this same solved fraction. It acts
     # about the lower segment axis so the effector position and orientation stay pinned.
     ik_weight = calc("glide_ik_weight", f"s/max(1e-9,b*{BASE_TRAVEL})", s=s, b=b)

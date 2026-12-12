@@ -40,8 +40,12 @@ def check_leg(rig, comp):
 
     ui = ctl.id_properties_ui(strength).as_dict()
     assert ui["default"] == 1 and ui["max"] == 4
-    for angle, gain in ((30, 1), (90, 1), (150, 1), (160, 1), (160, 2), (105, 4), (160, 4)):
+    assert ctl["knee_glide_start"] == ctl.id_properties_ui("knee_glide_start").as_dict()["default"] == 90.
+    for angle, gain, start in ((30, 1, 90), (90, 1, 90), (90, 1, 60), (90, 1, 0),
+                               (105, 4, 110), (140, 4, 110), (160, 4, 180), (165, 1, 150),
+                               (150, 1, 90), (160, 2, 90), (105, 4, 90), (160, 4, 90)):
         ctl[strength] = gain
+        ctl["knee_glide_start"] = float(start)
         frame = Matrix.Rotation(math.radians(angle) - u.angle(v), 4, axis) @ rest
         frame.translation = rest.translation
         fk.matrix = frame
@@ -54,12 +58,12 @@ def check_leg(rig, comp):
         assert abs((t - end).length - b) < 0.00015 and abs((f - p[comp].head).length - a) < 0.00015
         assert abs(math.degrees((f - p[comp].head).angle(end - t)) - angle) < .03
         glide = (t - f).length
-        if angle == 160:
+        if angle >= max(155, start + 65):
             assert abs(glide - .035*b*gain) < .00015
         if gain > 1:
             coupling = p["MCH.Reach." + comp]["knee_coupling"]
             assert abs(coupling - glide/(.035*b*gain)) < .001
-        if angle <= 60:
+        if angle <= start:
             assert glide < 0.00015
         else:
             assert glide > .001 and abs((t - f).dot((end - t).normalized())) < 0.00015
@@ -281,7 +285,7 @@ skin = {b["xbiped_legacy_name"]: b.parent["xbiped_legacy_name"] if b.parent else
 assert skin == {name: entry[0] for name, entry in reference.items()}
 assert {b.name for b in rig.data.bones if b.use_deform and "xbiped_legacy_name" not in b} == {
     f"{support}_{side}" for side in "lr"
-    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "elbow_outer",
+    for support in ("hip_outward", "hip_downward", "hip_backward", "hip_reverse", "knee_outer", "knee_inner", "elbow_outer",
                     "hip_outward_tip", "hip_downward_tip", "hip_backward_tip", "hip_reverse_tip")}
 for comp in ("leg_L0", "leg_R0"):
     check_leg(rig, comp)
@@ -292,6 +296,8 @@ for comp in ("arm_L0", "arm_R0"):
 assert not any(not f.driver.is_valid for f in rig.animation_data.drivers)
 rig_name = rig.name
 rig.pose.bones["IK.leg_R0_ankle"]["knee_glide"] = 2.5
+rig.pose.bones["IK.leg_R0_ankle"]["knee_glide_start"] = 75.
+rig.pose.bones["IK.leg_R0_ankle"]["knee_inner_max_scale"] = 1.75
 rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_max_scale"] = 1.75
 rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_start"] = 75.
 rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_full"] = 150.
@@ -320,6 +326,9 @@ with tempfile.TemporaryDirectory() as directory:
     assert rig["rigging_guide"]["xbiped"]
     assert "knee_glide" in rig.pose.bones["IK.leg_R0_ankle"]
     assert rig.pose.bones["IK.leg_R0_ankle"]["knee_glide"] == 2.5
+    assert rig.pose.bones["IK.leg_R0_ankle"]["knee_glide_start"] == 75.
+    assert rig.pose.bones["IK.leg_L0_ankle"]["knee_glide_start"] == 90.
+    assert rig.pose.bones["IK.leg_R0_ankle"]["knee_inner_max_scale"] == 1.75
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_max_scale"] == 1.75
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_start"] == 75.
     assert rig.pose.bones["IK.leg_R0_ankle"]["hip_outward_full"] == 150.
@@ -562,11 +571,20 @@ def check_bisector(rig, comp, kind, tip_name, pivot):
     axis = u.cross(v).normalized()
     rest = fk.matrix.copy()
     skin = bpy.data.meshes.new("Bisector skin")
-    skin.from_pydata([support.bone.tail_local], [], [])
+    supports = [(output, support)]
+    if kind == "knee":
+        inner_output = p["knee_inner_" + comp[-2].lower()]
+        inner = p[inner_output.bone["xbiped_skin_input"]]
+        supports.append((inner_output, inner))
+        assert inner_output.parent == output.parent
+        close(inner.bone.tail_local - inner.bone.head_local, support.bone.head_local - support.bone.tail_local,
+              "opposing knee supports at rest")
+    skin.from_pydata([bone.bone.tail_local for _, bone in supports], [], [])
     obj = bpy.data.objects.new(skin.name, skin)
     bpy.context.collection.objects.link(obj)
     obj.matrix_world = rig.matrix_world
-    obj.vertex_groups.new(name=output.name).add([0], 1, 'REPLACE')
+    for i, (public, _) in enumerate(supports):
+        obj.vertex_groups.new(name=public.name).add([i], 1, 'REPLACE')
     obj.modifiers.new("Bind", 'ARMATURE').object = rig
 
     def verify(angle, length_ratio):
@@ -580,8 +598,14 @@ def check_bisector(rig, comp, kind, tip_name, pivot):
         close(support.head, (proximal.head + mid.head) * .5, "bend center", .0003)
         if angle >= 15:
             assert (support.tail - support.head).normalized().dot((a - b).normalized()) > .999
-        close(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices[0].co,
-              support.tail, "weighted outer bend", .0003)
+        if kind == "knee":
+            close(inner.head, support.head, "shared knee pivot")
+            close((inner.tail - inner.head).normalized(), (support.head - support.tail).normalized(),
+                  "opposing knee supports", .0003)
+            assert abs(inner.scale.y - (1 + (length_ratio - 1) * .5)) < .002
+        vertices = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        for i, (public, bone) in enumerate(supports):
+            close(vertices[i].co, bone.tail, ("weighted bend support", public.name), .0003)
 
     for angle, ratio in ((0, 1), (4, 1), (8, 1), (11.5, 1), (15, 1), (60, 1), (105, 1.5), (150, 2), (30, 1)):
         frame = Matrix.Rotation(math.radians(angle) - u.angle(v), 4, axis) @ rest

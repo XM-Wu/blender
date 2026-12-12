@@ -56,7 +56,10 @@ Use **Left to Right** or **Right to Left** in the Guide panel to mirror guide po
 Choose **XBiped Template → Build Rig** for the Biped controls and skin skeleton with sliding knees.
 Each leg has a **Knee Glide** slider in the Rigging editor's Pose Controls panel. At zero the two knee pivots coincide.
 The tibial pivot moves anteriorly relative to the femoral end in the bend plane.
-Travel increases smoothly from 60° to 155° of flexion. Knee Glide defaults to 1
+Set **Knee Glide Start (°)** independently for each leg. With the default of 90°,
+travel starts above a right-angle bend and reaches full strength at 155° (0° is straight).
+Earlier starts still reach full strength at 155°. Later starts shift the 65° ramp along with
+the onset, so settings above 115° give partial travel even at full flexion. Knee Glide defaults to 1
 (3.5% of shin length at peak flexion). Values up to 4 amplify travel proportionally
 (7% at 2 and 14% at 4); above 1 only the sliding distance is amplified.
 **Tibial Rotation (°)** adds inward rotation to the shin skin joints along their longitudinal
@@ -76,7 +79,7 @@ remains available for independent adjustments. Edit the source with **Guide**, t
 the handles to an existing XBiped.
 
 Each XBiped arm has a separate **Elbow Glide** (0–4, default 1), **Forearm Rotation (°)**
-(default 6°) and **Elbow FK** handle. Forearm travel uses the same bend profile and is
+(default 6°) and **Elbow FK** handle. Forearm travel increases from 60° to 155° and is
 scaled to forearm length. Rotate the outer elbow arc around local X in FK, or select
 **Elbow FK** in the Selector. In IK the wrist position, pole and independent wrist rotation
 controls remain available. XBiped arms also start with **Max Stretch = 1**.
@@ -107,7 +110,7 @@ The driver measures the solved thigh direction relative to its rest direction in
 pelvis frame, so FK and IK share the same response. For an existing rig use **Guide →
 Apply Guide and Rebuild**, then assign the new influences in Weight Paint.
 
-### Outer knee and elbow supports
+### Knee and elbow supports
 
 Paint `knee_outer_l/r` over the kneecap and `elbow_outer_l/r` over the elbow point.
 Each joint follows the midpoint between the two solved bend pivots. Its shaft
@@ -116,6 +119,11 @@ rest pose, the support points toward the guide's knee or elbow pole, projected
 perpendicular to the limb. In pose, the support follows its inherited rest direction
 through 8° and blends into the geometric outer bisector from 8° to 15°. Each limb has its own
 stretch settings in **Pose Controls**, defaulting to 60° start, 150° full and 1.5×.
+
+Paint `knee_inner_l/r` behind the knee. It starts at the same pivot as the kneecap
+support and points in the opposite direction throughout flexion. Use **Inner Knee
+Support** to adjust its stretch independently. For an existing XBiped, use **Guide →
+Apply Guide and Rebuild** to add the bones and the glide start control.
 
 ### XBiped deform bone names
 

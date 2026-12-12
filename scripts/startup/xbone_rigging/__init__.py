@@ -729,13 +729,16 @@ class RIGGING_PT_pose(RiggingPanel, Panel):
                     box.prop(control, '["forearm_rotation"]', text="Forearm Rotation (°)")
                 if "knee_glide" in control:
                     box.prop(control, '["knee_glide"]', text="Knee Glide", slider=True)
+                    if "knee_glide_start" in control:
+                        box.prop(control, '["knee_glide_start"]', text="Knee Glide Start (°)")
                     box.prop(control, '["knee_internal_rotation"]', text="Tibial Rotation (°)")
                 if "hip_support_x_only" in control:
                     box.prop(control, '["hip_support_x_only"]', text="Hip Supports: Local X Only")
                 for prefix, title in (("hip_outward", "Outward Hip Support"),
                                       ("hip_downward", "Downward Hip Support"),
                                       ("hip_backward", "Hip Support (+Y)"), ("hip_reverse", "Reverse Thigh Support"),
-                                      ("knee_outer", "Outer Knee Support"), ("elbow_outer", "Outer Elbow Support")):
+                                      ("knee_outer", "Outer Knee Support"), ("knee_inner", "Inner Knee Support"),
+                                      ("elbow_outer", "Outer Elbow Support")):
                     if prefix + "_start" not in control:
                         continue
                     settings = box.box()

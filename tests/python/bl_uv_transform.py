@@ -341,3 +341,60 @@ def test_mixed_shaft():
 
 test_mixed_shaft()
 print('PASS: mixed quad/pentagon shaft retains straight quad rows, columns and triangle winding')
+
+def test_hidden_faces_keep_uvs():
+    """Rect must not move UVs of hidden faces welded to the visible region."""
+    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=2)
+    grid = bpy.context.object
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(grid.data)
+    layer = bm.loops.layers.uv.active
+    # A rotated, sheared layout, so that Rect must move every visible UV.
+    c, s = math.cos(.4), math.sin(.4)
+    for face in bm.faces:
+        for loop in face.loops:
+            x, y = loop.vert.co.x * 1.7 + .3 * loop.vert.co.y, loop.vert.co.y
+            loop[layer].uv = (c * x - s * y, s * x + c * y)
+    left = min(v.co.x for v in bm.verts)
+    hidden = {f.index for f in bm.faces if any(abs(v.co.x - left) < 1e-6 for v in f.verts)}
+    assert len(hidden) == 2
+    for face in bm.faces:
+        face.select_set(face.index not in hidden)
+    for face in bm.faces:
+        if face.index in hidden:
+            face.hide_set(True)
+    bmesh.update_edit_mesh(grid.data)
+
+    def uvs():
+        mesh = bmesh.from_edit_mesh(grid.data)
+        uv = mesh.loops.layers.uv.active
+        mesh.faces.ensure_lookup_table()
+        return {f.index: [l[uv].uv.copy() for l in f.loops] for f in mesh.faces}
+
+    before = uvs()
+    # Read the result inside the override: leaving the UV Editing screen
+    # restores the Layout workspace's object mode.
+    with bpy.context.temp_override(screen=screen, area=area, region=region):
+        settings = bpy.context.scene.tool_settings
+        settings.use_uv_select_sync = True
+        bpy.ops.uv_tools.select_mode(type='FACE')
+        assert bpy.ops.uv_tools.transform(mode='RECT_H') == {'FINISHED'}
+        after = uvs()
+    for index in hidden:
+        assert after[index] == before[index], index
+    moved = [(a - b).length for i in after if i not in hidden for a, b in zip(after[i], before[i])]
+    assert max(moved) > 1e-3
+    for index, points in after.items():
+        if index in hidden:
+            continue
+        for a, b in zip(points, points[1:] + points[:1]):
+            d = a - b
+            assert min(abs(d.x), abs(d.y)) < 1e-5, d
+    if grid.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+test_hidden_faces_keep_uvs()
+print('PASS: Rect leaves hidden welded faces untouched')

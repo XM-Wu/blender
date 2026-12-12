@@ -38,9 +38,14 @@ def check():
                     assert json.loads(profile['profile_json']) == exported
                     assert bpy.ops.xbone_live_link.push_profile() == {'FINISHED'}
                     assert json.loads(stream.readline())['seq'] == profile['seq'] + 1
+                    # A malformed message must end the session, not leave it reported as connected.
+                    peer.sendall(b'not json\n')
+                    assert live_link._tick() is None
+                    assert live_link._session is None
                     print('Live Link passed:', rig.name, len(skeleton['names']), 'bones')
         finally:
-            assert bpy.ops.xbone_live_link.disconnect() == {'FINISHED'}
+            if live_link._session is not None:
+                assert bpy.ops.xbone_live_link.disconnect() == {'FINISHED'}
             assert not bpy.app.timers.is_registered(live_link._tick)
 
 

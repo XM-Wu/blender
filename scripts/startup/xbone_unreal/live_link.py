@@ -267,8 +267,15 @@ def _tick():
             session.send_pose(rig, context.evaluated_depsgraph_get())
         _redraw()
         return 1. / max(settings.rate, 1)
-    except (OSError, ConnectionError) as exc:
+    except OSError as exc:
         _disconnect(str(exc))
+        return None
+    except Exception as exc:
+        # Blender drops a timer that raises. End the session too, so the panel
+        # does not report a connection that no longer streams.
+        import traceback
+        traceback.print_exc()
+        _disconnect(f"Live link stopped: {exc}")
         return None
 
 

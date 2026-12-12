@@ -110,6 +110,14 @@ def run():
         select(obj, [right, left])
         done(bpy.ops.pose.toolkit_reference_times())
         assert [k.co.x for k in mirror.keyframe_points] == [1.5, 5.5]
+        # The copied bone is still selected: Paste Mirrored goes to its opposite.
+        select(obj, [left])
+        source = bag.fcurves.find(left.path_from_id('location'), index=0)
+        source_keys = [tuple(k.co) for k in source.keyframe_points]
+        scene.frame_set(20)
+        done(bpy.ops.pose.toolkit_clip(mode='MIRROR'))
+        assert [tuple(k.co) for k in source.keyframe_points] == source_keys
+        assert [k.co.x for k in mirror.keyframe_points] == [1.5, 5.5, 20, 24]
         done(bpy.ops.object.mode_set(mode='OBJECT'))
         obj = rig("Destination Character")
         dst = obj.pose.bones[0]

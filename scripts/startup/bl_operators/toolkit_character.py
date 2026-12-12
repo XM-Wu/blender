@@ -283,7 +283,9 @@ def mirrored_clip(obj, source, channels, selected, missing):
         same = obj.pose.bones.get(name)
         dst = counterpart(obj, same) if same else None
         dst = dst or obj.pose.bones.get(other)
-        if len(source) == 1 and len(selected) == 1:
+        # One selected bone retargets a single-bone clip, unless it is the copied
+        # bone itself (still selected after Copy Clip): that pastes to its opposite.
+        if len(source) == 1 and len(selected) == 1 and selected[0].name != name:
             dst = selected[0]
         if not dst:
             missing.append(name)

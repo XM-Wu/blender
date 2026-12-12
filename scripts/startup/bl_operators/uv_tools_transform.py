@@ -732,8 +732,10 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                                     mode = 'STRAIGHT' + mode[-2:]
                         if mode.startswith('RECT'):
                             regions = (faces,) if corners is not None else connected_face_regions(selected_faces, ids)
+                            # Weld only to faces shown in the UV editor. Hidden faces, and
+                            # faces outside the mesh selection without sync, keep their UVs.
                             plans.extend(welded_rectangle_plan(
-                                island, regions, layer, triangles_by_face, corners, mode == 'RECT_V'))
+                                faces, regions, layer, triangles_by_face, corners, mode == 'RECT_V'))
                             continue
                     if mode.startswith('STRAIGHT'):
                         graph = defaultdict(set)

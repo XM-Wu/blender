@@ -208,3 +208,136 @@ except ValueError as error:
     assert 'boundary' in str(error)
 else:
     raise AssertionError('Rect accepted a patch with a hole')
+
+# A tapered shaft shares its ankle row with the unselected foot. Include
+# both copies of each ankle UV in the checks so a split cannot pass.
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.select_all(action='DESELECT')
+boot_mesh = bpy.data.meshes.new('Partial Rect')
+boot_uv = [(col * (1 + .2 * row) + .12 * row, row * 1.8 + .08 * col)
+           for row in range(5) for col in range(4)]
+quads = [(i, i + 1, i + 5, i + 4) for i in range(16) if i % 4 != 3]
+boot_mesh.from_pydata([(*uv, 0) for uv in boot_uv], [], quads)
+boot = bpy.data.objects.new('Partial Rect', boot_mesh)
+bpy.context.collection.objects.link(boot)
+boot.select_set(True)
+bpy.context.view_layer.objects.active = boot
+bpy.ops.object.mode_set(mode='EDIT')
+bm = bmesh.from_edit_mesh(boot_mesh)
+layer = bm.loops.layers.uv.verify()
+shaft = [face for face in bm.faces if all(v.index >= 4 for v in face.verts)]
+foot = [face for face in bm.faces if face not in shaft]
+with bpy.context.temp_override(screen=screen, area=area, region=region):
+    for sync, select_mode, direction in ((True, 'FACE', 'V'), (False, 'FACE', 'H'),
+                                         (False, 'VERTEX', 'V'), (False, 'EDGE', 'V')):
+        settings.use_uv_select_sync = sync
+        bpy.ops.uv_tools.select_mode(type=select_mode)
+        bpy.ops.mesh.select_all(action='DESELECT' if sync else 'SELECT')
+        for face in bm.faces:
+            selected = face in shaft
+            if sync:
+                face.select_set(selected)
+            else:
+                face.uv_select = selected
+            for loop in face.loops:
+                loop[layer].uv = boot_uv[loop.vert.index]
+                if not sync:
+                    loop.uv_select_vert = selected
+                    loop.uv_select_edge = selected
+                loop[layer].pin_uv = face in foot
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(boot_mesh)
+        before = [tuple(l[layer].uv) for f in bm.faces for l in f.loops]
+        assert bpy.ops.uv_tools.transform(mode='RECT_' + direction) == {'CANCELLED'}
+        assert before == [tuple(l[layer].uv) for f in bm.faces for l in f.loops]
+        for f in foot:
+            for l in f.loops:
+                l[layer].pin_uv = False
+        assert bpy.ops.uv_tools.transform(mode='RECT_' + direction) == {'FINISHED'}, (sync, select_mode)
+        points = {l.vert.index: l[layer].uv.copy() for f in shaft for l in f.loops}
+        assert all(l[layer].uv == points[l.vert.index] for f in foot for l in f.loops if l.vert.index in points)
+        for a, b, c in bm.calc_loop_triangles():
+            assert (b[layer].uv - a[layer].uv).cross(c[layer].uv - a[layer].uv) > 0
+        for f in shaft:
+            for l in f.loops:
+                a, b = l.vert.index, l.link_loop_next.vert.index
+                delta = l[layer].uv - points[b]
+                assert l[layer].uv == points[a]
+                assert delta.length > .01 and min(abs(delta.x), abs(delta.y)) < 1e-5
+        axis = 1 if direction == 'V' else 0
+        assert abs(points[16][axis] - points[4][axis]) > abs(points[7][1 - axis] - points[4][1 - axis])
+        if direction == 'V':
+            assert points[16].y > points[4].y and points[7].x > points[4].x
+    # An ankle edge split before the operation stays split.
+    bpy.ops.uv_tools.select_mode(type='FACE')
+    for f in bm.faces:
+        f.uv_select = f in shaft
+        for l in f.loops:
+            l[layer].uv = Vector(boot_uv[l.vert.index]) + Vector((10 if f in foot else 0, 0))
+    foot_before = [tuple(l[layer].uv) for f in foot for l in f.loops]
+    assert bpy.ops.uv_tools.transform(mode='RECT_V') == {'FINISHED'}
+    assert foot_before == [tuple(l[layer].uv) for f in foot for l in f.loops]
+print('PASS: partial face, vertex and edge rectangles preserve ankle continuity, pins and existing seams')
+
+# Two five-sided faces share a subdivided edge near the ankle. The regular
+# rows above them should stay straight even when triangle diagonals alternate.
+def test_mixed_shaft():
+    patch = bmesh.new()
+    try:
+        cols, rows = 8, 5
+        verts = {}
+        for y in range(rows + 1):
+            for x in range(cols + 1):
+                verts[x, y] = patch.verts.new((x * (1 + .12*y), 2*y + .2*math.sin(x), .1*x*x))
+        ankle = patch.verts.new((3.9, 1.80, 1.25))
+        upper_faces = []
+        for y in range(rows):
+            for x in range(cols):
+                corners = [verts[x,y], verts[x+1,y], verts[x+1,y+1], verts[x,y+1]]
+                if x == 3 and y in (0, 1):
+                    corners.insert(3 if y == 0 else 1, ankle)
+                    if y == 1:
+                        # Match the boundary triangle clipped by Blender on the sock.
+                        corners = corners[1:] + corners[:1]
+                face = patch.faces.new(corners)
+                if y > 0:
+                    upper_faces.append(face)
+        patch.normal_update()
+        patch.verts.index_update()
+        layer = patch.loops.layers.uv.new()
+        for f in patch.faces:
+            for l in f.loops:
+                l[layer].uv = l.vert.co.xy
+        triangles = defaultdict(list)
+        for tri in patch.calc_loop_triangles():
+            triangles[tri[0].face].append(tri)
+        boundary_cell = next(f for f in upper_faces if len(f.verts) == 5)
+        ear = {verts[3, 1], ankle, verts[4, 1]}
+        assert any({l.vert for l in tri} == ear for tri in triangles[boundary_cell])
+        from bl_operators.uv_tools_transform import rectangle_plan
+        for selected, vertical in ((upper_faces, True), (upper_faces, False),
+                                   (list(patch.faces), True), (list(patch.faces), False)):
+            for f in patch.faces:
+                for l in f.loops:
+                    l[layer].uv = l.vert.co.xy
+            before = {l: l[layer].uv.copy() for f in patch.faces for l in f.loops}
+            plan = list(rectangle_plan(selected, layer, triangles, None, vertical))
+            for l, _, uv in plan:
+                l[layer].uv = uv
+            for f in patch.faces:
+                if f not in selected:
+                    assert all(l[layer].uv == before[l] for l in f.loops)
+                    continue
+                if len(f.verts) == 4:
+                    for l in f.loops:
+                        d = l[layer].uv - l.link_loop_next[layer].uv
+                        assert min(abs(d.x), abs(d.y)) < 1e-6, (vertical, f, d)
+                for a, b, c in triangles[f]:
+                    original = (before[b] - before[a]).cross(before[c] - before[a])
+                    solved = (b[layer].uv - a[layer].uv).cross(c[layer].uv - a[layer].uv)
+                    assert solved * original > 0
+    finally:
+        patch.free()
+
+test_mixed_shaft()
+print('PASS: mixed quad/pentagon shaft retains straight quad rows, columns and triangle winding')

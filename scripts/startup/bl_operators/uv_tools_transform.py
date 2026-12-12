@@ -21,8 +21,8 @@ MODES = (
     ('STRAIGHT', 'Straighten', 'Straighten selected open edge chains between their endpoints'),
     ('STRAIGHT_H', 'Straighten Horizontally', 'Straighten selected open edge chains along U'),
     ('STRAIGHT_V', 'Straighten Vertically', 'Straighten selected open edge chains along V'),
-    ('RECT_H', 'Rectangularize Horizontally', 'Rectify islands along U, pick four boundary corners, or straighten an open selection along U'),
-    ('RECT_V', 'Rectangularize Vertically', 'Rectify islands along V, pick four boundary corners, or straighten an open selection along V'),
+    ('RECT_H', 'Rectangularize Horizontally', 'Rectify selected face regions along U, pick four island corners, or straighten an open chain along U'),
+    ('RECT_V', 'Rectangularize Vertically', 'Rectify selected face regions along V, pick four island corners, or straighten an open chain along V'),
     ('FLIP_U', 'Flip U', 'Mirror selected UVs horizontally around their bounds center per island'),
     ('FLIP_V', 'Flip V', 'Mirror selected UVs vertically around their bounds center per island'),
 )
@@ -153,11 +153,46 @@ def nodes_for(faces, layer):
     return {loop: node for node, items in loops.items() for loop in items}, loops, coordinates
 
 
-def rectangle(faces, layer):
-    if any(len(f.verts) != 4 for f in faces):
-        raise ValueError('Rectangularize requires a regular quad island')
+def grid_pentagon(face, ids, loops, triangles):
+    """Identify a subdivided side shared by two cells or exposed by the selection."""
+    candidates = []
+    for loop in face.loops:
+        n = ids[loop]
+        a, b = ids[loop.link_loop_prev], ids[loop.link_loop_next]
+        if any(len(l.face.verts) != 5 or {ids[l.link_loop_prev], ids[l.link_loop_next]} != {a, b}
+               for l in loops[n]):
+            continue
+        p = loop.vert.co
+        pa, pb = loop.link_loop_prev.vert.co, loop.link_loop_next.vert.co
+        angle = (pa - p).angle(pb - p, 0.0)
+        if angle >= 3 * math.pi / 4:
+            candidates.append((angle, loop))
+    if not candidates:
+        raise ValueError('Pentagon does not have a subdivided grid edge')
+    loop = max(candidates, key=lambda item: item[0])[1]
+    n = ids[loop]
+    a, b = ids[loop.link_loop_prev], ids[loop.link_loop_next]
+    # The mesh tessellator may clip a triangle made of these three points.
+    # That triangle needs the original bend on its side of the chord.
+    ear = any({ids[l] for l in tri} == {a, n, b} for tri in triangles[face])
+    return n, a, b, ear
+
+
+def rectangle(faces, layer, triangles=None):
     ids, loops, old = nodes_for(faces, layer)
-    quads = [[ids[l] for l in face.loops] for face in faces]
+    polygons = [[ids[l] for l in face.loops] for face in faces]
+    quads = []
+    splits = {}
+    for face, polygon in zip(faces, polygons):
+        if len(polygon) == 4:
+            quads.append(polygon)
+        elif len(polygon) == 5 and triangles is not None:
+            n, a, b, ear = grid_pentagon(face, ids, loops, triangles)
+            quads.append([i for i in polygon if i != n])
+            if ear or n not in splits:
+                splits[n] = (a, b, ear)
+        else:
+            raise ValueError('Rectangularize requires a regular quad island')
     neighbors = defaultdict(list)
     for i, quad in enumerate(quads):
         for j in range(4):
@@ -188,6 +223,8 @@ def rectangle(faces, layer):
                 queue.append(ni)
     if len(done) != len(quads) or len(set(grid.values())) != len(grid):
         raise ValueError('Island is not a rectangular quad grid')
+    if splits.keys() & grid.keys():
+        raise ValueError('Inconsistent subdivided grid edge')
     xs, ys = [v[0] for v in grid.values()], [v[1] for v in grid.values()]
     nx, ny = max(xs)-min(xs), max(ys)-min(ys)
     if nx*ny != len(quads):
@@ -206,19 +243,102 @@ def rectangle(faces, layer):
             positions[i+1] = positions[i] + sum(samples)/len(samples)
         axes.append(positions)
     result = {n: Vector((axes[0][xy[0]], axes[1][xy[1]])) for n, xy in grid.items()}
-    def area(coords):
-        return sum(abs(sum(coords[q[i]].cross(coords[q[(i+1)%4]]) for i in range(4)))*0.5 for q in quads)
-    old_area, new_area = area(old), area(result)
+    for n, (a, b, ear) in splits.items():
+        pa, p, pb = (loops[i][0].vert.co for i in (a, n, b))
+        chord = pb - pa
+        if chord.length_squared == 0:
+            raise ValueError('Collapsed grid edge')
+        t = (p - pa).length / ((p - pa).length + (pb - p).length)
+        result[n] = result[a].lerp(result[b], t)
+        if ear:
+            # The logical quad winds counter-clockwise in grid coordinates.
+            # Restore the triangle altitude to the outside of its directed edge.
+            edge = result[b] - result[a]
+            altitude_ratio = chord.cross(p - pa).length / chord.length_squared
+            result[n] += Vector((edge.y, -edge.x)) * altitude_ratio
+
+    def signed_area(coords, polygon):
+        origin = coords[polygon[0]]
+        return sum((coords[a] - origin).cross(coords[b] - origin)
+                   for a, b in zip(polygon[1:], polygon[2:])) * 0.5
+
+    old_area = sum(abs(signed_area(old, p)) for p in polygons)
+    new_area = sum(abs(signed_area(result, p)) for p in polygons)
     if min(old_area, new_area) < 1e-16:
         raise ValueError('Degenerate island')
     # Keep UV area, center and winding; only the grid shape changes.
-    sign = sum(old[quads[0][i]].cross(old[quads[0][(i+1)%4]]) for i in range(4))
+    sign = signed_area(old, polygons[0])
     old_center = sum(old.values(), Vector((0, 0)))/len(old)
     center = sum(result.values(), Vector((0, 0)))/len(result)
     scale = math.sqrt(old_area/new_area)
     result = {n: Vector(((p.x-center.x)*scale, (p.y-center.y)*scale*(1 if sign > 0 else -1))) + old_center
               for n, p in result.items()}
+    if splits:
+        for face in faces:
+            for tri in triangles[face]:
+                a, b, c = (result[ids[l]] for l in tri)
+                if (b - a).cross(c - a) * sign <= 0:
+                    raise ValueError('Subdivided grid edge folds a triangle')
     return loops, result
+
+
+def align_quad_strips(faces, ids, coords, fixed, tris):
+    """Give each continuous quad row or column a common coordinate inside the box."""
+    edge_axes = defaultdict(set)
+    for face in faces:
+        if len(face.loops) != 4:
+            continue
+        edges = [(ids[l], ids[l.link_loop_next]) for l in face.loops]
+        # Opposite edges follow the same grid direction. Normalize each vote
+        # so short cross-edges count as much as the long edges of a thin quad.
+        score = 0.0
+        for i, (a, b) in enumerate(edges):
+            d = (coords[b] - coords[a]).normalized()
+            score += (1 if i % 2 == 0 else -1) * (abs(d.x) - abs(d.y))
+        for i, (a, b) in enumerate(edges):
+            constant_axis = (int(score > 0) + i) % 2
+            edge_axes[tuple(sorted((a, b)))].add(constant_axis)
+    constraints = [(a, b, next(iter(axes))) for (a, b), axes in edge_axes.items() if len(axes) == 1]
+    if not constraints:
+        return coords
+    original_areas = [(coords[b] - coords[a]).cross(coords[c] - coords[a]) for a, b, c in tris]
+    # Bound the work even on a large region with many incompatible poles.
+    for _ in range(8):
+        result = {n: p.copy() for n, p in coords.items()}
+        for axis in (0, 1):
+            graph = defaultdict(list)
+            for a, b, constant_axis in constraints:
+                if constant_axis == axis:
+                    graph[a].append(b)
+                    graph[b].append(a)
+            while graph:
+                strip = [next(iter(graph))]
+                seen = set(strip)
+                for n in strip:
+                    for other in graph.pop(n):
+                        if other not in seen:
+                            seen.add(other)
+                            strip.append(other)
+                anchors = {coords[n][axis] for n in strip if n in fixed[axis]}
+                if len(anchors) > 1:
+                    continue
+                value = next(iter(anchors)) if anchors else sum(coords[n][axis] for n in strip) / len(strip)
+                for n in strip:
+                    result[n][axis] = value
+
+        # Where rows merge at a pole, exact alignment can flatten or flip
+        # a triangle. Release constraints there and retain the other strips.
+        bad = set()
+        for (a, b, c), area in zip(tris, original_areas):
+            if (result[b] - result[a]).cross(result[c] - result[a]) / area < 0.01:
+                bad.update((a, b, c))
+        if not bad:
+            return result
+        remaining = [edge for edge in constraints if edge[0] not in bad and edge[1] not in bad]
+        if not remaining or len(remaining) == len(constraints):
+            break
+        constraints = remaining
+    return coords
 
 
 def disk_rectangle(faces, layer, triangles, corners=None):
@@ -298,6 +418,9 @@ def disk_rectangle(faces, layer, triangles, corners=None):
         distance = 0.0
         for i in side:
             result[ring[i]] = box[k].lerp(box[(k+1) % len(box)], distance / spans[k])
+            if len(box) == 4:
+                axis = 1 - k % 2
+                result[ring[i]][axis] = box[k][axis]
             distance += lengths[i]
 
     interior = sorted(set(old) - result.keys())
@@ -339,6 +462,13 @@ def disk_rectangle(faces, layer, triangles, corners=None):
     for a, b, c in tris:
         if (result[b] - result[a]).cross(result[c] - result[a]) * signed_area <= 0:
             raise ValueError('These corners collapse a face; select four other boundary UVs or split the island')
+    if len(box) == 4:
+        fixed = [set(), set()]
+        for k, side in enumerate(sides):
+            axis = 1 - k % 2
+            fixed[axis].update(ring[i] for i in side)
+            fixed[axis].add(ring[indices[(k + 1) % 4]])
+        result = align_quad_strips(faces, ids, result, fixed, tris)
     offset = (sum(old.values(), Vector((0, 0))) - sum(result.values(), Vector((0, 0)))) / len(old)
     return loops, {n: p + offset for n, p in result.items()}
 
@@ -367,6 +497,149 @@ def transform_selection(ts, bm, faces, ids, edge_selected, face_selected):
             elif face_selected(face, False):
                 chosen.add(a)
     return select_mode, chosen, edges
+
+
+def connected_face_regions(faces, ids, *, by_vertex=False):
+    """Group UV faces by shared edges, or by welded points for deformation."""
+    def links(face):
+        for loop in face.loops:
+            a = ids[loop]
+            yield a if by_vertex else tuple(sorted((a, ids[loop.link_loop_next])))
+
+    linked_faces = defaultdict(list)
+    for face in faces:
+        for link in links(face):
+            linked_faces[link].append(face)
+    remaining = set(faces)
+    for seed in faces:
+        if seed not in remaining:
+            continue
+        remaining.remove(seed)
+        region = [seed]
+        for face in region:
+            for link in links(face):
+                for neighbor in linked_faces.pop(link, ()):
+                    if neighbor in remaining:
+                        remaining.remove(neighbor)
+                        region.append(neighbor)
+        yield region
+
+
+def rectangle_plan(faces, layer, triangles, corners, vertical):
+    if corners is None and all(len(face.verts) in {4, 5} for face in faces):
+        try:
+            nodes, points = rectangle(faces, layer, triangles)
+        except ValueError:
+            nodes, points = disk_rectangle(faces, layer, triangles)
+    else:
+        nodes, points = disk_rectangle(faces, layer, triangles, corners)
+
+    # Grid traversal can start at any corner. Of the two orientations along
+    # the requested axis, keep the one closest to the original UV directions.
+    center = sum(points.values(), Vector((0, 0))) / len(points)
+    width = max(p.x for p in points.values()) - min(p.x for p in points.values())
+    height = max(p.y for p in points.values()) - min(p.y for p in points.values())
+    turn = width > height if vertical else height > width
+    offsets = {}
+    for n, p in points.items():
+        offset = p - center
+        offsets[n] = Vector((-offset.y, offset.x)) if turn else offset
+    alignment = sum(d.dot(nodes[n][0][layer].uv - center) for n, d in offsets.items())
+    sign = -1 if alignment < 0 else 1
+    for n, offset in offsets.items():
+        value = center + sign * offset
+        for loop in nodes[n]:
+            yield loop, layer, value
+
+
+def extend_rectangle_boundary(faces, ids, nodes, old, targets, triangles, layer):
+    """Keep the attachment welded, spreading motion only when adjacent triangles would fold."""
+    graph = defaultdict(set)
+    rest_tris = []
+    for face in faces:
+        for tri in triangles[face]:
+            a, b, c = (ids[l] for l in tri)
+            graph[a].update((b, c))
+            graph[b].update((a, c))
+            graph[c].update((a, b))
+            area = (old[b] - old[a]).cross(old[c] - old[a])
+            rest_tris.append((a, b, c, area))
+
+    def valid(values):
+        for a, b, c, area in rest_tris:
+            if area:
+                pa, pb, pc = (values.get(n, old[n]) for n in (a, b, c))
+                if (pb - pa).cross(pc - pa) / area < 0.01:
+                    return False
+        return True
+
+    anchors = graph.keys() & targets.keys()
+    if not anchors or valid(targets):
+        return
+    # Fit a similarity transform to the shared boundary. Its rotation also
+    # carries an attached region around when Rect changes the long axis.
+    center = sum((old[n] for n in anchors), Vector((0, 0))) / len(anchors)
+    dest = sum((targets[n] for n in anchors), Vector((0, 0))) / len(anchors)
+    spread = sum((old[n] - center).length_squared for n in anchors)
+    real, imag = 1.0, 0.0
+    if spread:
+        real = sum((old[n] - center).dot(targets[n] - dest) for n in anchors) / spread
+        imag = sum((old[n] - center).cross(targets[n] - dest) for n in anchors) / spread
+
+    def fitted(n):
+        x, y = old[n] - center
+        return dest + Vector((real * x - imag * y, imag * x + real * y))
+
+    # Extend the small residual from that fit along mesh edges. Try bands of
+    # increasing width, leaving distant UVs at their original coordinates.
+    residual = {n: targets[n] - fitted(n) for n in anchors}
+    frontier = anchors
+    motion = {}
+    depth = 0
+    while frontier:
+        neighbors = {b for a in frontier for b in graph[a] if b not in residual}
+        depth += 1
+        for n in neighbors:
+            parents = graph[n] & frontier
+            offset = sum((residual[p] for p in parents), Vector((0, 0))) / len(parents)
+            value = fitted(n)
+            if any(l[layer].pin_uv for l in nodes[n]):
+                offset = old[n] - value
+            else:
+                motion[n] = (depth, value + offset - old[n])
+            residual[n] = offset
+        frontier = neighbors
+
+    width = 2
+    while width < 2 * depth:
+        candidate = {n: old[n] + delta * (1 - d / width)
+                     for n, (d, delta) in motion.items() if d < width}
+        if valid(targets | candidate):
+            targets.update(candidate)
+            return
+        width *= 2
+    candidate = {n: old[n] + delta for n, (_, delta) in motion.items()}
+    if not valid(targets | candidate):
+        raise ValueError('The attached UV faces would fold; adjust the selection or pinned UVs')
+    targets.update(candidate)
+
+
+def welded_rectangle_plan(island, regions, layer, triangles, corners, vertical):
+    ids, nodes, old = nodes_for(island, layer)
+    targets = {}
+    rest = set(island)
+    for region in regions:
+        rest.difference_update(region)
+        for loop, _, value in rectangle_plan(region, layer, triangles, corners, vertical):
+            n = ids[loop]
+            if n in targets and targets[n] != value:
+                raise ValueError('Selected regions give a shared UV different positions')
+            targets[n] = value
+    for attached in connected_face_regions(rest, ids, by_vertex=True):
+        extend_rectangle_boundary(attached, ids, nodes, old, targets, triangles, layer)
+    for n, value in targets.items():
+        for loop in nodes[n]:
+            yield loop, layer, value
 
 
 class UVTOOLS_OT_transform(bpy.types.Operator):
@@ -407,8 +680,9 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                 if self.mode == 'ORIENT_3D' or self.mode.startswith('RECT'):
                     for tri in bm.calc_loop_triangles():
                         triangles_by_face[tri[0].face].append(tri)
-                for faces in bmesh_linked_uv_islands(bm, layer):
-                    if self.mode.startswith('FLIP'):
+                for island in bmesh_linked_uv_islands(bm, layer):
+                    faces = island
+                    if self.mode.startswith(('FLIP', 'RECT')):
                         faces = [f for f in faces if not f.hide and
                                  (context.scene.tool_settings.use_uv_select_sync or f.select)]
                     elif any(f.hide for f in faces):
@@ -429,7 +703,10 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                                 value[axis] = middle_twice - value[axis]
                                 plans.extend((loop, layer, value) for loop in nodes[n])
                             continue
-                        if select_mode in {'EDGE', 'VERTEX'}:
+                        if select_mode in {'FACE', 'ISLAND'}:
+                            selected_faces = [face for face in faces if face_selected(face, False)]
+                        else:
+                            selected_faces = faces
                             counts = defaultdict(int)
                             for loop, a in ids.items():
                                 b = ids[loop.link_loop_next]
@@ -442,7 +719,22 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                             elif edges != border and edges != set(counts):
                                 if not edges or chosen != {n for e in edges for n in e}:
                                     raise ValueError('Select a connected point chain or four boundary corners')
-                                mode = 'STRAIGHT' + mode[-2:]
+                                # A filled point/edge selection is a face region. An
+                                # open chain still uses the straightening operation.
+                                selected_faces = []
+                                covered = set()
+                                for face in faces:
+                                    face_edges = {tuple(sorted((ids[l], ids[l.link_loop_next]))) for l in face.loops}
+                                    if face_edges <= edges:
+                                        selected_faces.append(face)
+                                        covered.update(face_edges)
+                                if covered != edges:
+                                    mode = 'STRAIGHT' + mode[-2:]
+                        if mode.startswith('RECT'):
+                            regions = (faces,) if corners is not None else connected_face_regions(selected_faces, ids)
+                            plans.extend(welded_rectangle_plan(
+                                island, regions, layer, triangles_by_face, corners, mode == 'RECT_V'))
+                            continue
                     if mode.startswith('STRAIGHT'):
                         graph = defaultdict(set)
                         if self.mode.startswith('STRAIGHT'):
@@ -481,17 +773,8 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                                 value = start + direction*(distance*offset/total)
                                 plans.extend((loop, layer, value) for loop in nodes[node])
                                 if i < len(lengths): offset += lengths[i]
-                    elif mode.startswith('RECT') or any(face_selected(f, True) for f in faces):
-                        if self.mode.startswith('RECT'):
-                            if corners is None and all(len(f.verts) == 4 for f in faces):
-                                try:
-                                    nodes, points = rectangle(faces, layer)
-                                except ValueError:
-                                    nodes, points = disk_rectangle(faces, layer, triangles_by_face)
-                            else:
-                                nodes, points = disk_rectangle(faces, layer, triangles_by_face, corners)
-                        else:
-                            _, nodes, points = nodes_for(faces, layer)
+                    elif any(face_selected(f, True) for f in faces):
+                        _, nodes, points = nodes_for(faces, layer)
                         ordered = list(points)
                         values = [points[n] for n in ordered]
                         if self.mode == 'ORIENT_3D':
@@ -513,11 +796,6 @@ class UVTOOLS_OT_transform(bpy.types.Operator):
                             c, s = math.cos(angle), math.sin(angle)
                             result = [center + Vector((c*(p.x-center.x)-s*(p.y-center.y),
                                                        s*(p.x-center.x)+c*(p.y-center.y))) for p in values]
-                        elif mode.startswith('RECT'):
-                            width = max(p.x for p in values) - min(p.x for p in values)
-                            height = max(p.y for p in values) - min(p.y for p in values)
-                            turn = width > height if mode == 'RECT_V' else height > width
-                            result = rotate_points(values, math.pi / 2) if turn else values
                         else:
                             result = orient(values, self.mode.endswith('_V'))
                         plans.extend((loop, layer, value) for n, value in zip(ordered, result) for loop in nodes[n])

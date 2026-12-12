@@ -11,6 +11,7 @@ from bpy_extras.anim_utils import action_ensure_channelbag_for_slot
 from mathutils import Matrix
 
 from _ssdr_fit import finish_steps, fit_steps
+import _ssdr_library as library
 
 
 def _indices(collection, prop, width):
@@ -171,8 +172,11 @@ class SSDR_Result(bpy.types.PropertyGroup):
 
 
 class SSDR_Settings(bpy.types.PropertyGroup):
-    page: EnumProperty(items=(('FIT', "Bake", ""), ('TAKES', "Takes", ""), ('KEYS', "Keyframes", "")),
-                       default='FIT', options=set())
+    page: EnumProperty(items=(('LIBRARY', "Actions", "Shared SSDR bones for every body action"),
+                              ('FIT', "Bake", ""), ('TAKES', "Takes", ""), ('KEYS', "Keyframes", "")),
+                       default='LIBRARY', options=set())
+    sets: CollectionProperty(type=library.SSDR_ClothSet)
+    set_index: IntProperty(min=0)
     source: PointerProperty(name="Source Mesh", type=bpy.types.Object, poll=lambda self, obj: obj.type == 'MESH')
     destination: PointerProperty(name="Target Action", type=bpy.types.Action)
     scene_range: BoolProperty(name="Use Scene Range", default=True)
@@ -800,6 +804,30 @@ class SSDR_PT_navigation(SSDRPanel, bpy.types.Panel):
             self.layout.label(text="Esc to cancel")
 
 
+class SSDR_PT_library(SSDRPanel, bpy.types.Panel):
+    bl_label = "Body Actions"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.ssdr.page == 'LIBRARY'
+
+    def draw(self, context):
+        library.draw_library(self.layout, context)
+
+
+class SSDR_PT_library_settings(SSDRPanel, bpy.types.Panel):
+    bl_label = "Cloth Set"
+    bl_order = 1
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.ssdr.page == 'LIBRARY' and library.active_set(context) is not None
+
+    def draw(self, context):
+        library.draw_settings(self.layout, context)
+
+
 class SSDR_PT_input(SSDRPanel, bpy.types.Panel):
     bl_label = "Source and Sampling"
 
@@ -944,10 +972,12 @@ class SSDR_PT_keys(SSDRPanel, bpy.types.Panel):
             row.operator("ssdr.key_bone", text="Delete Key", icon='KEY_DEHLT').remove = True
 
 
-_core_classes = (SSDR_Result, SSDR_Settings, OBJECT_OT_bake_ssdr)
+_core_classes = (*library.classes, SSDR_Result, SSDR_Settings, OBJECT_OT_bake_ssdr, *library.operators,
+                 *library.panels)
 _editor_classes = (SSDR_OT_bake, SSDR_OT_measure, SSDR_OT_link_take, SSDR_OT_write_action, SSDR_OT_clear, SSDR_OT_preview,
                    SSDR_OT_key_bone, SSDR_OT_frame, SSDR_HT_header,
-                   SSDR_PT_navigation, SSDR_PT_input, SSDR_PT_fit, SSDR_PT_takes, SSDR_PT_keys)
+                   SSDR_PT_navigation, SSDR_PT_library, SSDR_PT_library_settings,
+                   SSDR_PT_input, SSDR_PT_fit, SSDR_PT_takes, SSDR_PT_keys)
 
 _zh = {
     "Target Action": "目标动作", "Write to Target Action": "写入目标动作", "Clear Written Slot": "清除写入的动画槽",
@@ -968,6 +998,18 @@ _zh = {
     "Advancing simulation": "正在推进模拟", "Initializing transforms": "正在初始化骨骼变换",
     "Fitting animation": "正在拟合动画", "Writing bone animation": "正在写入骨骼动画",
     "Measuring animation": "正在测量动画误差", "A source or result object was removed": "源对象或结果对象已移除",
+    "Actions": "动作", "Body Actions": "角色动作", "SSDR Cloth": "SSDR 布料", "Cloth Set": "布料组",
+    "New Cloth Set": "新建布料组", "Remove Cloth Set": "移除布料组", "Add Rig Actions": "添加骨架动作",
+    "Remove Action": "移除动作", "Select Actions": "勾选动作", "Bake Ticked Actions": "烘焙勾选的动作",
+    "Bake This Action": "烘焙此动作", "Clear Bakes": "清除烘焙", "Revert to Previous Bake": "恢复上一次烘焙",
+    "Rebuild Shared Bones": "重建共享骨骼", "Toggle SSDR / Original": "切换 SSDR / 原始布料",
+    "Original": "原始布料", "Body Action": "角色动作", "Bone Prefix": "骨骼前缀", "Cache Folder": "缓存文件夹",
+    "Character Rig": "角色骨架", "Cloth Mesh": "布料网格", "Display": "显示", "Include": "包含",
+    "Loop": "循环", "Preroll": "预滚帧数", "Parent Bone": "父骨骼", "Parallel Simulations": "并行模拟数",
+    "Simulate Again": "重新模拟", "Only Selected Action": "仅选中的动作", "Skin Fit Frames": "蒙皮拟合帧数",
+    "Simulating cloth": "正在模拟布料", "Preparing": "正在准备",
+    "Select the cloth mesh and add a cloth set": "选中布料网格后新建布料组",
+    "The parent bone is missing from the rig": "骨架中缺少父骨骼",
 }
 
 
@@ -983,10 +1025,12 @@ def register():
             bpy.utils.register_class(cls)
     bpy.app.handlers.load_pre.append(_cancel_before_load)
     bpy.types.VIEW3D_MT_object_animation.append(draw_bake)
+    library.register_handlers()
 
 
 def unregister():
     _cancel_before_load(None)
+    library.unregister_handlers()
     bpy.app.handlers.load_pre.remove(_cancel_before_load)
     bpy.types.VIEW3D_MT_object_animation.remove(draw_bake)
     if hasattr(bpy.types, "SpaceSSDR"):

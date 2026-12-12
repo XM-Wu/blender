@@ -928,6 +928,11 @@ add_blender_test(
     bl_ssdr_bake
     --python ${CMAKE_CURRENT_LIST_DIR}/bl_ssdr_bake.py
   )
+  add_blender_test(
+    bl_ssdr_library
+    --python ${CMAKE_CURRENT_LIST_DIR}/bl_ssdr_library.py
+  )
+  set_tests_properties(bl_ssdr_library PROPERTIES LABELS "xblender")
 add_blender_test(
   bl_pose_driver
   --disable-autoexec --python ${CMAKE_CURRENT_LIST_DIR}/bl_pose_driver.py

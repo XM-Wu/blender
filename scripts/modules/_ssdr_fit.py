@@ -95,14 +95,46 @@ def _weight_step(rest, target, rotations, translations, candidates, allowed, wei
         yield min(first + 128, len(rest)) / len(rest)
 
 
-def fit_steps(positions, edges, bone_count=96, iterations=16):
-    """Yield stage progress and return the fit plus per-sample vertex distances."""
+def fit_transforms_steps(rest, weights, positions, passes=4):
+    """Fit per-frame bone transforms for a fixed skin. The bones and weights stay
+    unchanged, so a new clip can be added without changing the exported skeleton."""
+    target = np.asarray(positions, dtype=np.float64)
+    rest = np.asarray(rest, dtype=np.float64)
+    if target.ndim != 3 or target.shape[1:] != rest.shape or not np.isfinite(target).all():
+        raise ValueError("The sampled clip does not match the skin's vertices")
+    bone_count = weights.shape[1]
+    rotations = np.empty((len(target), bone_count, 3, 3))
+    translations = np.empty((len(target), bone_count, 3))
+    prediction = np.zeros_like(target)
+    bones = [np.flatnonzero(weights[:, b] > 1e-12) for b in range(bone_count)]
+    for iteration in range(passes):
+        for b, verts in enumerate(bones):
+            if not len(verts):
+                rotations[:, b], translations[:, b] = np.eye(3), 0.
+                continue
+            w = weights[verts, b]
+            desired = target[:, verts]
+            if iteration:
+                previous = rest[verts] @ rotations[:, b].transpose(0, 2, 1) + translations[:, b, None]
+                prediction[:, verts] -= previous * w[:, None]
+                desired = (desired - prediction[:, verts]) / w[:, None]
+            r, t = _rigid(rest[verts], desired, w * w)
+            rotations[:, b], translations[:, b] = r, t
+            prediction[:, verts] += (rest[verts] @ r.transpose(0, 2, 1) + t[:, None]) * w[:, None]
+            if b % 16 == 0:
+                yield "Fitting animation", (iteration + b / bone_count) / passes
+    return (rotations, translations), np.linalg.norm(prediction - target, axis=2)
+
+
+def fit_steps(positions, edges, bone_count=96, iterations=16, rest=None):
+    """Yield stage progress and return the fit plus per-sample vertex distances.
+    By default the first sample is the bind shape; pass rest to share one across clips."""
     target = np.asarray(positions, dtype=np.float64)
     if target.ndim != 3 or target.shape[2] != 3 or not np.isfinite(target).all():
         raise ValueError("Expected finite positions with shape (frames, vertices, 3)")
     if not 1 <= bone_count <= target.shape[1] or iterations < 1 or len(target) < 2:
         raise ValueError("Check the bone count, iteration count and frame range")
-    rest = target[0]
+    rest = target[0] if rest is None else np.asarray(rest, dtype=np.float64)
     candidates, allowed, weights = yield from _neighborhoods(rest, edges, bone_count)
     rotations = np.empty((len(target), bone_count, 3, 3))
     translations = np.empty((len(target), bone_count, 3))

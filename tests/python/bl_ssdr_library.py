@@ -94,6 +94,8 @@ cfg = scene.ssdr
 cset = cfg.sets[0]
 assert cset.rig == rig and cset.bone == 'pelvis' and cset.prefix == "ssdr_skirt_"
 assert {c.name: c.loop for c in cset.clips} == {"Walk": True, "Jump": False, "Turn": False}
+default = lib.cache_folder(cset)  # empty cache folder: the per-user cache
+assert default.parent.parent == lib.user_cache() and cset.cache_dir == ""
 cset.cache_dir = "//cache/"
 cset.bones, cset.iterations, cset.workers = 12, 6, 2
 cset.tolerance, cset.warmup = .05, 1

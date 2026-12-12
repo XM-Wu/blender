@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -112,8 +113,19 @@ def cache_folder(cset):
     else:
         blend = bpy.data.filepath or "unsaved"
         key = hashlib.sha1(os.path.normcase(os.path.abspath(blend)).encode()).hexdigest()[:10]
-        base = Path(bpy.utils.user_resource('CACHE', path="ssdr", create=True)) / f"{safe(Path(blend).stem)}-{key}"
+        base = user_cache() / f"{safe(Path(blend).stem)}-{key}"
     return base / safe(cset.name)
+
+
+def user_cache():
+    """Per-user cache folder: Blender's Python API has no cache resource."""
+    if os.name == 'nt':
+        root = Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()) / "Blender Foundation" / "Blender" / "Cache"
+    elif sys.platform == 'darwin':
+        root = Path.home() / "Library" / "Caches" / "Blender"
+    else:
+        root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / ".cache") / "blender"
+    return root / "ssdr"
 
 
 def clip_cache(cset, clip):

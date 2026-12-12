@@ -588,7 +588,15 @@ def check_coincident_mirror_vertices():
                       (-1,0,0), (-1,0,0), (-1,1,0), (-1,2,0),
                       (2,0,0), (2,0,0), (-2,0,0), (-2,0,0), (0,0,0), (0,0,0)],
                      [(0,2), (1,3), (4,7), (5,6)], [])
-    assert list(mirror_geometry(mesh)[1]) == [5,4,6,7,1,0,2,3,-1,-1,-1,-1,12,13]
+    _, pairs = mirror_geometry(mesh)
+    assert list(pairs) == [5,4,6,7,1,0,2,3,-1,-1,-1,-1,12,13]
+    assert mirror_geometry(mesh)[1] is pairs
+    # Rewire the coincident strips without changing any vertex coordinates or counts.
+    mesh.edges[0].vertices = (0, 3)
+    mesh.edges[1].vertices = (1, 2)
+    assert list(mirror_geometry(mesh)[1][:2]) == [4, 5]
+    mesh.vertices[2].co.y = 1.5
+    assert mirror_geometry(mesh)[1][2] == -1
     bpy.data.meshes.remove(mesh)
 
 

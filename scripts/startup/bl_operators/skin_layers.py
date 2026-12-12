@@ -51,7 +51,7 @@ def clear_influence_cache(*_):
 
 
 def used_channels(obj, layer):
-    cache_key = (obj.session_uid, obj.data.session_uid, layer.key)
+    cache_key = (obj.session_uid, obj.data.session_uid, len(obj.data.vertices), layer.key)
     if cache_key not in _influences:
         if layer.is_group:
             used = set()
@@ -1078,7 +1078,7 @@ class SkinBrush:
         if not self.mask:
             for key, old in previous_counts.items():
                 self.nonzero_counts[key] += np.count_nonzero(self.weights[key][indices]) - old
-            cache_key = (self.obj.session_uid, self.mesh.session_uid)
+            cache_key = (self.obj.session_uid, self.mesh.session_uid, len(self.mesh.vertices))
             members = {int(key) for key, count in self.nonzero_counts.items() if count}
             _influences[(*cache_key, self.layer.key)] = members | self.muted_members
             parent = self.layer.parent_key
@@ -1118,7 +1118,7 @@ class SkinBrush:
         mouse = (event.mouse_region_x, event.mouse_region_y)
         origin = region_2d_to_origin_3d(region, view, mouse)
         direction = region_2d_to_vector_3d(region, view, mouse)
-        direct = not any(m.show_viewport and m.type != 'ARMATURE' for m in self.obj.modifiers)
+        direct = all(m.type in {'ARMATURE', 'COLLISION'} for m in self.obj.modifiers if m.show_viewport)
         if self.surface is None or self.surface.direct != direct:
             self.surface = BrushSurface(self.obj, direct=direct)
         evaluated = self.obj.evaluated_get(context.evaluated_depsgraph_get())

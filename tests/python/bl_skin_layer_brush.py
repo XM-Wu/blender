@@ -83,7 +83,10 @@ with bpy.context.temp_override(area=area, region=region):
     c.view_layer.update()
     assert bpy.ops.paint.skin_layer_edit(action='ADD') == {'FINISHED'}
     assert bpy.ops.paint.skin_influence(bone="arm_L0_0_jnt") == {'FINISHED'}
+    obj.modifiers.new("Body collision", 'COLLISION')
+    c.view_layer.update()
     brush = stroke()
+    assert brush.surface.direct
     opposite = obj.vertex_groups["arm_R0_0_jnt"].skin_channel
     assert int(brush.mirror_active) == opposite
     assert brush.weights[str(opposite)][brush.mirror_pair[idx]] > .5
@@ -92,6 +95,7 @@ with bpy.context.temp_override(area=area, region=region):
     c.view_layer.update()
     assert len(obj.evaluated_get(dg).data.vertices) > len(mesh.vertices)
     brush = stroke()
+    assert not brush.surface.direct
     assert brush.weights[str(opposite)][brush.mirror_pair[idx]] > .5
     twin = obj.copy()
     c.collection.objects.link(twin)
@@ -308,7 +312,7 @@ def check_modifier_strokes():
     target.modifiers.move(target.modifiers.find(sub.name), target.modifiers.find(mod.name))
     stroke_at((1.53, -.48, 0), 'SURFACE', 2)
     remove_id = nt.nodes.new('GeometryNodeRemoveAttribute')
-    remove_id.inputs['Name'].default_value = settings.prefix
+    remove_id.inputs['Name'].default_value = settings.prefix + ".source_vert"
     nt.links.new(join.outputs['Geometry'], remove_id.inputs['Geometry'])
     nt.links.new(remove_id.outputs['Geometry'], out.inputs['Geometry'])
     stroke_at((1.53, -.48, 0), 'SURFACE', 2)

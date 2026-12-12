@@ -16,6 +16,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
 from . import skin_layers as skin
+from .skin_layers_storage import original_vertex_order
 from .skin_layers_tools import group_for_bone, mirrored_bone
 
 
@@ -152,7 +153,8 @@ def vertex_map(data, obj, mode, unit, uv_source):
     if mode == 'vertexId':
         if len(source) != len(obj.data.vertices):
             raise ValueError("Vertex ID matching requires the same vertex count and order")
-        if (obj.skin_layers.prefix and skin.topology_error(obj) and
+        state = obj.skin_layers
+        if (state.prefix and not original_vertex_order(obj.data.attributes.get(state.prefix), state.vertex_count) and
                 not np.allclose(source, positions(obj, unit), rtol=0, atol=1e-6)):
             raise ValueError("Vertex order cannot be verified after a topology edit; "
                              "choose Closest Surface Point or UV Space")
@@ -489,7 +491,8 @@ class PAINT_OT_skin_export_layers(Operator, ExportHelper):
         temporary = None
         try:
             check_binding(obj)
-            edited = skin.topology_error(obj) is not None
+            state = obj.skin_layers
+            edited = not original_vertex_order(obj.data.attributes.get(state.prefix), state.vertex_count)
             if edited:
                 # Mesh edit operations carry point attributes to the edited vertices.
                 # Export those surviving values with the geometry they now belong to.

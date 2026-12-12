@@ -4,6 +4,7 @@
 
 """Rest-space assignment, symmetry and view tools for the skin layer editor."""
 
+from functools import lru_cache
 import re
 
 import bpy
@@ -12,6 +13,7 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 from bpy.types import Operator, PropertyGroup
 from mathutils.kdtree import KDTree
 from . import skin_layers as skin
+from .skin_layers_surface import attribute, values
 
 
 def group_for_bone(obj, name):
@@ -27,11 +29,18 @@ def group_for_bone(obj, name):
 
 
 def mirror_geometry(mesh):
+    # Weight and pose updates leave the rest positions and seam connectivity intact.
+    # Using their contents also catches edits and undo with unchanged vertex/edge counts.
+    positions = values(mesh.vertices, "co", np.float32, 3)
+    edges = values(mesh.edges, "vertices", np.int32, 2)
+    return _mirror_geometry(positions.tobytes(), edges.tobytes())
+
+
+@lru_cache(maxsize=1)
+def _mirror_geometry(position_bytes, edge_bytes):
     """Only accept reciprocal rest-space matches, including fixed points at the seam."""
-    n = len(mesh.vertices)
-    positions = np.empty(n * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", positions)
-    positions = positions.reshape(n, 3)
+    positions = np.frombuffer(position_bytes, dtype=np.float32).reshape(-1, 3)
+    n = len(positions)
     pairs = np.full(n, -1, dtype=np.int32)
     if not n:
         return positions[:, 0], pairs
@@ -69,8 +78,7 @@ def mirror_geometry(mesh):
         valid = opposite >= 0
         labels[valid] = np.minimum(labels[valid], opposite[valid])
         neighbors = {i: [] for i in ambiguous}
-        for edge in mesh.edges:
-            a, b = edge.vertices
+        for a, b in np.frombuffer(edge_bytes, dtype=np.int32).reshape(-1, 2):
             if a in neighbors:
                 neighbors[a].append(labels[group[b]])
             if b in neighbors:
@@ -83,6 +91,7 @@ def mirror_geometry(mesh):
             candidates = buckets.get((opposite[g], signature), ())
             if len(vertices) == len(candidates) == 1:
                 pairs[vertices[0]] = candidates[0]
+    pairs.setflags(write=False)
     return positions[:, 0], pairs
 
 
@@ -190,7 +199,9 @@ class PAINT_OT_skin_bone_weights(LayerTool, Operator):
             self.report({'INFO'}, "This bone has no weights on the current layer")
             return {'CANCELLED'}
         if self.action == 'COPY':
-            _copied_weights = clipboard_key(obj), skin.read_values(obj.data, key)
+            ids = attribute(obj.data, state.prefix, 'POINT', 'INT')
+            order = np.argsort(ids)
+            _copied_weights = clipboard_key(obj), ids[order], skin.read_values(obj.data, key)[order]
             if context.area:
                 context.area.tag_redraw()
             return {'FINISHED'}
@@ -200,14 +211,21 @@ class PAINT_OT_skin_bone_weights(LayerTool, Operator):
         if not obj.is_editable or not obj.data.is_editable:
             return {'CANCELLED'}
         had_clipboard = can_paste_weights(obj)
+        if self.action == 'PASTE':
+            _, copied_ids, weights = _copied_weights
+            ids = attribute(obj.data, state.prefix, 'POINT', 'INT')
+            rows = np.searchsorted(copied_ids, ids)
+            if np.any(rows == len(copied_ids)) or not np.array_equal(copied_ids[rows], ids):
+                self.report({'WARNING'}, "The copied weights refer to different vertices")
+                return {'CANCELLED'}
         skin.unique_storage(obj)
         if had_clipboard:
-            _copied_weights = clipboard_key(obj), _copied_weights[1]
+            _copied_weights = (clipboard_key(obj), *_copied_weights[1:])
         key = skin.layer_key(state, layer) + suffix
         if self.action == 'DELETE':
             obj.data.attributes.remove(obj.data.attributes[key])
         else:
-            skin.write_values(obj.data, key, _copied_weights[1])
+            skin.write_values(obj.data, key, weights[rows])
         skin.composite(obj)
         return {'FINISHED'}
 
@@ -867,6 +885,7 @@ def register():
 
 
 def unregister():
+    _mirror_geometry.cache_clear()
     bpy.app.handlers.load_pre.remove(clear_weight_clipboard)
     clear_weight_clipboard(None)
     del bpy.types.ViewLayer.skin_pose_session

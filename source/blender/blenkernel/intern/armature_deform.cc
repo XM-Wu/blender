@@ -20,6 +20,7 @@
 #include "BLI_math_quaternion.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_set.hh"
 #include "BLI_task.hh"
 #include "BLI_task_c.hh"
 
@@ -545,6 +546,34 @@ static VArray<T> layer_values(const Mesh *mesh,
   });
 }
 
+/* Point attributes carry both the authored and the composited weights through a delete,
+ * reorder or separation. The marker IDs need only identify distinct original vertices. */
+static bool valid_skin_vertex_ids(const VArray<int> &ids, const int original_count)
+{
+  if (!ids || ids.size() > original_count) {
+    return false;
+  }
+  int previous = 0;
+  bool increasing = true;
+  for (const int i : ids.index_range()) {
+    const int id = ids[i];
+    if (id <= 0 || id > original_count) {
+      return false;
+    }
+    increasing &= id > previous;
+    previous = id;
+  }
+  if (!increasing) {
+    Set<int> seen;
+    for (const int i : ids.index_range()) {
+      if (!seen.add(ids[i])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 static void init_layer_channels(const Object &ob,
                                 const ListBaseT<bDeformGroup> &groups,
                                 StringRefNull prefix,
@@ -555,21 +584,20 @@ static void init_layer_channels(const Object &ob,
   if (!params.use_dverts || !ob.id.properties) {
     return;
   }
-  /* Topology edits invalidate the authored stack. Topology modifiers, however, propagate
-   * point attributes onto the evaluated vertices that the armature is deforming. */
+  /* Validate provenance on the authored mesh. Upstream modifiers may legitimately duplicate
+   * vertices and propagate their composite channels onto the evaluated mesh. */
   const Mesh *authored = mesh && !(ob.mode & OB_MODE_EDIT) ? BKE_object_get_original_mesh(&ob) :
                                                             mesh;
-  const auto indices = layer_values<int>(authored, bm, prefix, CD_PROP_INT32);
-  if (!indices ||
-      IDP_group_lookup_int(*ob.id.properties, "_skin_vertex_count") != indices.size() ||
-      (mesh && !mesh->attributes().contains(prefix)))
+  if ((mesh && !mesh->attributes().contains(prefix)) ||
+      (authored && authored->attributes().lookup_meta_data(prefix) !=
+                       bke::AttributeMetaData{AttrDomain::Point, AttrType::Int32}))
   {
     return;
   }
-  for (const int i : indices.index_range()) {
-    if (indices[i] != i + 1) {
-      return;
-    }
+  const int original_count = IDP_group_lookup_int(*ob.id.properties, "_skin_vertex_count")
+                                 .value_or(-1);
+  if (!valid_skin_vertex_ids(layer_values<int>(authored, bm, prefix, CD_PROP_INT32), original_count)) {
+    return;
   }
   params.use_layer_channels = true;
   const IDProperty *muted = IDP_GetPropertyTypeFromGroup(ob.id.properties, "_skin_muted", IDP_GROUP);

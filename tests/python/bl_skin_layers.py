@@ -4,8 +4,10 @@
 
 import os
 import tempfile
+import bmesh
 import bpy
 import numpy as np
+from bl_operators import skin_layers as skin
 from bl_operators.skin_layers import read_values, topology_error
 
 
@@ -204,6 +206,102 @@ def run():
     print("PASS layered skin weights, masks, pose coordinates, independent sources, linked duplicates, rename, bake, reload")
 
 
+def check_retained_vertices():
+    bpy.ops.object.select_all(action='DESELECT')
+    mesh = bpy.data.meshes.new("Retained vertices")
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 0, 0), (3, 0, 0), (2, 1, 0), (4, 0, 0)],
+                     [], [(0, 1, 2), (3, 4, 5)])
+    obj = bpy.data.objects.new(mesh.name, mesh)
+    bpy.context.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    obj.modifiers.new("Skin", 'ARMATURE').object = bpy.data.objects["Rig"]
+    obj.vertex_groups.new(name="Clavicle").add(list(range(7)), 1, 'REPLACE')
+    group = obj.vertex_groups.new(name="Upper Arm")
+    bpy.ops.paint.skin_source()
+    bpy.ops.paint.skin_layer_edit(action='ADD')
+    state = obj.skin_layers
+    prefix = state.prefix
+    key = skin.layer_key(state, state.layers[-1])
+    weights = np.linspace(.1, .7, 7, dtype=np.float32)
+    masks = 1 - weights
+    channel = key + "_" + str(group.skin_channel)
+    skin.write_values(mesh, channel, weights)
+    skin.write_values(mesh, key + "_mask", masks)
+    skin.composite(obj)
+
+    def verify(part):
+        assert topology_error(part) is None and part["_skin_source"] == prefix
+        ids = np.array([v.value for v in part.data.attributes[prefix].data]) - 1
+        near(read_values(part.data, channel), weights[ids])
+        near(read_values(part.data, key + "_mask"), masks[ids])
+        near(read_values(part.data, prefix + "_r" + str(part.vertex_groups["Upper Arm"].skin_channel)),
+             weights[ids] * masks[ids])
+        bpy.context.view_layer.update()
+        posed = part.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        near([p.co.x - v.co.x for p, v in zip(posed, part.data.vertices)], 2 * weights[ids] * masks[ids])
+        return ids.tolist()
+
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='DESELECT')
+    bm = bmesh.from_edit_mesh(mesh)
+    bm.verts.ensure_lookup_table()
+    bm.verts[6].select_set(True)
+    bmesh.update_edit_mesh(mesh)
+    bpy.ops.mesh.delete(type='VERT')
+    assert topology_error(obj) is None
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert bpy.ops.paint.skin_influence(bone="Upper Arm") == {'FINISHED'}
+    assert bpy.ops.paint.skin_bone_weights(action='COPY') == {'FINISHED'}
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.sort_elements(type='REVERSE', elements={'VERT'})
+    assert topology_error(obj) is None
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert bpy.ops.paint.skin_bone_weights(action='DELETE') == {'FINISHED'}
+    assert bpy.ops.paint.skin_bone_weights(action='PASTE') == {'FINISHED'}
+    assert verify(obj) == [5, 4, 3, 2, 1, 0]
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='DESELECT')
+    bm = bmesh.from_edit_mesh(mesh)
+    marker = bm.verts.layers.int[prefix]
+    for vert in bm.verts:
+        vert.select_set(vert[marker] > 3)
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(mesh)
+    before = set(bpy.data.objects.keys())
+    assert bpy.ops.mesh.separate(type='SELECTED') == {'FINISHED'}
+    bpy.ops.object.mode_set(mode='OBJECT')
+    name, = set(bpy.data.objects.keys()) - before
+    part = bpy.data.objects[name]
+    assert sorted(verify(obj)) == [0, 1, 2]
+    assert sorted(verify(part)) == [3, 4, 5]
+    # Modifier brush hits use current indices even when every original ID exceeds the part's size.
+    surface = skin.BrushSurface(part, direct=False)
+    bpy.context.view_layer.update()
+    evaluated = part.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    near(surface.source_ids(evaluated.data, np.ones(3, dtype=bool), 0), [0, 1, 2])
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "separated.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        verify(bpy.data.objects["Retained vertices"])
+        part = bpy.data.objects[name]
+        verify(part)
+        bpy.context.view_layer.objects.active = part
+        assert bpy.ops.paint.skin_layer_edit(action='ADD') == {'FINISHED'}
+        assert len(bpy.data.objects["Retained vertices"].skin_layers.layers) == 2
+        ids = part.data.attributes[prefix].data
+        for bad in (ids[1].value, 0, 8):
+            ids[0].value = bad
+            part.data.update()
+            assert topology_error(part)
+            bpy.context.view_layer.update()
+            posed = part.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+            near([v.co.x for v in posed], [v.co.x for v in part.data.vertices])
+
+
 if __name__ == "__main__":
     check_personal_startup()
     run()
+    check_retained_vertices()

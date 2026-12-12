@@ -100,16 +100,21 @@ def topology_error(obj):
         import bmesh
         bm = bmesh.from_edit_mesh(mesh)
         marker = bm.verts.layers.int.get(state.prefix)
-        if marker is None or len(bm.verts) != state.vertex_count:
+        if marker is None or len(bm.verts) > state.vertex_count:
             return "Mesh topology changed"
-        if any(v[marker] != i for i, v in enumerate(bm.verts, 1)):
-            return "Vertex order changed"
-        return None
-    marker = mesh.attributes.get(state.prefix)
-    if marker is None or len(mesh.vertices) != state.vertex_count:
-        return "Mesh topology changed"
-    if not original_vertex_order(marker, state.vertex_count):
-        return "Vertex order changed"
+        ids = np.fromiter((v[marker] for v in bm.verts), dtype=np.int32, count=len(bm.verts))
+    else:
+        marker = mesh.attributes.get(state.prefix)
+        if (marker is None or marker.domain != 'POINT' or marker.data_type != 'INT' or
+                len(mesh.vertices) > state.vertex_count):
+            return "Mesh topology changed"
+        ids = np.empty(len(mesh.vertices), dtype=np.int32)
+        marker.data.foreach_get("value", ids)
+    # IDs refer to the original mesh. Layer, mask and result attributes already follow each point.
+    if ids.size and (ids.min() < 1 or ids.max() > state.vertex_count):
+        return "Mesh contains vertices without an original skin vertex ID"
+    if not np.all(ids[1:] > ids[:-1]) and len(np.unique(ids)) != len(ids):
+        return "Mesh contains duplicate skin vertex IDs"
     return None
 
 

@@ -43,7 +43,9 @@ class BrushSurface:
         self.face_starts = values(mesh.polygons, "loop_start", np.int32)
         self.face_sizes = values(mesh.polygons, "loop_total", np.int32)
         self.corners = values(mesh.loops, "vertex_index", np.int32)
-        fields = ((".source_co", 'POINT', 'FLOAT_VECTOR', "vector", self.reference),
+        # Brush hits index the current editable mesh, while the stack marker retains pre-edit IDs.
+        fields = ((".source_vert", 'POINT', 'INT', "value", np.arange(1, len(mesh.vertices) + 1, dtype=np.int32)),
+                  (".source_co", 'POINT', 'FLOAT_VECTOR', "vector", self.reference),
                   (".source_face", 'FACE', 'INT', "value", np.arange(1, len(mesh.polygons) + 1, dtype=np.int32)))
         changed = False
         for suffix, domain, kind, field, data in fields:
@@ -59,7 +61,7 @@ class BrushSurface:
     def source_ids(self, surface, region, face_index):
         """Map displayed vertices in the dab, including samples between original controls."""
         count = len(self.reference)
-        raw = attribute(surface, self.prefix, 'POINT', 'INT')
+        raw = attribute(surface, self.prefix + ".source_vert", 'POINT', 'INT')
         native = values(surface.vertices, "original_index", np.int32)
         candidate = native if raw is None else raw - 1
         valid = (candidate >= 0) & (candidate < count)

@@ -194,17 +194,26 @@ with tempfile.TemporaryDirectory() as temp:
         x, y = np.array([v.co[:2] for v in edited.data.vertices]).T + .5
         check(edited, .3*x + .7*y, .1 + .4*x + .6*y - .3*np.maximum(0, x+y-1))
     check_interpolated()
-    # A same-count reorder still invalidates the marker and needs spatial matching.
+    # Existing layers follow a reorder. An external file still needs matching vertex order.
+    before_reorder = str(Path(temp) / "before-reorder.json")
+    assert bpy.ops.paint.skin_export_layers(filepath=before_reorder) == {'FINISHED'}
     bm = bmesh.new()
     bm.from_mesh(edited.data)
     bm.verts.sort(key=lambda v: -v.index)
     bm.to_mesh(edited.data)
     bm.free()
-    assert skin.topology_error(edited)
+    assert not skin.topology_error(edited)
+    check_interpolated()
+    try:
+        op(filepath=before_reorder, mode='vertexId')
+    except RuntimeError as error:
+        assert "Vertex order cannot be verified" in str(error)
+    else:
+        raise AssertionError("Index import accepted a reordered mesh")
     edited.data.use_paint_mask_vertex = True
     for i, vertex in enumerate(edited.data.vertices):
         vertex.select = i == 0
-    assert op(filepath=backup, mode='uvSpace') == {'FINISHED'}
+    assert op(filepath=backup, mode='uvSpace', replace_existing=True) == {'FINISHED'}
     assert not skin.topology_error(edited)
     assert [l.name for l in edited.skin_layers.layers] == initial_names
     check_interpolated()

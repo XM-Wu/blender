@@ -1010,6 +1010,8 @@ _zh = {
     "Simulating cloth": "正在模拟布料", "Preparing": "正在准备",
     "Select the cloth mesh and add a cloth set": "选中布料网格后新建布料组",
     "The parent bone is missing from the rig": "骨架中缺少父骨骼",
+    "Travel": "行进", "In Place": "原地", "From Feet": "按脚估算", "Manual": "手动",
+    "Contact Bones": "着地骨骼", "Travel Air Drag": "行进空气阻力", "Set the contact bones in the settings": "请在设置中填写着地骨骼",
 }
 
 

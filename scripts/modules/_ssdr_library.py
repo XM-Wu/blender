@@ -19,7 +19,7 @@ import time
 import bpy
 import numpy as np
 from bpy.app.handlers import persistent
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
 from bpy_extras.anim_utils import action_ensure_channelbag_for_slot
 from mathutils import Matrix
@@ -52,6 +52,17 @@ class SSDR_Clip(bpy.types.PropertyGroup):
     loop: BoolProperty(name="Loop", description="Warm the cloth up over repeated laps and close the SSDR action")
     preroll: IntProperty(name="Preroll", default=30, min=0, max=1000,
                          description="Frames the cloth settles on the first pose before a non-looping action")
+    travel: EnumProperty(
+        name="Travel", default='FEET',
+        description="Move the character through the air while simulating an in-place action. "
+                    "Only the simulation moves: the action, root motion and SSDR bones stay in place",
+        items=(('NONE', "In Place", "Simulate where the action stands"),
+               ('FEET', "From Feet", "Travel at the speed the planted contact bones slide backward, frame by frame"),
+               ('MANUAL', "Manual", "Travel at a constant velocity")))
+    travel_velocity: FloatVectorProperty(name="Velocity", subtype='VELOCITY', unit='VELOCITY', size=3,
+                                         description="Constant travel velocity along the rig's local axes")
+    travel_speed: FloatProperty()
+    travel_peak: FloatProperty()
     baked: PointerProperty(type=bpy.types.Action)
     previous: PointerProperty(type=bpy.types.Action)
     error: StringProperty()
@@ -73,6 +84,12 @@ class SSDR_ClothSet(bpy.types.PropertyGroup):
                             description="Frames sampled evenly from all cached actions to fit the shared skin")
     warmup: IntProperty(name="Minimum Warm-up Laps", min=1, max=64, default=3)
     tolerance: FloatProperty(name="Loop Tolerance", subtype='DISTANCE', precision=5, min=.000001, default=.002)
+    air_drag: FloatProperty(name="Travel Air Drag", default=1., min=0., soft_max=4.,
+                            description="Still-air drag on the cloth of travelling actions. 1 pushes a face moving "
+                                        "square to itself at 5 m/s as hard as gravity pulls it. Blender's own air "
+                                        "damping is far too weak at running speed")
+    feet: StringProperty(name="Contact Bones",
+                         description="Comma-separated rig bones whose heads touch the ground, for travel from feet")
     workers: IntProperty(name="Parallel Simulations", default=max(1, min(4, (os.cpu_count() or 4) // 4)), min=1, max=32)
     cache_dir: StringProperty(name="Cache Folder", subtype='DIR_PATH', options={'PATH_SUPPORTS_BLEND_RELATIVE'},
                               description="Sampled cloth per action. Empty uses Blender's user cache folder")
@@ -157,7 +174,19 @@ def fingerprint(cset, clip):
     return hashlib.sha1(json.dumps([key, cset.source.name, cset.rig.name, cset.bone, clip_range(action),
                                     clip.loop, clip.preroll if not clip.loop else 0,
                                     cset.warmup if clip.loop else 0,
-                                    cset.tolerance if clip.loop else 0]).encode()).hexdigest()
+                                    cset.tolerance if clip.loop else 0, travel_request(cset, clip)]).encode()).hexdigest()
+
+
+def contact_bones(cset):
+    return [n.strip() for n in cset.feet.split(",") if n.strip()]
+
+
+def travel_request(cset, clip):
+    if clip.travel == 'FEET' and contact_bones(cset):
+        return dict(mode='FEET', bones=contact_bones(cset), air=cset.air_drag)
+    if clip.travel == 'MANUAL' and any(clip.travel_velocity):
+        return dict(mode='MANUAL', velocity=list(clip.travel_velocity), air=cset.air_drag)
+    return None
 
 
 def _action_digest(action):
@@ -644,7 +673,7 @@ def clip_request(cset, clip):
     if last - first < (2 if clip.loop else 1):
         raise ValueError(f"{clip.action.name}: the frame range is too short")
     return dict(mode='CLIP', action=clip.action.name, first=first, last=last, loop=clip.loop,
-                preroll=clip.preroll, warmup=cset.warmup, tolerance=cset.tolerance,
+                preroll=clip.preroll, warmup=cset.warmup, tolerance=cset.tolerance, travel=travel_request(cset, clip),
                 fingerprint=fingerprint(cset, clip), out=str(clip_cache(cset, clip)))
 
 
@@ -756,6 +785,7 @@ def bake_steps(context, cset, clips, *, resimulate=False, rebuild=False):
         clip.note = "" if stats.get('settled', True) else (
             f"The loop did not settle in {stats['warmup']} laps (lap-to-lap RMS {stats['drift'] * 1000:.1f} mm); "
             "the seam was blended closed")
+        clip.travel_speed, clip.travel_peak = stats.get('travel_speed', 0.), stats.get('travel_peak', 0.)
         install_action(cset, clip, write_clip_action(cset, clip, data['frames'], rotations, translations))
         clip.rms = float(np.sqrt(np.mean(distances ** 2)))
         clip.peak = float(distances.max())
@@ -863,6 +893,8 @@ class SSDR_OT_set_add(bpy.types.Operator):
             deform = [b for b in rig.data.bones if b.use_deform]
             cset.bone = next((b.name for b in deform if b.name.lower() in {'pelvis', 'hips', 'hip'}),
                              deform[0].name if deform else "")
+            cset.feet = ", ".join(b.name for b in deform
+                                  if re.search(r'foot|ball|toe', b.name, re.I) and not re.search(r'twist|ik', b.name, re.I))
             for action in rig_actions(rig):
                 add_clip(cset, action)
         cfg.set_index = len(cfg.sets) - 1
@@ -1187,6 +1219,11 @@ def draw_library(layout, context):
         col.prop(clip, "loop")
         if not clip.loop:
             col.prop(clip, "preroll")
+        col.prop(clip, "travel")
+        if clip.travel == 'MANUAL':
+            col.prop(clip, "travel_velocity")
+        elif clip.travel == 'FEET' and not contact_bones(cset):
+            col.label(text="Set the contact bones in the settings", icon='ERROR')
         row = box.row(align=True)
         row.operator("ssdr.bake_batch", text="Bake This Action", icon='RENDER_ANIMATION').only_active = True
         row.operator("ssdr.clip_revert", text="", icon='LOOP_BACK')
@@ -1195,6 +1232,9 @@ def draw_library(layout, context):
             mm = 1000 * context.scene.unit_settings.scale_length
             box.label(text=f"RMS {clip.rms * mm:.2f} mm   Max {clip.peak * mm:.2f} mm @ {clip.peak_frame}",
                       translate=False)
+            if clip.travel_peak:
+                box.label(text=f"Travel {clip.travel_speed:.2f} m/s average, {clip.travel_peak:.2f} m/s peak",
+                          icon='TRACKING_FORWARDS', translate=False)
 
 
 def draw_settings(layout, context):
@@ -1218,6 +1258,8 @@ def draw_settings(layout, context):
     col.prop(cset, "fit_frames")
     col.prop(cset, "warmup")
     col.prop(cset, "tolerance")
+    col.prop(cset, "feet")
+    col.prop(cset, "air_drag")
     col.separator()
     if skin_ready(cset):
         col.label(text=f"{len(cset.armature.data.bones)} bones, skin v{cset.skin_version}", translate=False)

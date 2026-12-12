@@ -60,6 +60,8 @@ pelvis = arm.edit_bones.new('pelvis')
 pelvis.head, pelvis.tail = (0, 0, 1), (0, 0, 1.2)
 leg = arm.edit_bones.new('leg')
 leg.head, leg.tail, leg.parent = (0, 0, 1), (0, 0, .2), pelvis
+foot = arm.edit_bones.new('foot')  # contact bone for travel; unkeyed in the first actions
+foot.head, foot.tail = (.1, 0, 0), (.1, .1, 0)
 bpy.ops.object.mode_set(mode='OBJECT')
 for pb in rig.pose.bones:
     pb.rotation_mode = 'QUATERNION'
@@ -92,7 +94,7 @@ bpy.context.view_layer.objects.active = skirt
 assert bpy.ops.ssdr.set_add() == {'FINISHED'}
 cfg = scene.ssdr
 cset = cfg.sets[0]
-assert cset.rig == rig and cset.bone == 'pelvis' and cset.prefix == "ssdr_skirt_"
+assert cset.rig == rig and cset.bone == 'pelvis' and cset.prefix == "ssdr_skirt_" and cset.feet == "foot"
 assert {c.name: c.loop for c in cset.clips} == {"Walk": True, "Jump": False, "Turn": False}
 default = lib.cache_folder(cset)  # empty cache folder: the per-user cache
 assert default.parent.parent == lib.user_cache() and cset.cache_dir == ""
@@ -229,4 +231,47 @@ assert bpy.ops.ssdr.toggle_view() == {'FINISHED'} and cset.view == 'ORIGINAL'
 assert not skirt.hide_get() and cset.skin.hide_get()
 assert [(m.name, m.type, m.show_viewport) for m in skirt.modifiers] == original_modifiers
 print("PASS: file round trip and switch back to the original cloth")
+
+# An in-place jog: the planted foot slides back 0.8 m in 4 frames at 30 fps, 6 m/s.
+rig = bpy.data.objects["Body"]
+jog = make_action(rig, "Jog", [1, 9], [(0, 0), (0, 0)], cyclic=True)
+rig.animation_data.action = jog
+for frame, y, z in ((1, .4, 0), (5, -.4, 0), (9, .4, 0), (7, 0, .25)):
+    rig.pose.bones['foot'].location = (0, y, z)
+    rig.pose.bones['foot'].keyframe_insert('location', frame=frame)
+rig.animation_data.action = None
+for curve in lib.channels(jog):
+    for key in curve.keyframe_points:
+        key.interpolation = 'LINEAR'
+assert bpy.ops.ssdr.clips_add() == {'FINISHED'}
+clips = {c.name: c for c in cset.clips}
+for c in cset.clips:
+    c.use = c.name == "Jog"
+jog_clip = clips["Jog"]
+assert jog_clip.loop and jog_clip.travel == 'FEET'
+
+
+def jog_bake(mode, velocity=(0, 0, 0)):
+    jog_clip.travel, jog_clip.travel_velocity = mode, velocity
+    assert lib.clip_state(cset, jog_clip) != 'BAKED'
+    assert bpy.ops.ssdr.bake_batch() == {'FINISHED'}, jog_clip.error
+    assert jog_clip.baked and not jog_clip.error
+    # Pelvis space: travel drops out, only its effect on the cloth stays. Bone Y is world Z here,
+    # so world Y (the travel direction) is the bone's -Z.
+    return lib.read_cache(lib.clip_cache(cset, jog_clip))['positions'].astype(np.float64).mean(axis=(0, 1))
+
+
+feet = jog_bake('FEET')
+assert 3.5 < jog_clip.travel_speed < 6.5 and 5 < jog_clip.travel_peak < 7, (jog_clip.travel_speed, jog_clip.travel_peak)
+manual = jog_bake('MANUAL', (0, 6, 0))
+assert abs(jog_clip.travel_speed - 6) < 1e-4 and abs(jog_clip.travel_peak - 6) < 1e-4
+still = jog_bake('NONE')
+assert jog_clip.travel_speed == 0 and jog_clip.travel_peak == 0
+cset.air_drag = 0.
+calm = jog_bake('MANUAL', (0, 6, 0))
+cset.air_drag = 1.
+trail = (manual - still)[2], (feet - still)[2], (calm - still)[2]
+assert trail[0] > .05 and trail[1] > .03, f"the skirt must trail behind the travel: {trail}"
+assert trail[0] > 2 * abs(trail[2]), f"still air, not Blender's air damping, makes the trail: {trail}"
+print(f"PASS: simulation-only travel from feet and manual velocity, skirt trails {trail[0] * 1000:.0f} mm")
 tmp.cleanup()

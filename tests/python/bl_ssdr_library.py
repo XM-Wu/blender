@@ -275,3 +275,28 @@ assert trail[0] > .05 and trail[1] > .03, f"the skirt must trail behind the trav
 assert trail[0] > 2 * abs(trail[2]), f"still air, not Blender's air damping, makes the trail: {trail}"
 print(f"PASS: simulation-only travel from feet and manual velocity, skirt trails {trail[0] * 1000:.0f} mm")
 tmp.cleanup()
+
+# Simple Solidify creates opposite faces separated by less than typical SSDR fitting error.
+# Pairs must receive the exact same influences even on curved samples.
+from types import SimpleNamespace
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5, size=.6)
+sheet = bpy.context.object
+thickness = sheet.modifiers.new("Thickness", 'SOLIDIFY')
+thickness.thickness = .0006
+mesh = lib.evaluated_copy(bpy.context, sheet)
+n = len(sheet.data.vertices)
+assert lib.solidify_sheet_size(sheet, mesh) == n
+rest = np.array([v.co[:] for v in mesh.vertices])
+target = np.stack([rest, rest.copy(), rest.copy()])
+target[1, :, 2] += rest[:, 1] ** 2
+target[2, :, 2] -= rest[:, 0] ** 2
+settings = SimpleNamespace(source=sheet, bones=4, iterations=3)
+_, weights = lib.finish_steps(lib.fit_skin_steps(settings, mesh, rest, target))
+assert weights.shape == (2 * n, 4)
+np.testing.assert_array_equal(weights[:n], weights[n:])
+np.testing.assert_allclose(weights.sum(axis=1), 1.)
+assert lib.solidify_sheet_size(sheet, sheet.data) == 0
+sheet.modifiers.new("Later subdivision", 'SUBSURF')
+assert lib.solidify_sheet_size(sheet, mesh) == 0
+bpy.data.meshes.remove(mesh)
+print("PASS: paired Solidify skin weights and fallback for unrelated topology")

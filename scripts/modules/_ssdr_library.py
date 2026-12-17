@@ -316,6 +316,42 @@ def edges_of(mesh):
     return edges.reshape(-1, 2)
 
 
+def solidify_sheet_size(source, mesh):
+    '''Recognize the two ordered sheets from a final Simple Solidify, excluding the rim.'''
+    last = next((m for m in reversed(list(source.modifiers)) if m.show_viewport), None)
+    if not last or last.type != 'SOLIDIFY' or last.solidify_mode != 'EXTRUDE' or last.use_rim_only:
+        return 0
+    n, odd = divmod(len(mesh.vertices), 2)
+    if odd or not n:
+        return 0
+    # Require corresponding faces with opposite winding. Never infer pairs by proximity
+    # in folded cloth, or assume arbitrary later modifiers preserved vertex order.
+    faces = [tuple(p.vertices) for p in mesh.polygons]
+    count = next((i for i, f in enumerate(faces) if max(f) >= n), len(faces))
+    if not count or 2 * count > len(faces):
+        return 0
+    for a, b in zip(faces[:count], faces[count:2 * count]):
+        if tuple(v + n for v in (a[0], *a[:0:-1])) != b:
+            return 0
+    if any(min(f) >= n or max(f) < n for f in faces[2 * count:]):
+        return 0
+    return n
+
+
+def fit_skin_steps(cset, mesh, rest, target):
+    '''Fit the mid-surface once. Keep the original thickness, rim and UVs on the render mesh.'''
+    edges = edges_of(mesh)
+    n = solidify_sheet_size(cset.source, mesh)
+    if n:
+        rest = (rest[:n] + rest[n:]) * .5
+        target = (target[:, :n] + target[:, n:]) * .5
+        edges = edges[(edges < n).all(axis=1)]
+    (pivots, weights, _, _), _ = yield from fit_steps(target, edges, cset.bones, cset.iterations, rest=rest)
+    if n:
+        weights = np.concatenate((weights, weights))
+    return pivots, weights
+
+
 def build_skin(context, cset, mesh, pivots, weights):
     """Create or rebuild the SSDR armature and skin. The armature is bone-parented to the
     rig so its object space equals the parent bone's space."""
@@ -744,8 +780,7 @@ def bake_steps(context, cset, clips, *, resimulate=False, rebuild=False):
             total = sum(len(p) for p in samples.values())
             step = max(1, int(np.ceil(total / cset.fit_frames)))
             target = np.concatenate([p[::step] for p in samples.values()]).astype(np.float64)
-            (pivots, weights, _, _), _ = yield from fit_steps(target, edges_of(mesh), cset.bones,
-                                                              cset.iterations, rest=rest)
+            pivots, weights = yield from fit_skin_steps(cset, mesh, rest, target)
             mesh.vertices.foreach_set('co', rest.astype('f').ravel())
             mesh.update()
             build_skin(context, cset, mesh, pivots, weights)

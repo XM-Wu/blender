@@ -158,6 +158,26 @@ assert mirror.use_nla and [s.action for s in mirror.nla_tracks[0].strips] == [cl
 assert mirror.nla_tracks[0].strips[1].frame_start == 40
 print("PASS: Original/SSDR switch, NLA and active action mirrored onto the SSDR bones")
 
+# Previewing from the visible cloth must drive the body even with NLA tracks present.
+previous = bpy.context.view_layer.objects.active
+bpy.context.view_layer.objects.active = cset.skin
+assert bpy.ops.anim_manager.select_action(action_uid=jump.session_uid, slot_handle=jump.slots[0].handle) == {'FINISHED'}
+scene.frame_set(6)
+assert rig.animation_data.action == jump and mirror.action == clips["Jump"].baked
+assert any(not pb.matrix_basis.is_identity for pb in cset.armature.pose.bones)
+assert bpy.ops.anim_manager.select_action(action_uid=0) == {'FINISHED'}
+assert not rig.animation_data.action and not mirror.action and not mirror.use_nla
+for f in (6, 8):
+    scene.frame_set(f)
+    graph = bpy.context.evaluated_depsgraph_get()
+    evaluated = cset.armature.evaluated_get(graph)
+    assert all(pb.matrix_basis.is_identity for pb in evaluated.pose.bones)
+    np.testing.assert_allclose([v.co[:] for v in cset.skin.evaluated_get(graph).data.vertices], rest, atol=1e-5)
+assert bpy.ops.anim_manager.restore_playback() == {'FINISHED'}
+assert mirror.use_nla and mirror.nla_tracks[0].strips[0].action == clips["Walk"].baked
+bpy.context.view_layer.objects.active = previous
+print("PASS: Animation Manager None resets the SSDR skin and Restore Playback returns to NLA")
+
 # Adding a new action later keeps the bones, the skin and the other bakes.
 bones_before = [(b.name, b.head_local[:]) for b in cset.armature.data.bones]
 walk_bake, jump_bake = clips["Walk"].baked, clips["Jump"].baked

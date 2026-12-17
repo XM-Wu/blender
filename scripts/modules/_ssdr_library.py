@@ -525,6 +525,12 @@ def _strip_signature(strip):
             strip.influence, strip.use_animated_influence)
 
 
+def _reset_bind_pose(arm):
+    # Unlinking an action leaves its last evaluated transforms on the pose channels.
+    for pb in arm.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+
+
 def sync_set(cset):
     """Give the SSDR armature the baked counterpart of whatever drives the rig: its active
     action and every NLA strip. Adding or rearranging body actions needs no SSDR work."""
@@ -551,6 +557,7 @@ def sync_set(cset):
         dst.action_slot = baked.slots[0]
     if not src:
         dst.use_nla = False
+        _reset_bind_pose(arm)
         return
     dst.action_blend_type, dst.action_influence = src.action_blend_type, src.action_influence
     dst.action_extrapolation = src.action_extrapolation
@@ -573,6 +580,9 @@ def sync_set(cset):
             copy.use_animated_influence = strip.use_animated_influence
         new.is_solo = track.is_solo
     dst.use_nla = src.use_nla
+    if not baked and not (dst.use_nla and any(
+            not t.mute and any(not strip.mute for strip in t.strips) for t in dst.nla_tracks)):
+        _reset_bind_pose(arm)
 
 
 def assign_for_action(scene, action):
@@ -592,8 +602,7 @@ def assign_for_action(scene, action):
             ad.action_slot = baked.slots[0]
         else:
             missing.append(cset.name)
-            for pb in cset.armature.pose.bones:
-                pb.location, pb.rotation_quaternion, pb.scale = (0, 0, 0), (1, 0, 0, 0), (1, 1, 1)
+            _reset_bind_pose(cset.armature)
         _sync_signatures.pop(cset.armature.as_pointer(), None)
     return missing
 

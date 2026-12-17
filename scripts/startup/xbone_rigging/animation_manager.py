@@ -14,7 +14,13 @@ def target_rig(context):
         if pinned:
             return pinned if pinned.name in context.view_layer.objects else None
     obj = context.active_object
-    return obj.find_armature() if obj and obj.type != 'ARMATURE' else obj
+    rig = obj.find_armature() if obj and obj.type != 'ARMATURE' else obj
+    # An SSDR skin follows the character's actions through a generated armature.
+    if rig and rig.get("ssdr_set") and hasattr(context.scene, "ssdr"):
+        for cset in context.scene.ssdr.sets:
+            if cset.armature == rig and cset.rig and cset.rig.name in context.view_layer.objects:
+                return cset.rig
+    return rig
 
 
 class ANIMMANAGER_PG_state(PropertyGroup):

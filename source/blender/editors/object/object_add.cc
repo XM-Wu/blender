@@ -1457,6 +1457,65 @@ void OBJECT_OT_xbone_add(wmOperatorType *ot)
   add_generic_props(ot, true);
 }
 
+static bool xbone_to_armature_poll(bContext *C)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (!ED_operator_objectmode(C) || !ob || ob->type != OB_ARMATURE || ob->mode != OB_MODE_OBJECT ||
+      !ID_IS_EDITABLE(ob) || ID_IS_OVERRIDE_LIBRARY(ob) || !ID_IS_EDITABLE(ob->data) ||
+      ID_IS_OVERRIDE_LIBRARY(ob->data))
+  {
+    return false;
+  }
+  const bArmature *arm = id_cast<bArmature *>(ob->data);
+  if (!(arm->flag & ARM_XBONE) || arm->edbo) {
+    return false;
+  }
+  if (ID_REAL_USERS(&arm->id) > 1) {
+    CTX_wm_operator_poll_msg_set(C, "Make the armature data single-user before converting");
+    return false;
+  }
+  return true;
+}
+
+static void xbone_clear_joints(ListBaseT<Bone> &bones)
+{
+  for (Bone &bone : bones) {
+    MEM_delete(bone.xbone_joint);
+    bone.xbone_joint = nullptr;
+    xbone_clear_joints(bone.childbase);
+  }
+}
+
+static wmOperatorStatus xbone_to_armature_exec(bContext *C, wmOperator * /*op*/)
+{
+  Object *ob = CTX_data_active_object(C);
+  bArmature *arm = id_cast<bArmature *>(ob->data);
+  /* Materialize the native head, tail and roll while the joint frames still exist.
+   * Child heads in Blender are relative to the parent tail, not its joint origin. */
+  BKE_armature_where_is(arm);
+  xbone_clear_joints(arm->bonebase);
+  arm->flag &= ~ARM_XBONE;
+
+  /* Armature modifiers use different bone dependencies for XBone. */
+  DEG_relations_tag_update(CTX_data_main(C));
+  DEG_id_tag_update(&arm->id, ID_RECALC_GEOMETRY);
+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
+  WM_event_add_notifier(C, NC_OBJECT | ND_POSE, ob);
+  WM_event_add_notifier(C, NC_GEOM | ND_DATA, arm);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_xbone_to_armature(wmOperatorType *ot)
+{
+  ot->name = "Convert XBone to Native Armature";
+  ot->description = "Convert the active XBone in place, keeping bone axes and animation. "
+                    "Constraints using joint tips may need adjustment";
+  ot->idname = "OBJECT_OT_xbone_to_armature";
+  ot->poll = xbone_to_armature_poll;
+  ot->exec = xbone_to_armature_exec;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
 void OBJECT_OT_armature_add(wmOperatorType *ot)
 {
   /* identifiers */

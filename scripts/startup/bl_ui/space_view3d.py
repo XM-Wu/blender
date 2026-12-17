@@ -3402,6 +3402,8 @@ class VIEW3D_MT_object_context_menu(Menu):
                     'META', 'FONT', 'GREASEPENCIL'
             }:
                 layout.operator_menu_enum("object.convert", "target")
+            elif obj.type == 'ARMATURE' and obj.data.is_xbone:
+                layout.menu("VIEW3D_MT_object_convert", text="Convert To")
 
             if (obj.type in {
                 'MESH',
@@ -3739,7 +3741,10 @@ class VIEW3D_MT_object_convert(Menu):
         layout = self.layout
         ob = context.active_object
 
-        layout.operator_enum("object.convert", "target")
+        if ob and ob.type == 'ARMATURE' and ob.data.is_xbone:
+            layout.operator("object.xbone_to_armature", text="Native Armature", icon='ARMATURE_DATA')
+        else:
+            layout.operator_enum("object.convert", "target")
 
         if ob and ob.type == 'EMPTY':
             # Potrace lib dependency.

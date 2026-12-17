@@ -127,6 +127,7 @@ void OBJECT_OT_transform_to_mouse(wmOperatorType *ot);
 void OBJECT_OT_metaball_add(wmOperatorType *ot);
 void OBJECT_OT_text_add(wmOperatorType *ot);
 void OBJECT_OT_xbone_add(wmOperatorType *ot);
+void OBJECT_OT_xbone_to_armature(wmOperatorType *ot);
 void OBJECT_OT_armature_add(wmOperatorType *ot);
 void OBJECT_OT_empty_add(wmOperatorType *ot);
 void OBJECT_OT_lightprobe_add(wmOperatorType *ot);

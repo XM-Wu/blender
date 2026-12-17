@@ -833,6 +833,12 @@ add_blender_test(
 )
 set_tests_properties(bl_io_xbone_gltf PROPERTIES LABELS "xblender")
 
+add_blender_test(
+  bl_xbone_to_armature
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_xbone_to_armature.py
+)
+set_tests_properties(bl_xbone_to_armature PROPERTIES LABELS "xblender")
+
 if(WITH_IO_FBX)
   add_blender_test(
     bl_io_xbone_fbx

@@ -83,6 +83,7 @@ static void deform_verts(ModifierData *md,
   params.strength = smd->strength;
   params.iterations = smd->iterations;
   params.preserve_volume = smd->preserve_volume;
+  params.preserve_shape = smd->preserve_shape;
   params.pin_boundary = (smd->flag & MOD_VOLUME_SMOOTH_PIN_BOUNDARY) != 0;
   params.use_axis = {(smd->flag & MOD_VOLUME_SMOOTH_X) != 0,
                      (smd->flag & MOD_VOLUME_SMOOTH_Y) != 0,
@@ -107,6 +108,7 @@ static void panel_draw(const bContext * /*C*/, Panel *panel)
   col.prop(ptr, "strength", ui::ITEM_R_SLIDER, std::nullopt, ICON_NONE);
   col.prop(ptr, "iterations", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   col.prop(ptr, "preserve_volume", ui::ITEM_R_SLIDER, std::nullopt, ICON_NONE);
+  col.prop(ptr, "preserve_shape", ui::ITEM_R_SLIDER, std::nullopt, ICON_NONE);
   col.prop(ptr, "pin_boundary", UI_ITEM_NONE, std::nullopt, ICON_NONE);
 
   const ui::eUI_Item_Flag toggles_flag = ui::ITEM_R_TOGGLE | ui::ITEM_R_FORCE_BLANK_DECORATE;

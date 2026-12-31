@@ -19,6 +19,7 @@ namespace blender::geometry {
 struct VolumeSmoothParams {
   float strength = 0.8f;
   float preserve_volume = 1.0f;
+  float preserve_shape = 0.0f;
   int iterations = 4;
   bool pin_boundary = true;
   std::array<bool, 3> use_axis = {true, true, true};

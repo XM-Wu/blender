@@ -4450,6 +4450,13 @@ static void rna_def_modifier_volume_smooth(BlenderRNA *brna)
       prop, "Preserve Volume", "Amount of compensation for shrinkage during smoothing");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
+  prop = RNA_def_property(srna, "preserve_shape", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Preserve Shape",
+                           "Slide vertices along the original surface to preserve local contours");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
   prop = RNA_def_property(srna, "pin_boundary", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_PIN_BOUNDARY);
   RNA_def_property_ui_text(prop, "Pin Boundary", "Keep vertices on open mesh boundaries fixed");

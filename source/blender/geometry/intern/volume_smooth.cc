@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 #include "BLI_array.hh"
 #include "BLI_atomic_disjoint_set.hh"
+#include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_task.hh"
 
+#include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
 
 #include "GEO_volume_smooth.hh"
@@ -21,6 +24,112 @@
 namespace blender::geometry {
 
 namespace {
+
+/* Work relative to the source vertex, which is always one corner of the triangle.
+ * Intersect with any locked coordinate planes before projecting so that snapping to
+ * the surface cannot undo an axis lock. */
+static float3 closest_on_relax_triangle(const float3 &target,
+                                        const float3 &a,
+                                        const float3 &b,
+                                        const float3 &axis)
+{
+  float3 result;
+  for (int k = 0; k < 3; k++) {
+    if (axis[k] != 0.0f || (a[k] == 0.0f && b[k] == 0.0f)) {
+      continue;
+    }
+    if ((a[k] > 0.0f && b[k] > 0.0f) || (a[k] < 0.0f && b[k] < 0.0f)) {
+      return float3(0);
+    }
+    /* The plane cuts the triangle along a segment starting at the source vertex. */
+    float3 end = math::interpolate(a, b, a[k] / (a[k] - b[k]));
+    end[k] = 0.0f;
+    if (end != end * axis) {
+      return float3(0);
+    }
+    closest_to_line_segment_v3(result, target, float3(0), end);
+    return result;
+  }
+  closest_on_tri_to_point_v3(result, target, float3(0), a, b);
+  return result;
+}
+
+/** The original one-ring keeps vertices on their own sheet, even across thin folds.
+ * Index triangle corners rather than faces to keep work linear on large n-gons. */
+class RelaxSurface {
+  Array<float3> original_;
+  Array<float3> normals_;
+  Array<int3> triangles_;
+  Array<int> offsets_, indices_;
+
+ public:
+  RelaxSurface(const Span<float3> positions,
+               const OffsetIndices<int> faces,
+               const Span<int> corner_verts)
+      : original_(positions),
+        normals_(positions.size()),
+        triangles_(corner_verts.size() - 2 * faces.size())
+  {
+    bke::mesh::corner_tris_calc(positions, faces, corner_verts, triangles_);
+    for (int3 &tri : triangles_) {
+      tri = int3(corner_verts[tri[0]], corner_verts[tri[1]], corner_verts[tri[2]]);
+    }
+    const GroupedSpan<int> corners = bke::mesh::build_vert_to_corner_map(
+        triangles_.as_span().cast<int>(), positions.size(), offsets_, indices_);
+    threading::parallel_for(positions.index_range(), 1024, [&](const IndexRange range) {
+      for (const int i : range) {
+        /* Angle weighting avoids favoring one diagonal on triangulated quads. */
+        float3 normal(0);
+        for (const int corner : corners[i]) {
+          const int3 &tri = triangles_[corner / 3];
+          const float3 a = original_[tri[(corner + 1) % 3]] - original_[i];
+          const float3 b = original_[tri[(corner + 2) % 3]] - original_[i];
+          const float3 cross = math::cross(a, b);
+          const float area = math::length(cross);
+          if (area > 0.0f) {
+            normal += (cross / area) * std::atan2(area, math::dot(a, b));
+          }
+        }
+        normals_[i] = math::normalize(normal);
+      }
+    });
+  }
+
+  void constrain(const Span<float> weights,
+                 const Span<bool> pinned,
+                 const float3 &axis,
+                 const float factor,
+                 MutableSpan<float3> positions) const
+  {
+    const GroupedSpan<int> corners(OffsetIndices<int>(offsets_), indices_);
+    threading::parallel_for(positions.index_range(), 512, [&](const IndexRange range) {
+      for (const int i : range) {
+        if (pinned[i] || (!weights.is_empty() && weights[i] == 0.0f) || corners[i].is_empty()) {
+          continue;
+        }
+        /* Remove inward motion before looking for the nearest triangle. Otherwise a
+         * symmetric peak can slide down an arbitrary side even with no tangential motion. */
+        const float3 normal = math::normalize(normals_[i] * axis);
+        const float3 offset = positions[i] - original_[i];
+        const float3 target = offset - normal * math::dot(normal, offset);
+        float3 best(0);
+        float best_distance = math::length_squared(target);
+        for (const int corner : corners[i]) {
+          const int3 &tri = triangles_[corner / 3];
+          const float3 a = original_[tri[(corner + 1) % 3]] - original_[i];
+          const float3 b = original_[tri[(corner + 2) % 3]] - original_[i];
+          const float3 candidate = closest_on_relax_triangle(target, a, b, axis);
+          const float distance = math::distance_squared(target, candidate);
+          if (distance < best_distance) {
+            best_distance = distance;
+            best = candidate;
+          }
+        }
+        positions[i] = original_[i] + math::interpolate(offset, best, factor);
+      }
+    });
+  }
+};
 
 struct SmoothIsland {
   double3 center = double3(0);
@@ -225,6 +334,10 @@ void volume_smooth(const Span<int2> edges,
    * Laplacian L. This suppresses high frequencies without first-order shrinkage.
    * Its eigenvalues are in [-4, 0], so keep the step well below 0.5. */
   const float3 step = axis * (0.32f * params.strength);
+  std::optional<RelaxSurface> surface;
+  if (params.preserve_shape > 0.0f && !faces.is_empty()) {
+    surface.emplace(positions, faces, corner_verts);
+  }
   Array<float3> delta(verts_num);
   Array<float3> normals(has_volume ? verts_num : 0);
   Array<float3> motion(has_volume ? verts_num : 0, float3(0));
@@ -278,16 +391,21 @@ void volume_smooth(const Span<int2> edges,
       apply_constrained_step(
           island_ids, normals, motion, weights, params.preserve_volume, islands, positions);
     }
+    if (surface) {
+      surface->constrain(weights, pinned, axis, params.preserve_shape, positions);
+    }
   }
 
-  if (has_volume) {
-    /* Correct the small remaining volume error once, independently on each closed island. */
+  if (has_volume && params.preserve_shape < 1.0f) {
+    /* Fade out the final scale correction as the surface constraint becomes stronger.
+     * At full shape preservation the last projection takes precedence. */
     measure_volumes(faces, corner_verts, island_ids, positions, islands, {});
     for (SmoothIsland &island : islands) {
       if (island.volume * island.target_volume > 0.0) {
         /* Limit amplification for nearly degenerate or self-intersecting geometry. */
         const double scale = std::cbrt(island.target_volume / island.volume);
-        island.scale += island.influence * float(std::clamp(scale, 0.5, 2.0) - 1.0);
+        island.scale += island.influence * (1.0f - params.preserve_shape) *
+                        float(std::clamp(scale, 0.5, 2.0) - 1.0);
       }
     }
     threading::parallel_for(positions.index_range(), 2048, [&](const IndexRange range) {

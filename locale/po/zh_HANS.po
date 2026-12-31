@@ -171243,3 +171243,16 @@ msgstr "沿局部 Z 轴平滑"
 
 msgid "Use vertex weights to control smoothing"
 msgstr "用顶点组权重控制平滑强度"
+
+msgctxt "Operator"
+msgid "Shape Relax"
+msgstr "形态维持平滑"
+
+msgid "Redistribute selected vertices along the original surface"
+msgstr "沿原始表面均匀排布选中的顶点"
+
+msgid "Preserve Shape"
+msgstr "维持形态"
+
+msgid "Slide vertices along the original surface to preserve local contours"
+msgstr "让顶点沿原始表面滑动，尽量保持局部轮廓"

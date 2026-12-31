@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Volume retention, edit selection and modifier masks for Volume Smooth."""
+"""Volume retention, surface relaxation, edit selection and masks for Volume Smooth."""
 
 from math import cos, sin, sqrt, tau
 from pathlib import Path
@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import bmesh
 import bpy
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 
 def evaluated_mesh(obj):
@@ -21,6 +22,12 @@ def evaluated_mesh(obj):
 
 def positions(mesh):
     return [v.co.copy() for v in mesh.vertices]
+
+
+def surface_error(mesh, points):
+    triangles = [f.vertices[:] for f in mesh.polygons]
+    surface = BVHTree.FromPolygons(positions(mesh), triangles, all_triangles=True)
+    return max(surface.find_nearest(p)[3] for p in points)
 
 
 def test_volume():
@@ -46,6 +53,7 @@ def test_volume():
     initial, noise = measure(obj.data)
     mod = obj.modifiers.new("Volume Smooth", 'VOLUME_SMOOTH')
     volume, filtered = measure(evaluated_mesh(obj))
+    deviation = surface_error(obj.data, positions(evaluated_mesh(obj)))
     mod.preserve_volume = 0.0
     uncorrected, _ = measure(evaluated_mesh(obj))
     print(f"Volume Smooth: volume change {volume / initial - 1:+.6%}, "
@@ -54,11 +62,20 @@ def test_volume():
     assert abs(volume / initial - 1) < 0.001
     assert abs(volume - initial) < abs(uncorrected - initial)
 
+    # A mixed setting should retain volume and stay closer to the surface while smoothing.
+    mod.preserve_volume = 1.0
+    mod.preserve_shape = 0.5
+    result = evaluated_mesh(obj)
+    mixed_volume, mixed_noise = measure(result)
+    assert abs(mixed_volume / initial - 1) < 0.001
+    assert filtered < mixed_noise < noise
+    assert 1e-4 < surface_error(obj.data, positions(result)) < deviation
+    mod.preserve_shape = 0.0
+
     # Masking a single point should not turn off compensation for the rest of the shell.
     group = obj.vertex_groups.new(name="All but one")
     group.add(list(range(1, len(obj.data.vertices))), 1.0, 'REPLACE')
     mod.vertex_group = group.name
-    mod.preserve_volume = 1.0
     result = evaluated_mesh(obj)
     assert result.vertices[0].co == obj.data.vertices[0].co
     volume, filtered = measure(result)
@@ -71,12 +88,20 @@ def test_volume():
     mod.strength *= 0.5
     assert max((p - q).length for p, q in zip(partial, positions(evaluated_mesh(obj)))) < 1e-5
 
+    # Full surface retention takes priority even after closed-shell volume correction.
+    mod.preserve_shape = 1.0
+    combined = positions(evaluated_mesh(obj))
+    assert combined != positions(obj.data)
+    assert surface_error(obj.data, combined) < 1e-5
 
-def grid():
+
+def grid(*, triangles=False):
     # One spike, one loose vertex and a planar open border.
     coords = [(x, y, 0) for y in range(5) for x in range(5)] + [(8, 8, 8)]
     coords[12] = (2.25, 1.75, 1)
     faces = [(i, i + 1, i + 6, i + 5) for i in range(20) if i % 5 != 4]
+    if triangles:
+        faces = [tri for a, b, c, d in faces for tri in ((a, b, c), (a, c, d))]
     mesh = bpy.data.meshes.new("Grid")
     mesh.from_pydata(coords, [], faces)
     mesh.update()
@@ -85,6 +110,78 @@ def grid():
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
     return obj
+
+
+def test_relax_spacing():
+    obj = grid()
+    obj.data.vertices[12].co.z = 0
+    obj.data.update()
+    original = positions(obj.data)
+    # The reference surface must include any upstream deformation.
+    shift = obj.modifiers.new("Shift", 'DISPLACE')
+    shift.direction = 'Z'
+    shift.mid_level = 0.0
+    shift.strength = 0.25
+    mod = obj.modifiers.new("Relax", 'VOLUME_SMOOTH')
+    mod.preserve_volume = 0.0
+    mod.preserve_shape = 1.0
+    relaxed = positions(evaluated_mesh(obj))
+
+    def spacing_error(points):
+        edges = (e.vertices for e in obj.data.edges)
+        return sum(((points[a] - points[b]).length - 1) ** 2 for a, b in edges)
+
+    ratio = spacing_error(relaxed) / spacing_error(original)
+    print(f"Shape Relax: summed squared edge length error decreased by {1 - ratio:.2%}")
+    assert ratio < 0.5
+    assert all(p.z + 0.25 == q.z for p, q in zip(original, relaxed))
+
+
+def test_shape_relax():
+    bpy.ops.object.select_all(action='DESELECT')
+    obj = grid(triangles=True)
+    for v in obj.data.vertices[:25]:
+        x, y, _ = v.co
+        v.co.z = 0.2 * ((x - 2) ** 2 + (y - 2) ** 2)
+    obj.data.update()
+    original = positions(obj.data)
+    mod = obj.modifiers.new("Relax", 'VOLUME_SMOOTH')
+    assert mod.preserve_shape == 0.0 and mod.preserve_volume == 1.0
+    mod.preserve_volume = 0.0
+    errors = []
+    for shape in (0.0, 0.5, 1.0):
+        mod.preserve_shape = shape
+        relaxed = positions(evaluated_mesh(obj))
+        errors.append(surface_error(obj.data, relaxed[:25]))
+    print(f"Shape Relax: maximum distance to input surface at 0%, 50%, 100%: {errors}")
+    assert errors[0] > errors[1] > 1e-4 and errors[2] < 1e-5
+    assert (relaxed[12] - original[12]).length > 0.01
+    assert relaxed[-1] == original[-1]
+    for i in range(25):
+        if i % 5 in {0, 4} or i // 5 in {0, 4}:
+            assert relaxed[i] == original[i]
+
+    group = obj.vertex_groups.new(name="Center")
+    group.add([12], 1.0, 'REPLACE')
+    mod.vertex_group = group.name
+    mod.use_x = False
+    masked = positions(evaluated_mesh(obj))
+    assert {i for i, p in enumerate(masked) if p != original[i]} == {12}
+    assert masked[12].x == original[12].x
+    assert surface_error(obj.data, masked[:25]) < 1e-5
+    obj.modifiers.remove(mod)
+
+    # Both edit entries must agree with the same modifier on the same input.
+    for op, settings in ((bpy.ops.mesh.shape_relax, {}),
+                         (bpy.ops.mesh.volume_smooth, dict(preserve_shape=1.0, preserve_volume=0.0))):
+        for v, co in zip(obj.data.vertices, original):
+            v.co = co
+        obj.data.update()
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        assert op(**settings) == {'FINISHED'}
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert max((p - q).length for p, q in zip(positions(obj.data), relaxed)) < 1e-5
 
 
 def test_islands():
@@ -210,6 +307,7 @@ def test_modifier():
     mod.invert_vertex_group = True
     mod.use_x = mod.use_y = False
     mod.preserve_volume = 0.5
+    mod.preserve_shape = 0.25
     inverted = positions(evaluated_mesh(obj))
     assert inverted[12] == original[12]
     assert all(p.xy == q.xy for p, q in zip(original, inverted))
@@ -223,7 +321,7 @@ def test_modifier():
         obj = bpy.data.objects[name]
         mod = obj.modifiers[0]
         assert mod.type == 'VOLUME_SMOOTH' and mod.vertex_group == "Mask" and mod.invert_vertex_group
-        assert not mod.pin_boundary and mod.preserve_volume == 0.5
+        assert not mod.pin_boundary and mod.preserve_volume == 0.5 and mod.preserve_shape == 0.25
         assert positions(evaluated_mesh(obj)) == inverted
 
 
@@ -233,4 +331,6 @@ test_islands()
 test_hidden_vertex()
 test_edit_selection('VERT')
 test_edit_selection('FACE')
+test_relax_spacing()
+test_shape_relax()
 test_modifier()

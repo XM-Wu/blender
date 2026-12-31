@@ -788,9 +788,11 @@ struct VolumeSmoothModifierData {
   ModifierData modifier;
   float strength = 0.8f;
   float preserve_volume = 1.0f;
+  float preserve_shape = 0.0f;
   int iterations = 4;
   VolumeSmoothModifierFlag flag = MOD_VOLUME_SMOOTH_X | MOD_VOLUME_SMOOTH_Y | MOD_VOLUME_SMOOTH_Z |
                                   MOD_VOLUME_SMOOTH_PIN_BOUNDARY;
+  char _pad[4] = {};
   char defgrp_name[/*MAX_VGROUP_NAME*/ 64] = "";
 };
 

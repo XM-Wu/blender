@@ -2878,7 +2878,7 @@ void MESH_OT_vertices_smooth(wmOperatorType *ot)
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name Volume Smooth Operator
+/** \name Volume Smooth and Shape Relax Operators
  * \{ */
 
 static void edbm_volume_smooth(BMesh &bm, const geometry::VolumeSmoothParams &params)
@@ -2914,6 +2914,7 @@ static wmOperatorStatus edbm_volume_smooth_exec(bContext *C, wmOperator *op)
   params.strength = RNA_float_get(op->ptr, "strength");
   params.iterations = RNA_int_get(op->ptr, "iterations");
   params.preserve_volume = RNA_float_get(op->ptr, "preserve_volume");
+  params.preserve_shape = RNA_float_get(op->ptr, "preserve_shape");
   params.pin_boundary = RNA_boolean_get(op->ptr, "pin_boundary");
   params.use_axis[0] = RNA_boolean_get(op->ptr, "use_x");
   params.use_axis[1] = RNA_boolean_get(op->ptr, "use_y");
@@ -2952,16 +2953,13 @@ static wmOperatorStatus edbm_volume_smooth_exec(bContext *C, wmOperator *op)
   return finished ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
 }
 
-void MESH_OT_volume_smooth(wmOperatorType *ot)
+static void edbm_volume_smooth_operator(wmOperatorType *ot,
+                                        const geometry::VolumeSmoothParams &defaults)
 {
-  ot->name = "Volume Smooth";
-  ot->description = "Smooth selected vertices while reducing volume loss";
-  ot->idname = "MESH_OT_volume_smooth";
   ot->exec = edbm_volume_smooth_exec;
   ot->poll = ED_operator_editmesh;
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
-  const geometry::VolumeSmoothParams defaults;
   RNA_def_float_factor(ot->srna,
                        "strength",
                        defaults.strength,
@@ -2989,6 +2987,15 @@ void MESH_OT_volume_smooth(wmOperatorType *ot)
                        "Amount of compensation for shrinkage",
                        0.0f,
                        1.0f);
+  RNA_def_float_factor(ot->srna,
+                       "preserve_shape",
+                       defaults.preserve_shape,
+                       0.0f,
+                       1.0f,
+                       "Preserve Shape",
+                       "Slide vertices along the original surface to preserve local contours",
+                       0.0f,
+                       1.0f);
   RNA_def_boolean(ot->srna,
                   "pin_boundary",
                   defaults.pin_boundary,
@@ -2997,6 +3004,26 @@ void MESH_OT_volume_smooth(wmOperatorType *ot)
   RNA_def_boolean(ot->srna, "use_x", defaults.use_axis[0], "X-Axis", "Smooth along the X axis");
   RNA_def_boolean(ot->srna, "use_y", defaults.use_axis[1], "Y-Axis", "Smooth along the Y axis");
   RNA_def_boolean(ot->srna, "use_z", defaults.use_axis[2], "Z-Axis", "Smooth along the Z axis");
+}
+
+void MESH_OT_volume_smooth(wmOperatorType *ot)
+{
+  ot->name = "Volume Smooth";
+  ot->description = "Smooth selected vertices while reducing volume loss";
+  ot->idname = "MESH_OT_volume_smooth";
+  edbm_volume_smooth_operator(ot, {});
+}
+
+void MESH_OT_shape_relax(wmOperatorType *ot)
+{
+  ot->name = "Shape Relax";
+  ot->description = "Redistribute selected vertices along the original surface";
+  ot->idname = "MESH_OT_shape_relax";
+
+  geometry::VolumeSmoothParams defaults;
+  defaults.preserve_volume = 0.0f;
+  defaults.preserve_shape = 1.0f;
+  edbm_volume_smooth_operator(ot, defaults);
 }
 
 /** \} */

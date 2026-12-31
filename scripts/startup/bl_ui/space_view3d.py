@@ -4907,6 +4907,7 @@ class VIEW3D_MT_edit_mesh_context_menu(Menu):
             col.operator("transform.vertex_random", text="Randomize Vertices").offset = 0.1
             col.operator("mesh.vertices_smooth", text="Smooth Vertices").factor = 0.5
             col.operator("mesh.volume_smooth")
+            col.operator("mesh.shape_relax")
             col.operator_context = 'INVOKE_REGION_WIN'
             col.operator("mesh.vertices_smooth_laplacian", text="Smooth Laplacian")
 
@@ -5018,6 +5019,7 @@ class VIEW3D_MT_edit_mesh_context_menu(Menu):
             col.operator("mesh.inset")
             col.operator("mesh.poke")
             col.operator("mesh.volume_smooth")
+            col.operator("mesh.shape_relax")
 
             if selected_faces_len >= 2:
                 col.operator("mesh.bridge_edge_loops", text="Bridge Faces")
@@ -5128,6 +5130,7 @@ class VIEW3D_MT_edit_mesh_vertices(Menu):
         layout.operator_context = 'EXEC_REGION_WIN'
         layout.operator("mesh.vertices_smooth", text="Smooth Vertices").factor = 0.5
         layout.operator("mesh.volume_smooth")
+        layout.operator("mesh.shape_relax")
         layout.operator("mesh.vertices_smooth_laplacian", text="Smooth Vertices (Laplacian)")
         layout.operator_context = 'INVOKE_REGION_WIN'
 
@@ -5271,6 +5274,7 @@ class VIEW3D_MT_edit_mesh_faces(Menu):
         layout.operator("mesh.solidify", text="Solidify Faces")
         layout.operator("mesh.wireframe")
         layout.operator("mesh.volume_smooth")
+        layout.operator("mesh.shape_relax")
 
         layout.separator()
 

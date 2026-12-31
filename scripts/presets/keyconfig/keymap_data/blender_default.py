@@ -9443,8 +9443,11 @@ def generate_keymaps(params=None):
               {"properties": [("name", "builtin.retopo_tweak")]}),
              *[("retopology.loop_insert", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": ctrl}, None)
                for ctrl in (False, True)],
-             *[("retopology.loop_count", {"type": key, "value": 'PRESS', "ctrl": True},
-                {"properties": [("step", step)]}) for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1))],
+             *[("retopology.contour_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', **mods}, None)
+               for mods in ({}, {"shift": True}, {"ctrl": True})],
+             *[(operator, {"type": key, "value": 'PRESS', "ctrl": True}, {"properties": [("step", step)]})
+               for operator in ("retopology.loop_count", "retopology.contour_count")
+               for key, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1))],
              *[("retopology.select_paint", {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": subtract}, None)
                for subtract in (False, True)],
              ("retopology.polystrip_controls", {"type": 'C', "value": 'PRESS', "alt": True}, None),

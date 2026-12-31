@@ -3697,7 +3697,12 @@ def _retopology_tools():
         elif tool.idname == "builtin.retopo_loops":
             layout.prop(context.scene, "retopology_loop_cuts")
         elif tool.idname == "builtin.retopo_contours":
-            layout.prop(context.scene, "retopology_spans")
+            from bl_operators import retopology
+            preview = retopology._PREVIEW
+            if preview and preview["tool"] == 'Contours' and preview["object"] == context.object:
+                layout.label(text=retopology.contours.count_label(preview), translate=False)
+            else:
+                layout.prop(context.scene, "retopology_spans")
         elif tool.idname == "builtin.retopo_polypen":
             layout.prop(context.scene, "retopology_pen_mode", text="")
         elif tool.idname in {"builtin.retopo_polystrips", "builtin.retopo_relax", "builtin.retopo_tweak"}:

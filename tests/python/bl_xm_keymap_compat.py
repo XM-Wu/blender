@@ -61,6 +61,10 @@ assert {(k.type, k.shift, k.properties.domain) for k in retopo
 assert [k.type for k in retopo if k.active and k.idname == 'retopology.select_path'
         and k.value == 'PRESS' and k.ctrl and k.shift and not (k.alt or k.oskey)] == ['LEFTMOUSE']
 items = configs.active.keymaps["3D View Tool: Retopology"].keymap_items
+assert {(k.type, k.shift, k.ctrl) for k in items if k.active and k.idname == 'retopology.contour_draw'} == {
+    ('LEFTMOUSE', False, False), ('LEFTMOUSE', True, False), ('LEFTMOUSE', False, True)}
+assert {(k.type, k.ctrl, k.properties.step) for k in items if k.active and k.idname == 'retopology.contour_count'} == {
+    ('WHEELUPMOUSE', True, 1), ('WHEELDOWNMOUSE', True, -1)}
 assert {(k.type, k.shift, k.properties.step) for k in items
         if k.idname == 'retopology.strokes_radius' and k.type in {'LEFT_BRACKET', 'RIGHT_BRACKET'}} == {
     (key, shift, step) for key, step in (('LEFT_BRACKET', -1), ('RIGHT_BRACKET', 1)) for shift in (False, True)

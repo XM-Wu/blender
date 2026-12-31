@@ -2,6 +2,7 @@
 """Topology operations in the local space of the editable Retopo Mesh."""
 
 import bmesh
+import numpy as np
 
 
 def from_mesh(mesh):
@@ -135,14 +136,71 @@ def add_row(bm, points, closed, normal, rows=1, project=None):
     return row
 
 
-def contour(source, origin, plane_normal, count):
-    # The cut is made in a detached copy of the evaluated source. Only the
-    # connected section under the stroke is sampled (e.g. one finger).
+def _contour_mesh(bm, source, origin, plane_normal, epsilon):
+    """Copy only polygons touched by the plane into the detached BMesh."""
+    if len(source.polygons) < 2048:
+        bm.from_mesh(source)
+        return
+
+    from _bpy import retopology_buffers
+
+    # Fresh evaluated buffers also cover deformations with unchanged topology.
+    # Triangles are only a broad phase; bisect the original polygons so no
+    # tessellation diagonals appear in the section, even on non-planar quads.
+    positions, edges, triangles, faces = retopology_buffers(source)
+    coords = np.frombuffer(positions, np.float32).reshape(-1, 3)
+    triangles = np.frombuffer(triangles, np.int32).reshape(-1, 3)
+    faces = np.frombuffer(faces, np.int32)
+    normal = np.asarray(plane_normal, dtype=np.float32)
+    offset = np.dot(normal, np.asarray(origin, dtype=np.float32))
+    distance = np.einsum("ij,j->i", coords, normal) - offset
+    # Allow for different rounding in Blender's float plane test.
+    scale = np.abs(coords).max() * np.abs(normal).sum() + abs(offset)
+    margin = epsilon + 4 * np.finfo(np.float32).eps * scale
+    sides = (distance <= margin).astype(np.uint8)
+    sides |= (distance >= -margin).astype(np.uint8) << 1
+    flags = sides[triangles]
+    touched = (flags[:, 0] | flags[:, 1] | flags[:, 2]) == 3
+    indices = np.unique(faces[touched])
+    if len(indices) > len(source.polygons) // 8:
+        # For a nearly coplanar mesh, bulk conversion is faster.
+        bm.from_mesh(source)
+        return
+
+    verts = {}
+
+    def vertex(i):
+        if i not in verts:
+            verts[i] = bm.verts.new(coords[i])
+        return verts[i]
+
+    for i in indices:
+        bm.faces.new([vertex(v) for v in source.polygons[int(i)].vertices])
+    # Coplanar loose edges are also part of BMesh's cut.
+    near = sides == 3
+    if np.count_nonzero(near) >= 2:
+        edges = np.frombuffer(edges, np.int32).reshape(-1, 2)
+        for a, b in edges[near[edges[:, 0]] & near[edges[:, 1]]]:
+            edge(bm, vertex(int(a)), vertex(int(b)))
+    bm.normal_update()
+
+
+def _section_distance(a, b, origin):
+    direction = b - a
+    if not direction.length_squared:
+        return (origin - a).length_squared
+    t = (origin - a).dot(direction) / direction.length_squared
+    return (a.lerp(b, max(0., min(1., t))) - origin).length_squared
+
+
+def contour_section(source, origin, plane_normal):
+    """Return the ordered vertices of the nearest closed section, independent of sample count."""
     bm = bmesh.new()
     try:
-        bm.from_mesh(source)
+        epsilon = 1e-6
+        _contour_mesh(bm, source, origin, plane_normal, epsilon)
         cut = bmesh.ops.bisect_plane(
-            bm, geom=[*bm.verts, *bm.edges, *bm.faces], dist=1e-6,
+            bm, geom=[*bm.verts, *bm.edges, *bm.faces], dist=epsilon,
             plane_co=origin, plane_no=plane_normal,
         )["geom_cut"]
         pending = {e for e in cut if isinstance(e, bmesh.types.BMEdge)}
@@ -159,13 +217,25 @@ def contour(source, origin, plane_normal, count):
                             todo.append(other)
             ordered, closed = chain(group)
             if ordered and closed:
-                distance = min((v.co - origin).length_squared for v in ordered)
+                distance = min(_section_distance(ordered[i - 1].co, v.co, origin) for i, v in enumerate(ordered))
                 sections.append((distance, ordered))
         if not sections:
             raise ValueError("Draw across a closed surface section")
-        return sample([v.co for v in min(sections, key=lambda item: item[0])[1]], count, True)
+        # Set iteration order depends on BMesh allocation. Break distance ties
+        # consistently, then fix the sample phase and winding across strokes.
+        _, closest = min(sections, key=lambda item: (item[0], min(v.co[:] for v in item[1])))
+        points = [v.co.copy() for v in closest]
+        first = min(range(len(points)), key=lambda i: ((points[i] - origin).length_squared, points[i][:]))
+        points = points[first:] + points[:first]
+        if points[1][:] > points[-1][:]:
+            points[1:] = reversed(points[1:])
+        return points
     finally:
         bm.free()
+
+
+def contour(source, origin, plane_normal, count):
+    return sample(contour_section(source, origin, plane_normal), count, True)
 
 
 def split_crossings(bm, crossings, project, *, endpoints=()):

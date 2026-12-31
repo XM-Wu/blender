@@ -4,6 +4,7 @@
 Lines are distinct graph edges: two different curves between the same two
 nodes can legitimately bound a lens. Crossings without a node do not weld.
 """
+from collections import Counter
 from math import atan2
 from mathutils import Vector
 import numpy as np
@@ -278,16 +279,18 @@ def refine_regions(lines, patches, project_2d=None, *, normal=None):
 def resolve_regions(lines, patches, project_2d=None, *, normal=None):
     """Also recover missing neighbors; preserve previously recognized regions and their settings."""
     result = list(refine_regions(lines, patches, project_2d, normal=normal))
-    if not result:
-        return result
     uses = {}
     known = {}
-    for patch in result:
+
+    def register(patch):
         cycle = patch['sides']
         key = patch_key(cycle)
         known[key] = dict(cycle)
         for k, rev in cycle:
             uses.setdefault(k, []).append((key, rev))
+
+    for patch in result:
+        register(patch)
     unused = set(lines) - uses.keys()
     if not unused:
         return result
@@ -296,11 +299,39 @@ def resolve_regions(lines, patches, project_2d=None, *, normal=None):
         a,b = line['nodes']
         graph.setdefault(a, []).append((k,b))
         graph.setdefault(b, []).append((k,a))
-    if not unused.difference(_bridges(graph)):
+    bridges = _bridges(graph)
+    unclaimed = unused - bridges
+    if not unclaimed:
         return result  # A dangling stroke cannot complete a region.
+
+    # Along a clipped seam several guides can start in the same direction.
+    # This can leave an entire component without a recognized face to grow
+    # from. Never seed a second perimeter in an already recognized component.
+    stack = list({n for k in uses for n in lines[k]['nodes']})
+    while stack:
+        for k, other in graph[stack.pop()]:
+            if k in unclaimed:
+                unclaimed.remove(k)
+                stack.append(other)
+
     sampled = _sampled_lines(lines)
     for field in ((normal, None) if normal is not None else (None,)):
         cycles = {patch_key(c): c for c in discover(sampled, project_2d, normal=field)}
+        if unclaimed and field is normal:
+            # Use division spacing for the ordering at junctions, but require
+            # an intact original outline for the first face. A coarse sampling
+            # alone can hide a crossing. The usual shared-edge checks below
+            # then recover its neighbors, including the clipped divider.
+            counts = Counter(k for key in cycles for k in key)
+            for key, cycle in cycles.items():
+                if not unclaimed.issuperset(key) or any(k in uses for k in key):
+                    continue
+                if not any(counts[k] == 2 for k in key):
+                    continue
+                if not discover({k: lines[k] for k in key}, project_2d, normal=field):
+                    continue
+                result.append(dict(sides=cycle, pattern=0, enabled=True))
+                register(result[-1])
         # Expand from a known adjacent face in this chart. This prevents an
         # outer perimeter in a different projection from becoming a duplicate face.
         pending = list(cycles.keys() - known.keys())
@@ -320,9 +351,7 @@ def resolve_regions(lines, patches, project_2d=None, *, normal=None):
                 if flips.pop():
                     cycle = [(k,not rev) for k,rev in reversed(cycle)]
                 result.append(dict(sides=cycle,pattern=0,enabled=True))
-                known[key] = dict(cycle)
-                for k,rev in cycle:
-                    uses.setdefault(k,[]).append((key,rev))
+                register(result[-1])
                 added.append(key)
             if not added:
                 break

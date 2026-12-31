@@ -21,6 +21,7 @@ from . import retopology_patch as patch_tool
 from . import retopology_polystrips as strips
 from . import retopology_bevel as bevel_tool
 from . import retopology_loops as loops
+from . import retopology_contours as contours
 from .retopology_slide import RETOPOLOGY_OT_slide
 from .retopology_select import RETOPOLOGY_OT_select_linked_pick, RETOPOLOGY_OT_select_paint
 from . import retopology_settings as mesh_settings
@@ -31,7 +32,7 @@ from .retopology_cleanup import RETOPOLOGY_OT_cleanup
 TOOLS = (
     ("Select", "ops.retopology.select", "Click to select; drag a component to move it on the surface, or drag empty space to box select"),
     ("PolyPen", "ops.retopology.polypen", "Ctrl-click to insert from the selection. Click to select, Shift-click to toggle, drag geometry to move, or drag empty space to box select"),
-    ("Contours", "ops.retopology.contours", "Drag across a limb to draw a closed section. Successive sections bridge to the selected ring"),
+    ("Contours", "ops.retopology.contours", "Drag across a limb to draw a ring. Hold Shift for horizontal or vertical cuts. Ctrl-wheel adjusts vertices before bridging"),
     ("PolyStrips", "ops.retopology.polystrips", "Drag to draw a strip; Ctrl-wheel changes count, Alt-wheel changes width"),
     ("Strokes", "ops.retopology.strokes", "Ctrl-drag to draw an edge strip or extrude a selected boundary. Ctrl-wheel adjusts the last stroke"),
     ("Patches", "ops.retopology.patches", "Draw patch boundaries, adjust divisions or pattern, and press Enter to create geometry"),
@@ -298,15 +299,19 @@ def draw_topology():
         return
     mirror.draw_overlay(bpy.context)
     draw_mesh_topology(obj)
+    if _PREVIEW and _PREVIEW["object"] == obj and _PREVIEW.get("contour"):
+        draw_mesh_topology(obj, _PREVIEW.setdefault("contour_cache", {}), _PREVIEW["contour"])
     # Geometry lines deliberately coincide with mesh edges. Draw the draft on
     # top of the cyan mesh overlay, also when the editable mesh is still empty.
     patch_tool.draw_overlay(bpy.context)
 
 
-def draw_mesh_topology(obj):
-    data = _PREVIEW.get("result") if _PREVIEW and _PREVIEW["object"] == obj else None
+def draw_mesh_topology(obj, cache=None, data=None):
+    if cache is None:
+        cache = _CACHE
+        data = _PREVIEW.get("result") if _PREVIEW and _PREVIEW["object"] == obj else None
     key = (obj.data.session_uid, id(data))
-    if _CACHE.get("key") != key:
+    if cache.get("key") != key:
         if data is None:
             mesh = obj.data
             if not len(mesh.vertices):
@@ -381,7 +386,7 @@ def draw_mesh_topology(obj):
         add(point_shader, 'POINTS', verts, None, (0.52, 0.94, 1.0, 1))
         if selected.any():
             add(point_shader, 'POINTS', verts[selected], None, (1.0, 0.86, 0.10, 1))
-        _CACHE.update(key=key, data=data, batches=batches, line=line_shader, point=point_shader, pins=pins)
+        cache.update(key=key, data=data, batches=batches, line=line_shader, point=point_shader, pins=pins)
     depth, blend = gpu.state.depth_test_get(), gpu.state.blend_get()
     depth_mask = gpu.state.depth_mask_get()
     try:
@@ -394,15 +399,15 @@ def draw_mesh_topology(obj):
             projection = gpu.matrix.get_projection_matrix()
             mirror.bias_projection(bpy.context, obj, projection, .000015)
             gpu.matrix.load_projection_matrix(projection)
-            for shader, batch, color in _CACHE["batches"]:
+            for shader, batch, color in cache["batches"]:
                 shader.bind()
                 shader.uniform_float("color", color)
-                if shader == _CACHE["line"]:
+                if shader == cache["line"]:
                     shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
                     shader.uniform_float("lineWidth", 2.0)
-                if shader == _CACHE["point"]:
+                if shader == cache["point"]:
                     gpu.state.program_point_size_set(True)
-                    size = 14.0 if batch is _CACHE["pins"] else 8.0
+                    size = 14.0 if batch is cache["pins"] else 8.0
                     shader.uniform_float("size", size * bpy.context.preferences.system.ui_scale)
                     shader.uniform_float("outlineWidth", 1.5)
                     shader.uniform_float("outlineColor", (0.035, 0.105, 0.15, 1))
@@ -466,6 +471,7 @@ def draw_stroke():
         points = [a, Vector((b.x, a.y)), b, Vector((a.x, b.y)), a]
     elif _PREVIEW["tool"] == 'Contours':
         points = [points[0], points[-1]]
+        contours.draw_count(context, _PREVIEW)
     if len(points) < 2:
         return
     shader = gpu.shader.from_builtin('UNIFORM_COLOR')
@@ -521,51 +527,11 @@ def draw_strip(bm, s, path, radius):
 
 
 def contour_stroke(bm, s, path, count):
-    xy = (path[0] + path[-1]) / 2
-    picked = s.pick(xy)
-    if picked is None:
-        raise ValueError("Draw across a visible target mesh")
-    target, co = picked
-    a = s.ray(path[0])
-    b = s.ray(path[-1])
-    n = (b[0] - a[0]).cross(a[1]) if s.view.is_perspective is False else a[1].cross(b[1])
-    if n.length_squared < 1e-14:
-        raise ValueError("Drag across the source to define a section")
-    n.normalize()
-    # A cut through a previously drawn tube subdivides its quad ring.
-    # Require the entire connected ring to cross this section before splitting.
-    crossings = {}
-    for e in bm.edges:
-        a, b = e.verts
-        da, db = (a.co - co).dot(n), (b.co - co).dot(n)
-        if da * db < 0 and s.on_target(a.co, target) and s.on_target(b.co, target):
-            t = da / (da - db)
-            crossings[e] = (e, a, t)
-    if crossings:
-        first = min(crossings, key=lambda e: (e.verts[0].co.lerp(e.verts[1].co, crossings[e][2]) - co).length_squared)
-        family = [e for e, _, _ in topology.loop_crossings(first, first.verts[0], 0.5)]
-        if len(family) >= 3 and all(e in crossings and len(e.link_faces) == 2 for e in family):
-            topology.split_crossings(bm, [crossings[e] for e in family], s.project)
-            return
-    prior, ring = topology.selected_chain(bm)
-    if ring and not any(s.on_target(v.co, target) for v in prior):
-        topology.select(bm, ())
-        ring = False
-    to_owner = s.inverse @ target.world
-    # A plane normal transforms as a covector.
-    local_normal = to_owner.to_3x3().transposed() @ n
-    points = [to_owner @ p for p in topology.contour(target.obj.data, to_owner.inverted() @ co,
-                                                  local_normal.normalized(), len(prior) if ring else count)]
-    if s.offset:
-        # Keep every sample on the chosen cross section, even where another
-        # target intersects it. Nearby unrelated targets must not steal the ring.
-        for index, point in enumerate(points):
-            found = target.nearest(s.matrix @ point)
-            if found is not None:
-                world, normal = found
-                points[index] = s.inverse @ (world + normal.normalized() * s.offset)
-    points = [s.mirror_clip.point(p) for p in points]
-    topology.add_row(bm, points, True, s.normal)
+    target, origin, normal = contours.cutting_plane(s, path)
+    cage = contours.Cage(bm)
+    cage.section(s, target, origin, normal)
+    cage.sample(s, target, count)
+    cage.commit(s)
 
 
 def knife(bm, s, path, anchor_index=None):
@@ -930,7 +896,7 @@ def draw_stroke_cursor(context, xy, first=None):
 def draw_tool_cursor(context, tool, xy):
     if context.window.shift_held and tool.idname == 'builtin.retopo_patches':
         patch_tool.draw_smooth_cursor(context, xy)
-    elif (context.window.shift_held and tool.idname != 'builtin.retopo_select_box') or tool.idname == 'builtin.retopo_relax':
+    elif (context.window.shift_held and tool.idname not in {'builtin.retopo_select_box', 'builtin.retopo_contours'}) or tool.idname == 'builtin.retopo_relax':
         draw_brush_cursor(context, xy)
     elif tool.idname == 'builtin.retopo_select_paint':
         from gpu_extras.presets import draw_circle_2d
@@ -1142,6 +1108,8 @@ class RETOPOLOGY_OT_stroke(Operator):
         if not self.properties.is_property_set("tool"):
             self.tool = ('Select' if current.idname in {'builtin.retopo_select_paint', 'builtin.retopo_select_box'} else
                          next(name for name, _, _ in TOOLS if current.idname == "builtin.retopo_" + name.lower()))
+        if self.tool == 'Contours':
+            return {'PASS_THROUGH'}  # Handled by the dedicated contour operator.
         self.path = [Vector((event.mouse_region_x, event.mouse_region_y))]
         self.stroke_handles = self.tool == 'Strokes' and context.scene.retopology_stroke_handles
         self.polypen = self.tool == 'PolyPen'
@@ -1995,6 +1963,7 @@ class RETOPOLOGY_MT_context(Menu):
         row.operator_context = 'INVOKE_DEFAULT'
         row.operator("retopology.cleanup", icon='BRUSH_DATA')
         self.layout.operator("retopology.slide")
+        self.layout.operator("retopology.contour_bridge")
         bevel = self.layout.row()
         bevel.operator_context = 'INVOKE_DEFAULT'
         bevel.operator("retopology.bevel")
@@ -2007,7 +1976,16 @@ class RETOPOLOGY_MT_context(Menu):
 
 @persistent
 def invalidate_geometry(scene, depsgraph):
-    if _PREVIEW and _PREVIEW["tool"] == 'Bevel':
+    if _PREVIEW and _PREVIEW["tool"] == 'Contours':
+        # A modal contour holds a detached cage and a section of an evaluated
+        # target. Never commit either over geometry that changed mid-stroke.
+        owner = _PREVIEW["object"]
+        objects = {owner, *(s.object for s in owner.retopology_targets if s.object)}
+        sources = objects | {obj.data for obj in objects}
+        if any((change.is_updated_geometry or change.is_updated_transform) and change.id.original in sources
+               for change in depsgraph.updates):
+            _PREVIEW["valid"] = False
+    elif _PREVIEW and _PREVIEW["tool"] == 'Bevel':
         mesh = _PREVIEW["object"].data
         if any(change.is_updated_geometry and change.id.original == mesh for change in depsgraph.updates):
             _PREVIEW["valid"] = False
@@ -2056,6 +2034,8 @@ classes = (RetopologyTarget, OBJECT_OT_retopo_mesh_add, RETOPOLOGY_OT_target_add
            strips.RETOPOLOGY_OT_polystrip_controls, strips.VIEW3D_PT_polystrip_settings,
            RETOPOLOGY_OT_select_linked_pick, RETOPOLOGY_OT_select_paint,
            loops.RETOPOLOGY_OT_loop_count, loops.RETOPOLOGY_OT_loop_insert,
+            contours.RETOPOLOGY_OT_contour_draw, contours.RETOPOLOGY_OT_contour_count,
+            contours.RETOPOLOGY_OT_contour_bridge,
            bevel_tool.RETOPOLOGY_OT_bevel, RETOPOLOGY_OT_slide, VIEW3D_PT_retopology_strokes, RETOPOLOGY_OT_brush_pin, RETOPOLOGY_MT_context) + patch_tool.classes + mirror.classes + mesh_settings.classes
 
 

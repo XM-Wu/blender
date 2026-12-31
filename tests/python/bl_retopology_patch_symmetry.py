@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Verify mirrored Patch projection, existing edge identity, and evaluated manifold seams."""
 from collections import Counter
+from copy import deepcopy
+import json
 from math import radians
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -202,4 +204,66 @@ with patch.object(operators, 'surface_for', return_value=StrokeChart()):
     points = stroke.completed_path(pixels)[2]
     back = reference.matrix_world.inverted()
     assert close(back @ points[0], (.4, 0, 0)) and close(back @ points[-1], (0, .4, 0))
+
+# Two saved patches on a mirror seam. A connecting stroke ends very near
+# the *projected* corner, but its old ID is distinct from that corner.
+seam_owner = bpy.data.objects.new("Seam", bpy.data.meshes.new("Seam"))
+target = bpy.data.objects.new("Plane", bpy.data.meshes.new("Plane"))
+target.data.from_pydata([(-1, -1, 0), (2, -1, 0), (2, 4, 0), (-1, 4, 0)], [], [(0, 1, 2, 3)])
+for obj in (seam_owner, target):
+    bpy.context.collection.objects.link(obj)
+seam_owner.retopology_targets.add().object = target
+seam_owner.modifiers.new("Mirror", 'MIRROR').use_clip = True
+bpy.context.view_layer.update()
+saved = operators.read_draft(seam_owner)
+points = [(x, y, 0) for x in range(2) for y in range(4)]
+points[1] = (0, 1, .0008)
+points.append((0, 1.00004, 0))
+for a, b in [(0, 1), (2, 3), (4, 5), (5, 6), (6, 7), (0, 4), (1, 5), (2, 6), (3, 7), (8, 2)]:
+    tip = operators.add_line(saved, (str(a), str(b)), [points[a], points[b]], 4)
+saved['lines'][tip].update(divisions=3, manual_count=True)
+saved['next_node'] = len(points)
+operators.rebuild(saved, StrokeChart())
+assert len(saved['patches']) == 2
+saved['patches'][0]['enabled'] = False
+raw = json.dumps(saved)
+seam_owner.retopo_patch_draft = raw
+recovered = operators.read_draft(seam_owner)
+assert seam_owner.retopo_patch_draft == raw and not seam_owner.data.vertices
+assert len(recovered['patches']) == 3 and sum(p['enabled'] for p in recovered['patches']) == 2
+assert recovered['lines'][tip]['nodes'] == ['1', '2']
+assert recovered['lines'][tip]['divisions'] == recovered['lines']['4']['divisions'] == 3
+assert operators.read_draft(seam_owner) == recovered
+
+# A deliberate gap, an ambiguous second tip and a newly edited draft must
+# never be auto-welded. Conform off uses the original endpoint positions.
+for case in ('gap', 'coincident', 'ambiguous', 'edited', 'no_conform'):
+    variant = deepcopy(saved)
+    if case == 'gap':
+        variant['lines'][tip]['points'][0] = (0, 1.0005, 0)
+    elif case == 'coincident':
+        variant['lines'][tip]['points'][0] = points[1]
+    elif case == 'ambiguous':
+        operators.add_line(variant, ('9', '3'), [points[8], points[3]], 4)
+    elif case == 'edited':
+        variant['seam_checked'] = True
+    elif case == 'no_conform':
+        ctx.scene.retopo_patch_conform = False
+    seam_owner.retopo_patch_draft = json.dumps(variant)
+    assert operators.read_draft(seam_owner)['lines'][tip]['nodes'] == ['8', '2'], case
+ctx.scene.retopo_patch_conform = True
+
+# The displayed point can be outside the original screen-space snap radius.
+chart = StrokeChart()
+chart.project = lambda co: Vector((*co.xy, 0))
+chart.screen = lambda co: Vector((co.x + co.z, co.y)) * 20000
+xy = chart.screen(Vector((0, 1, 0)))
+assert (chart.screen(Vector(points[1])) - xy).length > 12
+snap = operators.weld_target(saved, chart, xy, '8', 12)
+assert snap[1] == '1' and close(snap[0], points[1])
+del saved['lines'][tip]
+picked, position, _ = operators.endpoint(saved, chart, seam_owner.data, xy, None, 12)
+assert picked == '1' and close(position, points[1])
+saved['lines']['1']['anchors'] = {'1': 0}
+assert '1' not in operators.projected_corners(saved, chart)
 print("Patch symmetry checks passed")

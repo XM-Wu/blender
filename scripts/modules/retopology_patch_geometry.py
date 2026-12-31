@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 import bmesh
+import numpy as np
 from mathutils import Vector
 from mathutils.geometry import intersect_line_line_2d
 from retopology_geometry import sample
@@ -152,6 +153,224 @@ def _grid(out, sides):
     return [(a[i], a[i + 1], b[i + 1], b[i]) for a, b in zip(rows, rows[1:]) for i in range(w)]
 
 
+def _reduction_sides(sides):
+    """Orient the larger reduction from dense to sparse without changing winding."""
+    if len(sides) == 4:
+        for i in range(4):
+            dense, right, sparse, left = sides[i:] + sides[:i]
+            a, b, c, d = (len(side) - 1 for side in (dense, right, sparse, left))
+            if a > c and b == d and b >= 3 and a >= 3:
+                return dense, right, sparse, left
+            # After one row at the narrow end and c columns from the sides,
+            # the three remaining lengths must satisfy the triangle inequality.
+            if min(b, c, d) >= 2 and b != d and (a + b + c + d) % 2 and abs(b - d) < a - c < b + d - 2:
+                return dense, right, sparse, left
+    return None
+
+
+def _reduction_rows(p, left, right, dense, sparse):
+    """Plan strips from the sparse end. Each inner vertex can receive one diamond."""
+    h = len(left) - 1
+    widths = [sparse]
+    while widths[-1] < dense:
+        width = widths[-1]
+        remaining = dense - width
+        # An odd difference needs a single triangle. Consume it in this
+        # strip so every subsequent change of density is even.
+        capacity = 2 * (width - 1) - remaining % 2
+        widths.append(width + min(remaining, capacity))
+    stages = len(widths) - 1
+    if stages > h - 1:
+        return None
+
+    # For each change minimize the difference from the number of square
+    # cells that fit across. Keep a regular row between changes when possible.
+    ideal = {}
+    for j in range(1, h):
+        step = sum((p[rail[j + 1]] - p[rail[j - 1]]).length for rail in (left, right)) * .25
+        if step:
+            ideal[j] = (p[right[j]] - p[left[j]]).length / step
+    gap = 2 if h >= 2 * stages + 1 else 1
+    last = max(stages, h - 2)
+    changes = {}
+    for i, (lo, hi) in enumerate(zip(widths, widths[1:])):
+        first = 1 + (stages - i - 1) * gap
+        middle = (lo + hi) / 2
+        cost = 0.0
+        choices = []
+        for j in range(first, last + 1):
+            cost += middle - ideal.get(j, middle)
+            offset = (2 * j + 1 - h) / h
+            choices.append((cost + .25 * offset**2, j))
+        split = min(choices)[1]
+        changes[split] = lo
+        last = split - gap
+    return changes
+
+
+def _reduction_grid(out, dense, right, sparse, left):
+    """Join regular rows, distributing excess columns between interior junctions."""
+    p = out.coords
+    sparse, left = sparse[::-1], left[::-1]
+    w, h = len(dense) - 1, len(left) - 1
+    end = len(sparse) - 1
+    if end == 1:
+        # A single segment has no interior vertex to receive a diamond.
+        cap = min(h - 1, (w - 1) // 2)
+        changes = {}
+    else:
+        cap = 0
+        changes = _reduction_rows(p, left, right, w, end)
+        if changes is None:
+            # Too few rows to stagger all the junctions. Divide along a
+            # shared column, assigning an even reduction to the first part
+            # so an odd perimeter still needs just one triangle overall.
+            b = end // 2
+            a = b + 2 * round((w - end) * b / (2 * end))
+            rail = [dense[a]] + [out.vertex(p[dense[a]].lerp(p[sparse[b]], j / h))
+                                 for j in range(1, h)] + [sparse[b]]
+            return (_reduction_grid(out, dense[:a + 1], rail, sparse[:b + 1][::-1], left[::-1]) +
+                    _reduction_grid(out, dense[a:], right, sparse[b:][::-1], rail[::-1]))
+
+    def cross_section(side, u):
+        t = u * (len(side) - 1)
+        i = int(t)
+        return p[side[i]].lerp(p[side[i + 1]], t - i)
+
+    # Interpolate all four original borders as in _grid, evaluating the
+    # opposite side at the same fraction even when its sample count differs.
+    rows = [dense]
+    count = w
+    last_row = h - cap if cap else h - 1
+    for j in range(1, last_row + 1):
+        count = changes.get(j - 1, count)
+        t = j / h
+        row = [left[j]]
+        for i in range(1, count):
+            u = i / count
+            bilinear = p[dense[0]].lerp(p[dense[-1]], u).lerp(p[sparse[0]].lerp(p[sparse[-1]], u), t)
+            across = cross_section(dense, u).lerp(cross_section(sparse, u), t)
+            row.append(out.vertex(across + p[left[j]].lerp(p[right[j]], u) - bilinear))
+        row.append(right[j])
+        rows.append(row)
+    if not cap:
+        rows.append(sparse)
+
+    faces = []
+    for j, (a, b) in enumerate(zip(rows, rows[1:])):
+        delta = len(a) - len(b)
+        n = len(b) - 1
+        drops = [2] * (delta // 2) + [1] * (delta % 2)
+        # Map each contraction to a distinct interior sample on the next
+        # row. The intervening ordinary quads keep the diamonds disjoint.
+        turns = {round((i + 1) * n / (len(drops) + 1)): size for i, size in enumerate(drops)}
+        k = 0
+        for i in range(n):
+            if i in turns:
+                size = turns[i]
+                faces.append((*a[k:k + size + 1], b[i]))
+                if size == 2:
+                    center = p[a[k + 1]]
+                    for v in (a[k], a[k + 2]):
+                        p[v] = p[v].lerp(center, .125)
+                    prev = cross_section(rows[j - 1], (k + 1) / (len(a) - 1))
+                    p[a[k + 1]] = center.lerp(prev, .4)
+                k += size
+            faces.append((a[k], a[k + 1], b[i + 1], b[i]))
+            k += 1
+    if cap:
+        faces.extend(_single_edge_cap(out, rows[-1], right[-cap - 1:], sparse, left[-cap - 1:]))
+    return faces
+
+
+def _single_edge_cap(out, row, right, sparse, left):
+    """End a strip in one column, with a three-sided patch on each flank."""
+    k = (len(row) - 2) // 2
+    # Each flank needs the strict triangle inequality. Choose the shortest
+    # inner rails giving the left flank an even perimeter.
+    steps = k - (len(left) - 1) + 2
+
+    def rail(a, b):
+        p = out.coords
+        return [a] + [out.vertex(p[a].lerp(p[b], j / steps)) for j in range(1, steps)] + [b]
+
+    u = rail(row[k], sparse[0])
+    v = rail(row[k + 1], sparse[1])
+    faces = _grid(out, ([row[k], row[k + 1]], v, sparse[::-1], u[::-1]))
+    for sides in ((row[:k + 1], u, left[::-1]), (row[k + 1:], right, v[::-1])):
+        counts = [len(side) - 1 for side in sides]
+        if sum(counts) == 4:
+            faces.append(tuple(v for side in sides for v in side[:-1]))
+        elif sum(counts) % 2:
+            faces.extend(_odd_reduction(out, sides))
+        else:
+            faces.extend(_sectors(out, sides, _sector_counts(counts)))
+    return faces
+
+
+def _odd_reduction(out, sides):
+    """Surround one interior triangle with quad strips."""
+    sides = [side[:] for side in sides]
+    faces = []
+
+    def peel(i):
+        # A row parallel to this side consumes one interval on each neighbor.
+        side, prev, nxt = sides[i], sides[i - 1], sides[(i + 1) % len(sides)]
+        a, b = prev[-2], nxt[1]
+        n = len(side) - 1
+        row = [a] + [out.vertex(out.coords[a].lerp(out.coords[b], j / n)) for j in range(1, n)] + [b]
+        faces.extend((side[j], side[j + 1], row[j + 1], row[j]) for j in range(n))
+        sides[i] = row
+        prev.pop()
+        nxt.pop(0)
+
+    # Keep the junction one row inside the sparse end. Meet near its
+    # midpoint, assigning the spare column to the longer flank.
+    if len(sides) == 4:
+        width = len(sides[2]) - 1
+        peel(2)
+        longer = 1 if len(sides[1]) > len(sides[3]) else 3
+        for j in range(width):
+            peel(longer if j < (width + 1) // 2 else 4 - longer)
+        sides.pop(2)
+
+    # A triangle with side lengths p, q, r needs (q+r-p-1)/2 rows
+    # parallel to p. All three counts are non-negative integers.
+    half = sum(len(side) - 1 for side in sides) // 2
+    layers = [half - (len(side) - 1) for side in sides]
+    for i in sorted(range(3), key=lambda k: layers[k]):
+        for _ in range(layers[i]):
+            peel(i)
+    faces.append(tuple(side[0] for side in sides))
+    return faces
+
+
+def _relax_reduction(out, faces, first_new, border):
+    # Relax only the interior. The triangle's edges carry half weight to
+    # avoid shrinking its three vertices into a tight cluster. Work on
+    # compact indices so cost is independent of earlier patches in the draft.
+    triangle = next((face for face in faces if len(face) == 3), ())
+    neighbors = defaultdict(set)
+    for face in faces:
+        for j, vertex in enumerate(face):
+            if vertex >= first_new:
+                neighbors[vertex].update((face[j - 1], face[(j + 1) % len(face)]))
+    interior = range(first_new, len(out.coords))
+    ids = [*interior, *border]
+    local = {v: i for i, v in enumerate(ids)}
+    coords = np.array([out.coords[v] for v in ids])
+    pairs = [(v, w) for v in interior for w in neighbors[v]]
+    src, dst = np.array([(local[v], local[w]) for v, w in pairs]).T
+    weights = np.array([.5 if v in triangle and w in triangle else 1. for v, w in pairs])
+    weights /= np.bincount(src, weights)[src]
+    updated = np.empty((len(interior), 3))
+    for _ in range(16):
+        updated.fill(0)
+        np.add.at(updated, src, coords[dst] * weights[:, None])
+        coords[:len(interior)] = updated
+    out.coords[first_new:] = [Vector(p) for p in coords[:len(interior)]]
+
+
 def _lens(out, lower, upper):
     """Peel paired rails towards a short medial spine, with quad caps at each tip."""
     upper = upper[::-1]
@@ -268,7 +487,7 @@ def _chart(points):
     return center, u, v
 
 
-def _valid_cells(out, faces, center, u, v):
+def _valid_cells(out, faces, center, u, v, *, convex=False):
     def uv(i):
         delta = out.coords[i] - center
         return Vector((delta.dot(u), delta.dot(v)))
@@ -280,6 +499,9 @@ def _valid_cells(out, faces, center, u, v):
         if area <= scale * 1e-6 or _area([out.coords[i] for i in face]).dot(u.cross(v)) <= scale * 1e-6:
             return False
         if len(points) == 4:
+            if convex and any((p - points[i - 1]).cross(points[(i + 1) % 4] - p) <= scale * 1e-6
+                              for i, p in enumerate(points)):
+                return False
             a, b, c, d = points
             if intersect_line_line_2d(a, b, c, d) is not None or intersect_line_line_2d(b, c, d, a) is not None:
                 return False
@@ -378,22 +600,32 @@ def _concave_fill(out, ring, pattern, depth=0):
     return _concave_fill(out, first, pattern, depth + 1) + _concave_fill(out, second, pattern, depth + 1)
 
 
-def _fill_base(out, sides, allow_triangles):
+def _fill_base(out, sides, allow_triangles, *, reduction=None):
     ring = [i for side in sides for i in side[:-1]]
     if len(set(ring)) != len(ring) or len(ring) < 3:
         raise ValueError("The boundary must form one simple closed loop")
     if not _area([out.coords[i] for i in ring]).length_squared:
         raise ValueError("The boundary has no enclosed area")
+    if len(ring) % 2 and not allow_triangles:
+        raise ValueError("Odd boundary division count; optimize divisions or allow triangles")
     if len(ring) == 3:
-        if not allow_triangles:
-            raise ValueError("Odd boundary division count; optimize divisions or allow triangles")
         return [tuple(ring)]
     original_ring = ring[:]
     first_new = len(out.coords)
+    if reduction:
+        dense, right, sparse, left = reduction
+        parallel = len(right) == len(left)
+        faces = _reduction_grid(out, *reduction) if parallel else _odd_reduction(out, reduction)
+        # The single diamond already has its final shape in the Coons grid.
+        single_diamond = parallel and len(dense) - len(sparse) == 2 and len(sparse) > 2
+        if faces and not single_diamond:
+            _relax_reduction(out, faces, first_new, ring)
+        if faces and _valid_cells(out, faces, *_chart([out.coords[i] for i in ring]), convex=True):
+            return faces
+        # Strongly concave outlines may not support a transverse grid.
+        del out.coords[first_new:]
     dropped = None
     if len(ring) % 2:
-        if not allow_triangles:
-            raise ValueError("Odd boundary division count; optimize divisions or allow triangles")
         # Remove one sample only in the solver. Reinsert it into the incident
         # boundary quad as a quad and a triangle below; the line remains shared.
         side = max(sides, key=len)
@@ -516,10 +748,10 @@ def _pattern_disk(out, ring, sides, pattern, allow_triangles):
     return belt+core
 
 
-def _fill(out, sides, pattern, allow_triangles):
+def _fill(out, sides, pattern, allow_triangles, *, reduction=None):
     pattern %= len(PATTERNS)
     if pattern == 0:
-        return _fill_base(out,sides,allow_triangles)
+        return _fill_base(out, sides, allow_triangles, reduction=reduction)
     ring = [i for side in sides for i in side[:-1]]
     if len(set(ring)) != len(ring) or len(ring) < 3:
         raise ValueError("The boundary must form one simple closed loop")
@@ -565,6 +797,7 @@ def solve(lines, patches, *, project=None, normal=None, allow_triangles=True, bo
     result = Result()
     _register_lines(result, lines, project)
     fixed = set(range(len(result.coords)))
+    check_projection = set()
     for i, patch in enumerate(patches):
         if not patch.get("enabled", True):
             continue
@@ -573,7 +806,11 @@ def solve(lines, patches, *, project=None, normal=None, allow_triangles=True, bo
             sides = [result.lines[key][::-1] if rev else result.lines[key][:] for key, rev in patch["sides"]]
             if not 2 <= len(sides) <= 6 or any(s[0] != sides[k - 1][-1] for k, s in enumerate(sides)):
                 raise ValueError("A patch needs two to six connected sides")
-            faces = _fill(result, sides, int(patch.get("pattern", 0)), allow_triangles)
+            pattern = int(patch.get("pattern", 0)) % len(PATTERNS)
+            reduction = None if pattern else _reduction_sides(sides)
+            faces = _fill(result, sides, pattern, allow_triangles, reduction=reduction)
+            if pattern or reduction:
+                check_projection.add(i)
             if project:
                 for j in range(start, len(result.coords)):
                     result.coords[j] = Vector(project(result.coords[j]))
@@ -591,10 +828,10 @@ def solve(lines, patches, *, project=None, normal=None, allow_triangles=True, bo
     if project and border_blend and len(result.face_patches) > 1:
         for j in range(len(fixed), len(result.coords)):
             result.coords[j] = Vector(project(result.coords[j]))
-    if project and any(int(p.get("pattern", 0)) % len(PATTERNS) for p in patches):
+    if project and check_projection:
         from retopology_patch_symmetry import collapsed_or_crossed
         failed = {index for face, index in zip(result.faces, result.face_patches)
-                  if int(patches[index].get("pattern", 0)) % len(PATTERNS)
+                  if index in check_projection
                   and collapsed_or_crossed([result.coords[i] for i in face])}
         if failed:
             kept = [(face,index) for face,index in zip(result.faces,result.face_patches) if index not in failed]

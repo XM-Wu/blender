@@ -2,6 +2,7 @@
 """Editable surface patch lines; only Generate writes the Retopo Mesh."""
 
 import heapq
+from copy import deepcopy
 from functools import lru_cache
 import json
 from math import ceil
@@ -90,6 +91,9 @@ class PatchStroke:
         self.snap = max(6, min(12, context.scene.retopo_patch_snap))
         self.straight = context.scene.retopo_patch_mode == 'STRAIGHT'
         self.density = context.scene.retopo_patch_density
+        # The target and the existing guides stay fixed throughout this stroke.
+        surface = PatchSurface(self.base, patch_symmetry.from_draft(self.owner, draft))
+        self.corners = projected_corners(draft, surface)
 
     def fit_seams(self, hits, path, planes):
         # Screen and world distance must both be close. A plane viewed face-on
@@ -214,26 +218,35 @@ def read_draft(obj):
         raw = resolved_draft(obj.retopo_patch_draft)
         settings = bpy.context.scene
         key = (obj.session_uid, obj.data.session_uid, raw, settings.retopo_patch_geometry,
-               settings.retopo_patch_auto_divisions, settings.retopo_patch_divisions)
+               settings.retopo_patch_auto_divisions, settings.retopo_patch_divisions,
+               settings.retopo_patch_conform, settings.retopo_patch_allow_triangles)
         cached = _cache.get('legacy_closure')
         if cached and cached[0] == key:
             return json.loads(cached[1])
         draft = json.loads(raw)
-        if (not draft.get('closure_checked') and settings.retopo_patch_geometry and bound_nodes(draft['lines'])
-                and set(draft['lines']).difference(k for p in draft['patches'] for k,_ in p['sides'])):
+        check_rim = (not draft.get('closure_checked') and settings.retopo_patch_geometry and
+                     bound_nodes(draft['lines']))
+        check_seam = (not draft.get('seam_checked') and settings.retopo_patch_conform and
+                      len(draft['patches']) >= 2 and any(m.type == 'MIRROR' and m.show_viewport for m in obj.modifiers))
+        if ((check_rim or check_seam) and
+                set(draft['lines']).difference(k for p in draft['patches'] for k, _ in p['sides'])):
             from .retopology import Surface
             surface = PatchSurface(Surface(bpy.context, owner=obj), patch_symmetry.from_draft(obj, draft))
             # Leave stale bindings removable by the existing line editor.
             try:
-                line_count = len(draft['lines'])
+                patch_count = len(draft['patches'])
                 refresh_geometry(obj.data, draft['lines'])
-                finish_regions(draft, surface, obj.data, settings, dict.fromkeys(
-                    key_of(p['sides']) for p in draft['patches']), legacy=True)
-                if len(draft['lines']) == line_count:
-                    draft = json.loads(raw)
+                if check_rim:
+                    finish_regions(draft, surface, obj.data, settings, dict.fromkeys(
+                        key_of(p['sides']) for p in draft['patches']), legacy=True)
+                if check_seam and surface.symmetry.planes and surface.targets:
+                    recover_seam_corners(draft, surface, settings, obj)
+                if len(draft['patches']) > patch_count:
+                    raw = json.dumps(draft, separators=(',', ':'))
             except (ValueError, RuntimeError):
-                draft = json.loads(raw)
-            _cache['legacy_closure'] = key, json.dumps(draft, separators=(',', ':'))
+                pass  # Keep the original working copy, including removable stale bindings.
+            _cache['legacy_closure'] = key, raw
+            return json.loads(raw)
         return draft
     return dict(lines={}, patches=[], next_line=0, next_node=0, line=None, previous=None,
                 patch=None, position=.5, extend=False)
@@ -245,6 +258,7 @@ def key_of(sides):
 
 def persist(context, draft):
     draft['closure_checked'] = True
+    draft['seam_checked'] = True
     context.object.retopo_patch_draft = json.dumps(draft, separators=(',', ':')) if draft["lines"] else ""
     _cache.clear()
     for area in context.screen.areas:
@@ -287,6 +301,15 @@ def bound_nodes(lines):
         for k, v in line.get('anchors', {}).items():
             bindings[k] = v
     return bindings
+
+
+def projected_corners(draft, surface):
+    """Pick free endpoints where the preview draws them. Keep the stored coordinates for welding."""
+    if not bpy.context.scene.retopo_patch_conform:
+        return {}
+    lines = draft['lines']
+    bound = bound_nodes(lines)
+    return {node: surface.project(co) for node, co in node_positions(lines).items() if node not in bound}
 
 
 def refresh_geometry(mesh, lines):
@@ -530,7 +553,7 @@ def solve(draft, surface, settings, owner=None):
         allow_triangles=settings.retopo_patch_allow_triangles)
 
 
-def endpoint(draft, surface, mesh, xy, co, radius, vi=None):
+def endpoint(draft, surface, mesh, xy, co, radius, vi=None, *, corners=None):
     nodes = node_positions(draft['lines'])
     bound = bound_nodes(draft['lines'])
     if vi is None:
@@ -543,10 +566,13 @@ def endpoint(draft, surface, mesh, xy, co, radius, vi=None):
         node = next((n for n, i in bound.items() if i == vi), None)
         if node is not None:
             return node, mesh.vertices[vi].co.copy(), vi
+    if corners is None:
+        corners = projected_corners(draft, surface)
     choices = []
     for node, position in nodes.items():
-        screen = surface.screen(position)
-        if screen is not None and (screen - xy).length <= radius and surface.visible(position):
+        visible_co = corners.get(node, position)
+        screen = surface.screen(visible_co)
+        if screen is not None and (screen - xy).length <= radius and surface.visible(visible_co):
             choices.append(((screen - xy).length, node, position))
     if choices:
         _, node, position = min(choices, key=lambda item: item[0])
@@ -727,8 +753,8 @@ def finish_line(context, draft, path, stroke=None):
         snapped = stroke.base.target_vertex(end_xy)
         if snapped is not None:
             end = surface.symmetry.constrain(snapped, original=end)
-    a, p, vi = endpoint(draft, surface, mesh, start_xy, start, settings.retopo_patch_snap)
-    b, q, vj = endpoint(draft, surface, mesh, end_xy, end, settings.retopo_patch_snap)
+    a, p, vi = endpoint(draft, surface, mesh, start_xy, start, settings.retopo_patch_snap, corners=stroke.corners)
+    b, q, vj = endpoint(draft, surface, mesh, end_xy, end, settings.retopo_patch_snap, corners=stroke.corners)
     if p is None or q is None:
         raise ValueError("Draw the patch line on a visible target")
     nodes = node_positions(draft['lines'])
@@ -1036,11 +1062,16 @@ def curve_handles(draft, surface):
         return []
     spans, handles = curves.controls(line)
     bound = bound_nodes(draft['lines'])
+    projected = {k: surface.project(handles[k, 0]) for k in range(spans + 1)}
+    if bpy.context.scene.retopo_patch_conform:
+        for k, node in zip((0, spans), line['nodes']):
+            if node not in bound:
+                handles[k, 0] = projected[k]
     result = []
     for (k, side), co in handles.items():
         anchor = handles[k, 0]
         xy, root = surface.screen(co), surface.screen(anchor)
-        if xy is None or root is None or not surface.visible(surface.project(anchor)):
+        if xy is None or root is None or not surface.visible(projected[k]):
             continue
         locked = not side and ((k == 0 and line['nodes'][0] in bound) or
                                (k == spans and line['nodes'][1] in bound))
@@ -1057,7 +1088,7 @@ def draw_curve_handles(context):
         context.object)
     if not draft['line']:
         return
-    surface = surface_for(context)
+    surface = constrained_surface(context, draft)
     handles = curve_handles(draft, surface)
     scale = context.preferences.system.ui_scale
     segments = [p.to_3d() for (_, side), xy, root, _ in handles if side for p in (root, xy)]
@@ -1089,9 +1120,17 @@ def nearest_curve_parameter(line, surface, xy, radius):
     return None
 
 
-def weld_target(draft, surface, xy, source, radius, mesh=None):
+def weld_position(target, corners):
+    co, node, _key, _u, vertex = target
+    # A mesh snap binds the moving node itself to the picked vertex.
+    return corners.get(node, co) if vertex is None else co
+
+
+def weld_target(draft, surface, xy, source, radius, mesh=None, *, corners=None):
     """Pick a different node or an interior knot; exclude the whole moving fan."""
     positions = node_positions(draft['lines'])
+    if corners is None:
+        corners = projected_corners(draft, surface)
     forbidden = {n for line in draft['lines'].values() if source in line['nodes'] for n in line['nodes']}
     candidates = [(co, node, None, None, None) for node, co in positions.items() if node not in forbidden]
     for key, line in draft['lines'].items():
@@ -1112,11 +1151,12 @@ def weld_target(draft, surface, xy, source, radius, mesh=None):
                 candidates.append((mesh.vertices[vi].co.copy(), source, None, None, vi))
     best = None
     for item in candidates:
-        co = item[0]
+        co = weld_position(item, corners)
         p = surface.screen(co)
-        if p is not None and (d := (p-xy).length) <= radius and surface.visible(surface.project(co)):
-            if best is None or d < best[0]:
-                best = d, item
+        if p is None or (d := (p-xy).length) > radius or (best and d >= best[0]):
+            continue
+        if surface.visible(surface.project(item[0])):
+            best = d, item
     return best[1] if best else None
 
 
@@ -1161,6 +1201,71 @@ def weld_endpoint(draft, source, target, surface):
             line['division_nodes'] = [n for n in line['division_nodes'] if n != source]
 
 
+def recover_seam_corners(draft, surface, settings, owner):
+    """Repair old strokes snapped to the displayed seam rather than its stored corner."""
+    lines = draft['lines']
+    used = {k for p in draft['patches'] for k, _ in p['sides']}
+    corners = {n for k in used for n in lines[k]['nodes']}
+    positions = node_positions(lines)
+    bound = bound_nodes(lines)
+    incident = {}
+    for k, line in lines.items():
+        for node in line['nodes']:
+            incident.setdefault(node, []).append(k)
+
+    # Never use a screen radius here: opening the same file at a different
+    # zoom or looking through a thin surface must not change its topology.
+    candidates = {}
+    for tip, edges in incident.items():
+        if len(edges) != 1 or tip in bound or tip in corners:
+            continue
+        key = edges[0]
+        line = lines[key]
+        if not corners.intersection(line['nodes']):
+            continue
+        points = list(map(Vector, line['points']))
+        spacing = sum((a - b).length for a, b in zip(points, points[1:])) / line['divisions']
+        for plane in surface.symmetry.planes:
+            if any(abs(plane.distance(p)) > plane.tolerance for p in points):
+                continue
+            projected = surface.project(positions[tip])
+            for node in corners.difference(bound, line['nodes']):
+                pos = positions[node]
+                distance = (positions[tip] - pos).length
+                if abs(plane.distance(pos)) > plane.tolerance or distance > plane.epsilon:
+                    continue
+                # A small fraction of one edge, and only when projection
+                # actually brings the two endpoints together.
+                gap = (projected - surface.project(pos)).length
+                if gap < min(spacing * .025, distance * .25):
+                    candidates.setdefault(tip, set()).add(node)
+
+    for tip, matches in candidates.items():
+        if len(matches) != 1:
+            continue
+        node, = matches
+        if sum(node in targets for targets in candidates.values()) != 1:
+            continue
+        trial = deepcopy(draft)
+        weld_endpoint(trial, tip, (positions[node], node, None, None, None), surface)
+        rebuild(trial, surface)
+        previous = {key_of(p['sides']) for p in draft['patches']}
+        fresh = [p for p in trial['patches'] if key_of(p['sides']) not in previous]
+        if len(fresh) != 1 or len(trial['patches']) != len(previous) + 1:
+            continue
+        sides = dict(fresh[0]['sides'])
+        neighbors = [p for p in draft['patches'] if sides.keys() & dict(p['sides']).keys()]
+        if incident[tip][0] not in sides or len(neighbors) < 2:
+            continue
+        if settings.retopo_patch_auto_divisions:
+            fit_divisions(trial, fresh, used, surface, settings.retopo_patch_allow_triangles)
+        result = solve(trial, surface.base, settings, owner)
+        if trial['patches'].index(fresh[0]) in result.skipped:
+            continue
+        draft.update(trial)
+        used.update(sides)
+
+
 class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
     bl_idname = "retopology.patch_curve"
     bl_label = "Edit Patch Curve"
@@ -1187,6 +1292,7 @@ class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
                 if (xy-self.start).length <= 9*context.preferences.system.ui_scale]
         self.parameter = None
         self.endpoint_node = None
+        self.corners = {}
         if not hits:
             prepare_overlay(context)
             key = hovered_guide(context, self.start)
@@ -1218,6 +1324,7 @@ class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
             self.targets = [(self.key, self.handle)]
             if not side and k in {0, spans}:
                 node = self.endpoint_node = line['nodes'][int(k != 0)]
+                self.corners = projected_corners(self.before, surface)
                 for key, other in self.before['lines'].items():
                     if key != self.key and node in other['nodes']:
                         last, _ = curves.controls(other)
@@ -1257,15 +1364,16 @@ class RETOPOLOGY_OT_patch_curve(PatchOperator, Operator):
             return {'RUNNING_MODAL'}
         xy = Vector((event.mouse_region_x, event.mouse_region_y))
         surface = constrained_surface(context, self.before)
-        original_xy = surface.screen(self.base)
+        original_xy = surface.screen(self.corners.get(self.endpoint_node, self.base))
         try:
             if original_xy is None:
                 raise ValueError("Bring the curve into view")
             destination = original_xy + xy-self.start
             self.changed = (xy-self.start).length > 3
-            snap = (weld_target(self.before, surface, destination, self.endpoint_node, context.scene.retopo_patch_snap, self.owner.data)
+            snap = (weld_target(self.before, surface, destination, self.endpoint_node,
+                                context.scene.retopo_patch_snap, self.owner.data, corners=self.corners)
                     if self.endpoint_node is not None and self.changed else None)
-            _smooth_preview = (self.owner, self.draft, snap[0] if snap else None)
+            _smooth_preview = (self.owner, self.draft, weld_position(snap, self.corners) if snap else None)
             if snap:
                 delta = snap[0] - self.base
             elif not self.changed:
@@ -1973,7 +2081,9 @@ def draw_live(context):
         snap = min(hits,key=lambda h:h[0])[3] if hits else None
         vi = -1
     else:
-        _, snap, vi = endpoint(draft, surface, context.object.data, path[-1], None, context.scene.retopo_patch_snap)
+        node, snap, vi = endpoint(draft, surface, context.object.data, path[-1], None,
+                                  context.scene.retopo_patch_snap, corners=stroke.corners)
+        snap = stroke.corners.get(node, snap)
     if snap is None and stroke.snap_end:
         snap = surface.target_vertex(path[-1])
     if snap is not None:
@@ -2130,9 +2240,8 @@ def on_update(scene, depsgraph):
             key = update.id.original.session_uid
             if _boundaries.get('key', (None,))[0] == key:
                 _boundaries.clear()
-            cached = _cache.get('legacy_closure')
-            if cached and key in cached[0][:2]:
-                _cache.pop('legacy_closure')
+            # A target or mirror object can also move before the first overlay pass.
+            _cache.pop('legacy_closure', None)
             if key in _cache.get('objects', ()) or key in _cache.get('meshes', ()):
                 _cache.clear()
 

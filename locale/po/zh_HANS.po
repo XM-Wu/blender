@@ -170276,6 +170276,42 @@ msgstr "重算法线"
 msgid "Q  Select    Del  Dissolve    Ctrl+R  Loop Cut    K  Knife"
 msgstr "Q  选择    Del  溶解    Ctrl+R  循环边    K  切割"
 
+msgctxt "Operator"
+msgid "Draw Contour"
+msgstr "绘制轮廓环"
+
+msgctxt "Operator"
+msgid "Adjust Contour Vertices"
+msgstr "调整轮廓环顶点数"
+
+msgid "Drag across a limb to draw a ring. Hold Shift for horizontal or vertical cuts. Ctrl-wheel adjusts vertices before bridging"
+msgstr "拖动划过肢体以绘制轮廓环。按住 Shift 可沿水平或垂直方向切割。桥接前可用 Ctrl + 滚轮调整顶点数"
+
+msgid "Shift: Horizontal / Vertical    Ctrl-Wheel: Vertices    Esc: Cancel"
+msgstr "Shift  水平 / 垂直    Ctrl + 滚轮  顶点数    Esc  取消"
+
+msgid "{} vertices"
+msgstr "{} 个顶点"
+
+msgid "{} vertices (matched)"
+msgstr "{} 个顶点（已匹配）"
+
+msgid "Bridged contours match the existing ring"
+msgstr "桥接时，轮廓环的顶点数自动与已有环匹配"
+
+msgctxt "Operator"
+msgid "Bridge Contour Rings"
+msgstr "桥接轮廓环"
+
+msgid "Connect a loose contour to the nearest matching open ring, or bridge two selected rings"
+msgstr "将独立轮廓环连接到最近的匹配边界环，或桥接两个选中的环"
+
+msgid "Select a loose contour or two open rings with matching vertex counts"
+msgstr "请选择一个独立轮廓环，或两个顶点数相同的边界环"
+
+msgid "No unambiguous matching boundary nearby"
+msgstr "无法在附近确定唯一匹配的边界环"
+
 msgid "Draw Stroke"
 msgstr "绘制笔画"
 

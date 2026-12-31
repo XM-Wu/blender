@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 import bpy
 import bmesh
 from mathutils import Matrix, Vector
@@ -113,6 +114,236 @@ with bpy.context.temp_override(area=area, region=region):
     second.hide_set(True)
     assert Front(bpy.context).pick((.75, 0))[0].obj.name == first.name
     second.hide_set(False)
+
+
+def check_contour_sections():
+    mesh = bpy.data.meshes.new("Contour sections")
+    bm = bmesh.new()
+
+    def section(origin, normal=(0, 0, 1), count=8):
+        return topology.contour(mesh, Vector(origin), Vector(normal).normalized(), count)
+
+    try:
+        bmesh.ops.create_cube(bm, size=2)
+        bmesh.ops.create_cube(bm, size=.2, matrix=Matrix.Translation((1.3, 0, 0)))
+        # Exercise face filtering on a larger source. Only the open grid crosses X=6.01.
+        bmesh.ops.create_grid(bm, x_segments=66, y_segments=66, size=1, matrix=Matrix.Translation((6, 0, 4)))
+        bm.to_mesh(mesh)
+
+        # The small cube has the closest cut vertices, but the stroke hits the
+        # middle of the large cube's edge. A cut flush with its top also closes.
+        for z in (0, 1):
+            ring = section((1, 0, z))
+            assert len(ring) == len({p[:] for p in ring}) == 8
+            assert all(abs(p.z - z) < 1e-5 and abs(max(abs(p.x), abs(p.y)) - 1) < 1e-5 for p in ring)
+            # Doubling the sample count keeps the same starting point and winding.
+            assert section((1, 0, z), count=16)[::2] == ring
+        assert min(p.x for p in section((1.2, 0, 0))) > 1.1
+
+        # Neither an open chain nor an isolated tangent vertex defines a ring.
+        for origin, normal in [((6.01, 0, 4), (1, 0, 0)), ((-1, 1, 1), (-1, 1, 1))]:
+            try:
+                section(origin, normal)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Unexpected closed contour at {origin}")
+
+        # Same mesh, plane and vertex count, but deformed coordinates.
+        for vertex in mesh.vertices:
+            if vertex.co.x < 1.1:
+                vertex.co.y *= 1.5
+        mesh.update()
+        assert abs(max(p.y for p in section((1, 0, 0))) - 1.5) < 1e-5
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(mesh)
+
+
+check_contour_sections()
+
+
+def check_contour_extension():
+    from bl_operators import retopology_contours as contours
+
+    surface = Front(bpy.context)
+    surface.view = SimpleNamespace(is_perspective=False)
+    mesh = bpy.data.meshes.new("Contour extension")
+
+    def draw(y, count=8):
+        target, origin, normal = contours.cutting_plane(surface, (Vector((-1.2, y)), Vector((1.2, y))))
+        bm = topology.from_mesh(mesh)
+        try:
+            cage = contours.Cage(bm, mesh)
+            cage.section(surface, target, origin, normal)
+            actual = cage.sample(surface, target, count)
+            assert actual == 8, (y, actual)
+            points, _, faces, selected = cage.preview(surface)
+            cage.commit(surface)
+            topology.write_mesh(bm, mesh)
+            row = {points[i] for i in selected}
+            assert len(row) == 8 and row == {v.co[:] for v in mesh.vertices if v.select}
+            assert all(abs((surface.matrix @ Vector(co)).y - y) < 1e-5 for co in row)
+            return row, {frozenset(points[i] for i in face) for face in faces}
+        finally:
+            bm.free()
+
+    try:
+        for selection in ('inserted', 'none', 'opposite'):
+            mesh.clear_geometry()
+            lower, _ = draw(-.875)
+            end, _ = draw(-.125)
+            # A stroke through the tube must still split it, even with an end selected.
+            _, faces = draw(-.5, 12)
+            assert not faces and len(mesh.polygons) == 16
+            if selection == 'none':
+                pen.set_selection(mesh, pen.selection(mesh), [set(), set(), set()])
+                assert not any(pen.selection(mesh))
+            elif selection == 'opposite':
+                verts = {v.index for v in mesh.vertices if v.co[:] in lower}
+                edges = {e.index for e in mesh.edges if set(e.vertices[:]) <= verts}
+                pen.set_selection(mesh, pen.selection(mesh), [verts, edges, set()])
+
+            # One edge length beyond the opening, match the nearer rim's eight
+            # vertices, whether the inserted ring remains selected or not.
+            row, preview = draw(.875, 12)
+            assert len(mesh.polygons) == 24 and len(preview) == 8
+            assert all(len(face) == 4 for face in preview) and set().union(*preview) == end | row
+            assert preview == {frozenset(mesh.vertices[i].co[:] for i in face.vertices)
+                               for face in mesh.polygons if any(mesh.vertices[i].select for i in face.vertices)}
+
+        # Repair a previously disconnected ring. Do not create new vertices,
+        # move either row or silently bridge across a large gap.
+        mesh.clear_geometry()
+        draw(-.875)
+        draw(-.125)
+        bm = topology.from_mesh(mesh)
+        try:
+            rim = topology.selected_chain(bm)[0]
+            delta = surface.inverse.to_3x3() @ Vector((0, .5, 0))
+            topology.select(bm, ())
+            loose = topology.add_row(bm, [v.co + delta for v in rim], True, surface.normal)
+            ends = list(contours.tube_ends(bm))
+            target = surface.pick(Vector((0, .375)))[0]
+            points = [v.co for v in loose]
+            assert not contours.matching_end(ends, [p + delta * 10 for p in points], surface, target)
+            assert not contours.matching_end(ends + ends, points, surface, target)
+            before = [v.co[:] for v in bm.verts]
+            contours.bridge_selected(bm, surface)
+            assert before == [v.co[:] for v in bm.verts] and len(bm.faces) == 16
+            assert all(e.is_contiguous for e in bm.edges if e.is_manifold)
+            try:
+                contours.bridge_selected(bm, surface)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A second bridge would overlap the existing strip")
+        finally:
+            bm.free()
+    finally:
+        bpy.data.meshes.remove(mesh)
+
+
+def check_contour_controls():
+    from bl_operators import retopology_contours as contours
+
+    class Pixels(Front):
+        def ray(self, xy):
+            return super().ray(xy / 100)
+
+    class Gesture:
+        operator = contours.RETOPOLOGY_OT_contour_draw
+        invoke, modal, update, write, cancel = operator.invoke, operator.modal, operator.update, operator.write, operator.cancel
+        poll = staticmethod(operator.poll)
+
+    def event(x, y, kind='MOUSEMOVE', value='NOTHING', shift=False, ctrl=False):
+        return SimpleNamespace(type=kind, value=value, mouse_region_x=x, mouse_region_y=y, shift=shift, ctrl=ctrl)
+
+    ctx = bpy.context
+    scene, mesh = ctx.scene, output.data
+    mesh.clear_geometry()
+    initial = scene.retopology_spans
+    bpy.ops.wm.tool_set_by_id(name="builtin.retopo_contours")
+    assert bpy.ops.retopology.contour_count(step=1) == {'FINISHED'}
+    assert scene.retopology_spans == initial + 1
+    surface = Pixels(ctx)
+    surface.view = SimpleNamespace(is_perspective=False)
+    timers = []
+
+    def add_timer(interval, *, window):
+        timer = SimpleNamespace(time_duration=0., time_step=interval)
+        timers.append(timer)
+        return timer
+
+    proxy = SimpleNamespace(object=output, scene=scene, region=ctx.region, area=ctx.area, workspace=ctx.workspace,
+                            mode=ctx.mode, region_data=ctx.region_data, window=ctx.window,
+                            window_manager=SimpleNamespace(modal_handler_add=lambda op: None,
+                                                           event_timer_add=add_timer, event_timer_remove=timers.remove))
+    with patch.object(tools, 'Surface', return_value=surface), patch.object(
+            topology, 'contour_section', wraps=topology.contour_section) as section:
+        stroke = Gesture()
+        assert stroke.invoke(proxy, event(-120, 0, 'LEFTMOUSE', 'PRESS', shift=True)) == {'RUNNING_MODAL'}
+        stroke.modal(proxy, event(120, 24, shift=True))
+        assert tools._PREVIEW['path'][-1] == Vector((120, 0))
+        stroke.modal(proxy, event(120, 24, 'WHEELUPMOUSE', 'PRESS', shift=True, ctrl=True))
+        assert len(tools._PREVIEW['contour'][0]) == initial + 2 and section.call_count == 1
+        assert not mesh.vertices and scene.retopology_spans == initial + 1
+        assert stroke.modal(proxy, event(120, 24, 'LEFTMOUSE', 'RELEASE', shift=True)) == {'FINISHED'}
+        assert section.call_count == 1 and len(mesh.vertices) == scene.retopology_spans == initial + 2
+        assert all(abs((output.matrix_world @ v.co).y) < 1e-5 for v in mesh.vertices)
+        mesh.clear_geometry()
+        stroke = Gesture()
+        stroke.invoke(proxy, event(-25, -120, 'LEFTMOUSE', 'PRESS'))
+        stroke.modal(proxy, event(-10, 120))
+        stroke.modal(proxy, event(-10, 120, 'LEFT_SHIFT', 'PRESS', shift=True))
+        assert tools._PREVIEW['path'][-1] == Vector((-25, 120))
+        assert all(abs((output.matrix_world @ Vector(p)).x + .25) < 1e-5 for p in tools._PREVIEW['contour'][0])
+        stroke.modal(proxy, event(-10, 120, 'LEFT_SHIFT', 'RELEASE'))
+        assert tools._PREVIEW['path'][-1] == Vector((-10, 120))
+        stroke.modal(proxy, event(-10, 120, 'WHEELDOWNMOUSE', 'PRESS', ctrl=True))
+        assert stroke.modal(proxy, event(-10, 120, 'ESC', 'PRESS')) == {'CANCELLED'}
+        assert tools._PREVIEW is None and not mesh.vertices and scene.retopology_spans == initial + 2
+
+        # Several moves arrive in one frame. Blender's TIMER events have
+        # neither a timer handle nor the modifiers of the last mouse event.
+        with patch.object(contours, 'monotonic', return_value=10.):
+            stroke = Gesture()
+            stroke.invoke(proxy, event(-120, 0, 'LEFTMOUSE', 'PRESS'))
+            stroke.modal(proxy, event(100, 20))
+            calls = section.call_count
+            stroke.modal(proxy, event(110, 22, shift=True))
+            stroke.modal(proxy, event(120, 24, shift=True))
+            assert len(timers) == 1 and section.call_count == calls
+            tick = event(0, 0, 'TIMER')
+            assert 'PASS_THROUGH' in stroke.modal(proxy, tick)
+            assert len(timers) == 1 and section.call_count == calls
+            timers[0].time_duration = timers[0].time_step
+            assert 'PASS_THROUGH' in stroke.modal(proxy, tick)
+            assert not timers and section.call_count == calls + 1
+            assert stroke.sampled_end == Vector((120, 0))
+            assert 'PASS_THROUGH' in stroke.modal(proxy, tick)
+            assert section.call_count == calls + 1
+            stroke.modal(proxy, event(115, 10))
+            assert len(timers) == 1
+            assert stroke.modal(proxy, event(115, 10, 'ESC', 'PRESS')) == {'CANCELLED'}
+            assert not timers and tools._PREVIEW is None and not mesh.vertices
+
+            stroke = Gesture()
+            stroke.invoke(proxy, event(-120, 0, 'LEFTMOUSE', 'PRESS'))
+            stroke.modal(proxy, event(100, 20))
+            stroke.modal(proxy, event(120, 24, shift=True))
+            assert len(timers) == 1
+            assert stroke.modal(proxy, event(120, 24, 'LEFTMOUSE', 'RELEASE', shift=True)) == {'FINISHED'}
+            assert not timers and tools._PREVIEW is None and len(mesh.vertices) == initial + 2
+            assert all(abs((output.matrix_world @ v.co).y) < 1e-5 for v in mesh.vertices)
+    scene.retopology_spans = initial
+    bpy.ops.wm.tool_set_by_id(name="builtin.retopo_select")
+    assert not bpy.ops.retopology.contour_count.poll()
+
+
+with bpy.context.temp_override(area=area, region=region):
+    check_contour_extension()
+    check_contour_controls()
 
 # Exercise the production incremental path using real Mesh RNA and pixel-space
 # projection. Each proposal must describe the topology actually written.

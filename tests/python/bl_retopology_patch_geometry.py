@@ -72,6 +72,86 @@ for n in (3,4,5,6):
         for i in range(len(patch.PATTERNS)):
             check_disk(patch.solve(lines,[dict(region,pattern=i)]), n*count%2)
 
+
+def check_quad_transition(lines, sides):
+    # The reduction from four columns to two belongs inside the strip. Moving
+    # a corner along the rim puts three collinear boundary points in one quad.
+    results = [patch.solve(lines, [dict(sides=sides)], normal=lambda _: Vector((0, 0, 1)),
+                           allow_triangles=allow) for allow in (False, True)]
+    for result in results:
+        check_disk(result)
+        incidence = Counter(v for face in result.faces for v in face)
+        for face in result.faces:
+            points = [result.coords[v] for v in face]
+            lengths = [(p - points[i - 1]).length for i, p in enumerate(points)]
+            assert max(lengths) < 2.5 * min(lengths)
+            assert all((p - points[i - 1]).cross(points[(i + 1) % 4] - p).z > 0
+                       for i, p in enumerate(points))
+        for key, line in lines.items():
+            ids = result.lines[key]
+            a, b = map(Vector, line["points"])
+            n = line["divisions"]
+            assert len(ids) == n + 1
+            assert all(result.coords[v] == a.lerp(b, i / n) for i, v in enumerate(ids))
+            assert incidence[ids[0]] == 1
+            assert all(len(set(face).intersection(ids)) <= 2 for face in result.faces)
+    assert layout(results[0]) == layout(results[1])
+
+
+# Change the starting side and winding, including the reflected rectangle.
+for width in (3, -3):
+    lines, region = polygon([(width, 8, 0), (0, 8, 0), (0, 0, 0), (width, 0, 0)], [4, 8, 2, 8])
+    for sides in (region["sides"], [(key, True) for key in reversed(lines)]):
+        for start in range(4):
+            check_quad_transition(lines, sides[start:] + sides[:start])
+
+for width, height in ((5, 7), (6, 3)):
+    lines, region = polygon([(0, 0, 0), (width - 1, 0, 0), (width - 1, height, 0), (0, height, 0)],
+                            [width, height, width - 2, height])
+    check_quad_transition(lines, region["sides"])
+
+
+def check_bound_taper():
+    # Fit each rim through a midpoint. All 21 segments are existing mesh edges,
+    # so the solver cannot change a division count to avoid the odd perimeter.
+    corners = [(0, 0, 0), (6, 0, 0), (1.2, 6, 0), (-1.7, 4.6, 0)]
+    midpoints = [(3, -.2, 0), (3.9, 3.25, 0), (-.3, 5.3, 0), (-1.25, 2.2, 0)]
+    counts = (6, 8, 2, 5)
+    lines, region = polygon(corners, counts)
+    for key, line in lines.items():
+        a, b = map(Vector, line["points"])
+        offset = Vector(midpoints[key]) - (a + b) * .5
+        n = counts[key]
+        params = (i / n for i in range(n + 1))
+        line["points"] = [a.lerp(b, t) + 4 * t * (1 - t) * offset for t in params]
+        line["verts"] = [(sum(counts[:key]) + i) % sum(counts) for i in range(n + 1)]
+
+    for sides in (region["sides"], [(key, True) for key in reversed(lines)]):
+        for start in range(4):
+            regions = [dict(sides=sides[start:] + sides[:start])]
+            strict = patch.solve(lines, regions, allow_triangles=False)
+            assert 0 in strict.skipped and not strict.faces
+            result = patch.solve(lines, regions, normal=lambda _: Vector((0, 0, 1)))
+            check_disk(result, ntris=1)
+            triangle, = [f for f in result.faces if len(f) == 3]
+            assert not set(triangle).intersection(result.bindings)
+            incidence = Counter(v for face in result.faces for v in face)
+            for key, line in lines.items():
+                ids = result.lines[key]
+                assert [result.bindings[i] for i in ids] == line["verts"]
+                assert [result.coords[i] for i in ids] == line["points"]
+                assert incidence[ids[0]] == 1 and all(incidence[i] == 2 for i in ids[1:-1])
+            for face in result.faces:
+                points = [result.coords[i] for i in face]
+                for i, p in enumerate(points):
+                    incoming = (p - points[i - 1]).normalized()
+                    outgoing = (points[(i + 1) % len(face)] - p).normalized()
+                    # Signed turn rejects concavity and angles outside (20°, 160°).
+                    assert incoming.cross(outgoing).z > sin(pi / 9), (face, points)
+
+
+check_bound_taper()
+
 # A two-sided eye made from curved strokes.
 lens = {0: dict(nodes=(0, 1), points=[(-2, 0, 0), (-1, -.65, 0), (0, -.85, 0), (1, -.65, 0), (2, 0, 0)], divisions=8),
         1: dict(nodes=(1, 0), points=[(2, 0, 0), (1, .65, 0), (0, .85, 0), (-1, .65, 0), (-2, 0, 0)], divisions=8)}
@@ -156,4 +236,110 @@ except ValueError:
     pass
 else:
     raise AssertionError("expected unsatisfiable locked odd divisions")
+
+
+def check_reduction_angles(result):
+    for face in result.faces:
+        assert len(face) == 4
+        points = [result.coords[v] for v in face]
+        edges = [(p - points[i - 1]).normalized() for i, p in enumerate(points)]
+        assert all(edges[i - 1].cross(edge).z > sin(pi / 12) for i, edge in enumerate(edges)), points
+
+
+def check_wide_reduction(dense, rows):
+    width = (dense + 3) / 2
+    lines, region = polygon([(0, rows, 0), (0, 0, 0), (width, 0, 0), (width, rows, 0)],
+                            [rows, dense, rows, 3])
+    for sides in (region["sides"], [(key, True) for key in reversed(lines)]):
+        for start in range(4):
+            result = patch.solve(lines, [dict(sides=sides[start:] + sides[:start])],
+                                 normal=lambda _: Vector((0, 0, 1)), allow_triangles=False)
+            check_disk(result)
+            check_reduction_angles(result)
+            incidence = Counter(v for face in result.faces for v in face)
+            for key, line in lines.items():
+                ids = result.lines[key]
+                a, b = map(Vector, line["points"])
+                n = line["divisions"]
+                assert len(ids) == n + 1 and incidence[ids[0]] == 1
+                assert all(result.coords[v] == a.lerp(b, i / n) for i, v in enumerate(ids))
+    return lines, region
+
+
+check_wide_reduction(9, 10)
+lines, region = check_wide_reduction(7, 7)
+
+
+def check_curved_reductions():
+    # The outer edge of a patch wrapped around a limb is resampled with
+    # Ctrl-wheel. Both transverse guides follow the cylinder, not the chord.
+    def point(angle, y):
+        return Vector((4 * sin(angle), y, 4 * cos(angle)))
+
+    def normal(co):
+        return Vector((co.x, 0, co.z)).normalized()
+
+    def project(co):
+        return 4 * normal(co) + Vector((0, co.y, 0))
+
+    rim, patch_def = polygon([point(-.9, 7), point(-.9, 0), point(.9, 0), point(.9, 7)], [7] * 4)
+    rim[1]["points"] = [point(-.9 + i * .03, 0) for i in range(61)]
+    rim[3]["points"] = [point(.9 - i * .03, 7) for i in range(61)]
+    for count in range(1, 8):
+        rim[2]["divisions"] = count
+        odd = (7 - count) % 2
+        result = patch.solve(rim, [patch_def], project=project, normal=normal, allow_triangles=bool(odd))
+        assert not result.skipped
+        check_disk(result, ntris=odd)
+        assert len(result.lines[2]) == count + 1
+        for face in result.faces:
+            pts = [result.coords[i] for i in face]
+            for i, p in enumerate(pts):
+                assert (project(p) - p).length < 1e-5
+                a = (pts[(i + 1) % len(pts)] - p).normalized()
+                b = (pts[i - 1] - p).normalized()
+                assert a.cross(b).dot(normal(p)) > .25, (count, face, p)
+        if odd:
+            strict = patch.solve(rim, [patch_def], allow_triangles=False)
+            assert not strict.faces and 0 in strict.skipped
+
+
+check_curved_reductions()
+
+# A short strip cannot fit every reduction in its own row. The two
+# sub-grids must share the column between them without adding border points.
+for high in (9, 12):
+    short, patch_def = polygon([(0, 0, 0), (6, 0, 0), (6, 3, 0), (0, 3, 0)], [high, 3, 2, 3])
+    result = patch.solve(short, [patch_def])
+    check_disk(result, ntris=high % 2)
+    if high % 2 == 0:
+        check_reduction_angles(result)
+
+# Changing only the free outer guide from five to three divisions must leave
+# both patches stitched to the same seven existing edges.
+rim = [(5 * i / 7, 0, 0) for i in range(8)]
+lines[1].update(points=rim, verts=list(range(8)))
+lines[4] = dict(nodes=(1, 4), points=[rim[0], (0, -7, 0)], divisions=7)
+lines[5] = dict(nodes=(4, 5), points=[(0, -7, 0), (5, -7, 0)], divisions=7)
+lines[6] = dict(nodes=(5, 2), points=[(5, -7, 0), rim[-1]], divisions=7)
+neighbor = dict(sides=[(1, True), (4, False), (5, False), (6, False)])
+mesh = bpy.data.meshes.new("Shared reduction boundary")
+try:
+    for divisions in (5, 3):
+        lines[3]["divisions"] = divisions
+        result = patch.solve(lines, [region, neighbor])
+        assert not result.skipped and set(result.face_patches) == {0, 1}
+        assert len(result.lines[3]) == divisions + 1
+        check_reduction_angles(result)
+        mesh.clear_geometry()
+        mesh.from_pydata(rim, [(i, i + 1) for i in range(7)], [])
+        mapping = patch.commit(mesh, result)
+        assert not mesh.validate()
+        assert [mapping[i] for i in result.lines[1]] == list(range(8))
+        assert all(mesh.vertices[i].co == Vector(p) for i, p in enumerate(rim))
+        uses = {tuple(sorted(edge.vertices)): edge.face_count for edge in mesh.edges}
+        assert all(uses[i, i + 1] == 2 for i in range(7))
+finally:
+    bpy.data.meshes.remove(mesh)
+
 print("PASS: 2–6 sided patches, uneven counts, patterns, triangle policy, adjacent and existing mesh seams")

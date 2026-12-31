@@ -101,3 +101,29 @@ assert recovered[0]==first and len(recovered)==2
 assert patch_key(recovered[1]['sides'])==(1,4,5,6) and recovered[1]['enabled']
 assert dict(recovered[1]['sides'])[1]
 assert resolve_regions({**left,**extra},recovered)==recovered
+
+# Both dividers initially follow the mirror seam at X=0. Their dense endpoint
+# tangents lose every region, but the first actual division leaves the seam.
+strip = curves([(x, y) for x in range(2) for y in range(4)],
+               [(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7), (0, 4), (1, 5), (2, 6), (3, 7)])
+for y in (1, 2):
+    strip[6 + y]["points"] = [(0, y, 0), (0, y + .03, 0), (.1, y, 0), (1, y, 0)]
+assert not found(strip)
+regions = resolve_regions(strip, [], normal=lambda _: Vector((0, 0, 1)))
+assert sorted(patch_key(p["sides"]) for p in regions) == [(0, 3, 6, 7), (1, 4, 7, 8), (2, 5, 8, 9)]
+for divider in (7, 8):
+    assert sorted(rev for p in regions for k, rev in p["sides"] if k == divider) == [False, True]
+
+# A different component already has a disabled region. It must neither
+# suppress recovery nor get a second copy of its perimeter.
+island = {k + 10: dict(line, nodes=[n + 10 for n in line["nodes"]],
+                       points=[(x + 3, y, z) for x, y, z in line["points"]]) for k, line in left.items()}
+disabled = dict(sides=[(k, False) for k in island], enabled=False, pattern=2)
+mixed = resolve_regions({**island, **strip}, [disabled], normal=lambda _: Vector((0, 0, 1)))
+assert mixed == [disabled, *regions]
+
+# A crossing that survives subdivision must still prevent filling the outline.
+crossed = curves([(0, 0), (1, 1), (0, 1), (2, 0)], [(0, 1), (1, 2), (2, 3), (3, 0)])
+crossed[0]["points"].insert(1, (0, .03, 0))
+assert resolve_regions(crossed, [], normal=lambda _: Vector((0, 0, 1))) == []
+print("PASS: Patch graph recovers adjacent regions at a mirror seam and rejects crossed outlines")

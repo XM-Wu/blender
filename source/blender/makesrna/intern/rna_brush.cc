@@ -2593,6 +2593,16 @@ static void rna_def_brush(BlenderRNA *brna)
        0,
        "Surface",
        "Smooths the surface of the mesh, preserving the volume"},
+      {BRUSH_SMOOTH_DEFORM_VOLUME,
+       "VOLUME",
+       0,
+       "Volume Smooth",
+       "Smooth surface irregularities while retaining the mesh's shape and volume"},
+      {BRUSH_SMOOTH_DEFORM_SHAPE_RELAX,
+       "SHAPE_RELAX",
+       0,
+       "Shape Relax",
+       "Redistribute vertices along the surface beneath the brush"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 

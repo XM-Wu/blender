@@ -195,6 +195,8 @@ enum eBrushClothDeformType : int {
 enum eBrushSmoothDeformType : int {
   BRUSH_SMOOTH_DEFORM_LAPLACIAN = 0,
   BRUSH_SMOOTH_DEFORM_SURFACE = 1,
+  BRUSH_SMOOTH_DEFORM_VOLUME = 2,
+  BRUSH_SMOOTH_DEFORM_SHAPE_RELAX = 3,
 };
 
 enum eBrushClothForceFalloffType : int {

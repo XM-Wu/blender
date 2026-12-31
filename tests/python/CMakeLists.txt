@@ -1072,6 +1072,12 @@ add_blender_test(
   --python ${CMAKE_CURRENT_LIST_DIR}/sculpt_paint/brush_asset_test.py
 )
 
+add_blender_test(
+  bl_sculpt_volume_smooth
+  --python ${CMAKE_CURRENT_LIST_DIR}/sculpt_paint/volume_smooth_test.py
+)
+set_tests_properties(bl_sculpt_volume_smooth PROPERTIES LABELS "xblender")
+
 # ------------------------------------------------------------------------------
 # NODE GROUP TESTS
 # ------------------------------------------------------------------------------

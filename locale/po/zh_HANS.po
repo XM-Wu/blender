@@ -171248,6 +171248,12 @@ msgctxt "Operator"
 msgid "Shape Relax"
 msgstr "形态维持平滑"
 
+msgid "Shape Relax"
+msgstr "形态维持平滑"
+
+msgid "Redistribute vertices along the surface beneath the brush"
+msgstr "沿笔刷下的网格表面均匀排布顶点"
+
 msgid "Redistribute selected vertices along the original surface"
 msgstr "沿原始表面均匀排布选中的顶点"
 

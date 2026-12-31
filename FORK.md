@@ -59,6 +59,15 @@ ctest -C Release -L xblender --output-on-failure
 
 后台回归用例为 `script_mesh_volume_smooth`，覆盖体积与噪声、布线均匀度、贴面距离、选区、分离部件、顶点组、应用修改器及保存重开。
 
+### 雕刻笔刷
+
+雕刻模式的笔刷架里有两支独立的内置笔刷。可以在 **Essentials** 中搜索英文名，或在原有 **Smooth** 所在的分类中选择。普通 **Smooth** 和按住 **Shift** 临时平滑的行为不变。
+
+- **Volume Smooth（保体积平滑）** 的缩略图是带橙色箭头的球体。用于磨平凸点和褶皱，同时抑制局部收缩。笔刷只处理落笔范围，局部笔画不保证整个模型体积严格不变。
+- **Shape Relax（形态维持平滑）** 的缩略图是带青色箭头的网格球。用于沿原表面调整顶点间距。一次笔画以落笔时的表面为参考，下一次落笔会重新取样。
+
+两支笔刷都使用雕刻的半径、强度、衰减、压力和遮罩。支持普通网格、多级细分和动态拓扑。笔刷范围外的邻点只用于计算，开放边界固定。内置资源位于 `assets/brushes/volume_smooth.blend`，用本分支构建的 Blender 在后台运行 `tools/utils/build_volume_smooth_brushes.py` 可重新生成。后台笔画测试为 `bl_sculpt_volume_smooth`。
+
 ## 自定义枢轴
 
 对齐 Maya 的 Custom Pivot。只作用于 3D 视图里的 **Move / Rotate / Scale / Transform** 工具（`builtin.move`、`builtin.rotate`、`builtin.scale`、`builtin.transform`）。选择工具上的 Context Gizmo 不在范围内。

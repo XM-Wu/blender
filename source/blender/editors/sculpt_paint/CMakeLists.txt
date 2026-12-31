@@ -171,6 +171,7 @@ set(SRC
   mesh/brushes/multires_displacement_smear.cc
   mesh/brushes/pinch.cc
   mesh/brushes/plane.cc
+  mesh/brushes/preserving_smooth.cc
   mesh/brushes/relax.cc
   mesh/brushes/rotate.cc
   mesh/brushes/scene_project.cc
@@ -182,6 +183,7 @@ set(SRC
   mesh/brushes/topology_slide.cc
 
   mesh/brushes/brushes.hh
+  mesh/brushes/preserving_smooth_grids.hh
 )
 
 set(LIB

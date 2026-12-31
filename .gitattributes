@@ -123,7 +123,8 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 /release/datafiles/studiolights/world/gf_toon.exr -filter -diff -merge -text
 # Small generated retopology toolbar icons are stored directly in this fork.
 /release/datafiles/icons/ops.retopology.*.dat -filter -diff -merge -text
-# Ship the Cracks sculpt brush directly in this public fork.
+# Ship custom sculpt brushes directly in this public fork.
 /assets/brushes/orb_cracks.blend -filter -diff -merge -text
+/assets/brushes/volume_smooth.blend -filter -diff -merge -text
 doc/animation_toolkit/**/*.png !text !filter !merge !diff
 doc/animation_toolkit/*.png !text !filter !merge !diff

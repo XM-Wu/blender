@@ -194,6 +194,10 @@ void do_smooth_brush(const Depsgraph &depsgraph,
                      Object &object,
                      const IndexMask &node_mask,
                      float brush_strength);
+void do_preserving_smooth_brush(const Depsgraph &depsgraph,
+                                const Sculpt &sd,
+                                Object &object,
+                                const IndexMask &node_mask);
 /** Smooth mask values with neighboring vertices. */
 void do_smooth_mask_brush(const Depsgraph &depsgraph,
                           const Sculpt &sd,

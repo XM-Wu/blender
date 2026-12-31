@@ -99,6 +99,7 @@ class RelaxSurface {
                  const Span<bool> pinned,
                  const float3 &axis,
                  const float factor,
+                 const Span<float3> previous,
                  MutableSpan<float3> positions) const
   {
     const GroupedSpan<int> corners(OffsetIndices<int>(offsets_), indices_);
@@ -111,7 +112,8 @@ class RelaxSurface {
          * symmetric peak can slide down an arbitrary side even with no tangential motion. */
         const float3 normal = math::normalize(normals_[i] * axis);
         const float3 offset = positions[i] - original_[i];
-        const float3 target = offset - normal * math::dot(normal, offset);
+        const float3 motion = previous.is_empty() ? offset : positions[i] - previous[i];
+        const float3 target = offset - normal * math::dot(normal, motion);
         float3 best(0);
         float best_distance = math::length_squared(target);
         for (const int corner : corners[i]) {
@@ -335,13 +337,26 @@ void volume_smooth(const Span<int2> edges,
    * Its eigenvalues are in [-4, 0], so keep the step well below 0.5. */
   const float3 step = axis * (0.32f * params.strength);
   std::optional<RelaxSurface> surface;
+  Array<float3> previous;
   if (params.preserve_shape > 0.0f && !faces.is_empty()) {
-    surface.emplace(positions, faces, corner_verts);
+    if (params.reference_positions.is_empty()) {
+      surface.emplace(positions, faces, corner_verts);
+    }
+    else {
+      BLI_assert(params.reference_positions.size() == verts_num);
+      surface.emplace(params.reference_positions, faces, corner_verts);
+      previous.reinitialize(verts_num);
+    }
   }
   Array<float3> delta(verts_num);
   Array<float3> normals(has_volume ? verts_num : 0);
   Array<float3> motion(has_volume ? verts_num : 0, float3(0));
   for (int iteration = 0; iteration < params.iterations; iteration++) {
+    if (!previous.is_empty()) {
+      /* Only project this step's motion onto the tangent plane during a stroke. Re-projecting
+       * the accumulated offset would pull vertices back even under a stationary, weak dab. */
+      previous.as_mutable_span().copy_from(positions);
+    }
     if (has_volume) {
       measure_volumes(faces, corner_verts, island_ids, positions, islands, normals);
       if (iteration == 0) {
@@ -392,7 +407,7 @@ void volume_smooth(const Span<int2> edges,
           island_ids, normals, motion, weights, params.preserve_volume, islands, positions);
     }
     if (surface) {
-      surface->constrain(weights, pinned, axis, params.preserve_shape, positions);
+      surface->constrain(weights, pinned, axis, params.preserve_shape, previous, positions);
     }
   }
 

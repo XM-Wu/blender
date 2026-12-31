@@ -18,6 +18,7 @@
 #include "BKE_subdiv_ccg.hh"
 
 #include "BLI_array.hh"
+#include "BLI_map.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_quaternion_types.hh"
 #include "BLI_math_vector_types.hh"
@@ -412,6 +413,9 @@ struct StrokeCache {
   /* Surface Smooth Brush */
   /* Stores the displacement produced by the laplacian step of HC smooth. */
   Array<float3> surface_smooth_laplacian_disp;
+
+  /** Sparse reference surface for Shape Relax, shared by successive dabs and symmetry passes. */
+  Map<int, float3> shape_relax_positions;
 
   /* Layer brush */
   Array<float> layer_displacement_factor;

@@ -23,6 +23,8 @@ struct VolumeSmoothParams {
   int iterations = 4;
   bool pin_boundary = true;
   std::array<bool, 3> use_axis = {true, true, true};
+  /** Optional stroke-start surface, in the same vertex order as the positions being smoothed. */
+  Span<float3> reference_positions;
 };
 
 /**

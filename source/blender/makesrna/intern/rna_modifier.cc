@@ -327,6 +327,11 @@ const EnumPropertyItem rna_enum_object_modifier_type_items[] = {
      ICON_MOD_SMOOTH,
      "Smooth",
      "Smooth the mesh by flattening the angles between adjacent faces"},
+    {eModifierType_VolumeSmooth,
+     "VOLUME_SMOOTH",
+     ICON_MOD_SMOOTH,
+     "Volume Smooth",
+     "Smooth surface irregularities while retaining the mesh's shape and volume"},
     {eModifierType_CorrectiveSmooth,
      "CORRECTIVE_SMOOTH",
      ICON_MOD_SMOOTH,
@@ -1080,6 +1085,7 @@ RNA_MOD_VGROUP_NAME_SET(Solidify, shell_defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(Solidify, rim_defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(SurfaceDeform, defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(UVWarp, vgroup_name);
+RNA_MOD_VGROUP_NAME_SET(VolumeSmooth, defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(Warp, defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(Wave, defgrp_name);
 RNA_MOD_VGROUP_NAME_SET(WeightVGEdit, defgrp_name);
@@ -4411,6 +4417,68 @@ static void rna_def_modifier_smooth(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "invert_vertex_group", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SMOOTH_INVERT_VGROUP);
+  RNA_def_property_ui_text(prop, "Invert", "Invert vertex group influence");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  RNA_define_lib_overridable(false);
+}
+
+static void rna_def_modifier_volume_smooth(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "VolumeSmoothModifier", "Modifier");
+  RNA_def_struct_ui_text(
+      srna, "Volume Smooth Modifier", "Smooth mesh vertices with shrinkage compensation");
+  RNA_def_struct_sdna(srna, "VolumeSmoothModifierData");
+  RNA_def_struct_ui_icon(srna, ICON_MOD_SMOOTH);
+
+  RNA_define_lib_overridable(true);
+
+  PropertyRNA *prop = RNA_def_property(srna, "strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Strength", "Smoothing strength per iteration");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "iterations", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_range(prop, 1, 1000);
+  RNA_def_property_ui_range(prop, 1, 30, 1, -1);
+  RNA_def_property_ui_text(prop, "Iterations", "Number of smoothing steps");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "preserve_volume", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Preserve Volume", "Amount of compensation for shrinkage during smoothing");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "pin_boundary", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_PIN_BOUNDARY);
+  RNA_def_property_ui_text(prop, "Pin Boundary", "Keep vertices on open mesh boundaries fixed");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_x", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_X);
+  RNA_def_property_ui_text(prop, "X", "Smooth along the local X axis");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_y", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_Y);
+  RNA_def_property_ui_text(prop, "Y", "Smooth along the local Y axis");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_z", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_Z);
+  RNA_def_property_ui_text(prop, "Z", "Smooth along the local Z axis");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "vertex_group", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "defgrp_name");
+  RNA_def_property_ui_text(prop, "Vertex Group", "Use vertex weights to control smoothing");
+  RNA_def_property_string_funcs(
+      prop, nullptr, nullptr, "rna_VolumeSmoothModifier_defgrp_name_set");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "invert_vertex_group", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_VOLUME_SMOOTH_INVERT_VGROUP);
   RNA_def_property_ui_text(prop, "Invert", "Invert vertex group influence");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
@@ -11713,6 +11781,7 @@ void RNA_def_modifier(BlenderRNA *brna)
   rna_def_modifier_displace(brna);
   rna_def_modifier_uvproject(brna);
   rna_def_modifier_smooth(brna);
+  rna_def_modifier_volume_smooth(brna);
   rna_def_modifier_correctivesmooth(brna);
   rna_def_modifier_cast(brna);
   rna_def_modifier_meshdeform(brna);

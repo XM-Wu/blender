@@ -171191,3 +171191,55 @@ msgstr "请先生成要依附的代理布料。它的模拟之后需要有形变
 
 msgid "The cloth to ride on must have the same rotation and scale"
 msgstr "要依附的布料必须具有相同的旋转和缩放"
+
+msgctxt "Operator"
+msgid "Volume Smooth"
+msgstr "保体积平滑"
+
+msgid "Volume Smooth"
+msgstr "保体积平滑"
+
+msgid "Volume Smooth Modifier"
+msgstr "保体积平滑修改器"
+
+msgid "Smooth selected vertices while reducing volume loss"
+msgstr "平滑选中的顶点，尽量减少体积损失"
+
+msgid "Smooth surface irregularities while retaining the mesh's shape and volume"
+msgstr "平滑表面的凹凸，同时尽量保持网格的形状和体积"
+
+msgid "Smooth mesh vertices with shrinkage compensation"
+msgstr "平滑网格顶点并补偿收缩"
+
+msgid "Pin Boundary"
+msgstr "固定边界"
+
+msgid "Keep vertices on open mesh boundaries fixed"
+msgstr "保持网格开放边界上的顶点不动"
+
+msgid "Amount of smoothing per iteration"
+msgstr "每次迭代的平滑强度"
+
+msgid "Smoothing strength per iteration"
+msgstr "每次迭代的平滑强度"
+
+msgid "Number of smoothing steps"
+msgstr "执行平滑的次数"
+
+msgid "Amount of compensation for shrinkage"
+msgstr "补偿平滑造成的收缩程度"
+
+msgid "Amount of compensation for shrinkage during smoothing"
+msgstr "补偿平滑造成的收缩程度"
+
+msgid "Smooth along the local X axis"
+msgstr "沿局部 X 轴平滑"
+
+msgid "Smooth along the local Y axis"
+msgstr "沿局部 Y 轴平滑"
+
+msgid "Smooth along the local Z axis"
+msgstr "沿局部 Z 轴平滑"
+
+msgid "Use vertex weights to control smoothing"
+msgstr "用顶点组权重控制平滑强度"

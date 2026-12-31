@@ -34,6 +34,7 @@
 #include "BLI_sort_utils.hh"
 
 #include "BKE_attribute.h"
+#include "BKE_attribute.hh"
 #include "BKE_context.hh"
 #include "BKE_customdata.hh"
 #include "BKE_deform.hh"
@@ -48,6 +49,8 @@
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
 #include "BKE_report.hh"
+
+#include "GEO_volume_smooth.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
@@ -2870,6 +2873,130 @@ void MESH_OT_vertices_smooth(wmOperatorType *ot)
 
   /* Set generic modal callbacks. */
   WM_operator_type_modal_from_exec_for_object_edit_coords(ot);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Volume Smooth Operator
+ * \{ */
+
+static void edbm_volume_smooth(BMesh &bm, const geometry::VolumeSmoothParams &params)
+{
+  /* Face and edge selection already includes the corresponding vertices. Only copy the
+   * topology, coordinates and selection/visibility flags needed for smoothing. */
+  Mesh *mesh = BKE_id_new_nomain<Mesh>(nullptr);
+  BM_mesh_bm_to_me_only_select_and_hide(bm, *mesh);
+  const bke::AttributeAccessor attributes = mesh->attributes();
+  const VArraySpan<bool> selected = *attributes.lookup_or_default(
+      ".select_vert", bke::AttrDomain::Point, false);
+  const VArraySpan<bool> hidden = *attributes.lookup_or_default(
+      ".hide_vert", bke::AttrDomain::Point, false);
+  Array<float> weights(mesh->verts_num);
+  for (const int i : weights.index_range()) {
+    weights[i] = selected[i] && !hidden[i] ? 1.0f : 0.0f;
+  }
+
+  geometry::volume_smooth(mesh->edges(),
+                          mesh->corner_verts(),
+                          mesh->faces(),
+                          mesh->corner_edges(),
+                          weights,
+                          params,
+                          mesh->vert_positions_for_write());
+  BM_mesh_vert_coords_apply(&bm, mesh->vert_positions());
+  BKE_id_free(nullptr, mesh);
+}
+
+static wmOperatorStatus edbm_volume_smooth_exec(bContext *C, wmOperator *op)
+{
+  geometry::VolumeSmoothParams params;
+  params.strength = RNA_float_get(op->ptr, "strength");
+  params.iterations = RNA_int_get(op->ptr, "iterations");
+  params.preserve_volume = RNA_float_get(op->ptr, "preserve_volume");
+  params.pin_boundary = RNA_boolean_get(op->ptr, "pin_boundary");
+  params.use_axis[0] = RNA_boolean_get(op->ptr, "use_x");
+  params.use_axis[1] = RNA_boolean_get(op->ptr, "use_y");
+  params.use_axis[2] = RNA_boolean_get(op->ptr, "use_z");
+
+  const Main *bmain = CTX_data_main(C);
+  const Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  const Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
+      *bmain, scene, view_layer, CTX_wm_view3d(C));
+  bool has_selection = false;
+  bool finished = false;
+  for (Object *obedit : objects) {
+    Mesh *mesh = id_cast<Mesh *>(obedit->data);
+    BMesh *bm = BKE_editmesh_bmesh_get_for_write(mesh);
+    if (!bm->totvertsel) {
+      continue;
+    }
+    has_selection = true;
+    if (ed::object::shape_key_report_if_locked(obedit, op->reports)) {
+      continue;
+    }
+
+    edbm_volume_smooth(*bm, params);
+    EDBMUpdate_Params update{};
+    update.calc_looptris = true;
+    update.calc_normals = true;
+    update.is_destructive = false;
+    EDBM_update(mesh, &update);
+    finished = true;
+  }
+
+  if (!has_selection) {
+    BKE_report(op->reports, RPT_WARNING, "No selected vertex");
+  }
+  return finished ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+}
+
+void MESH_OT_volume_smooth(wmOperatorType *ot)
+{
+  ot->name = "Volume Smooth";
+  ot->description = "Smooth selected vertices while reducing volume loss";
+  ot->idname = "MESH_OT_volume_smooth";
+  ot->exec = edbm_volume_smooth_exec;
+  ot->poll = ED_operator_editmesh;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  const geometry::VolumeSmoothParams defaults;
+  RNA_def_float_factor(ot->srna,
+                       "strength",
+                       defaults.strength,
+                       0.0f,
+                       1.0f,
+                       "Strength",
+                       "Amount of smoothing per iteration",
+                       0.0f,
+                       1.0f);
+  RNA_def_int(ot->srna,
+              "iterations",
+              defaults.iterations,
+              1,
+              1000,
+              "Iterations",
+              "Number of smoothing steps",
+              1,
+              100);
+  RNA_def_float_factor(ot->srna,
+                       "preserve_volume",
+                       defaults.preserve_volume,
+                       0.0f,
+                       1.0f,
+                       "Preserve Volume",
+                       "Amount of compensation for shrinkage",
+                       0.0f,
+                       1.0f);
+  RNA_def_boolean(ot->srna,
+                  "pin_boundary",
+                  defaults.pin_boundary,
+                  "Pin Boundary",
+                  "Keep vertices on open mesh boundaries fixed");
+  RNA_def_boolean(ot->srna, "use_x", defaults.use_axis[0], "X-Axis", "Smooth along the X axis");
+  RNA_def_boolean(ot->srna, "use_y", defaults.use_axis[1], "Y-Axis", "Smooth along the Y axis");
+  RNA_def_boolean(ot->srna, "use_z", defaults.use_axis[2], "Z-Axis", "Smooth along the Z axis");
 }
 
 /** \} */

@@ -102,6 +102,7 @@ set(SRC
   intern/MOD_uvproject.cc
   intern/MOD_uvwarp.cc
   intern/MOD_volume_displace.cc
+  intern/MOD_volume_smooth.cc
   intern/MOD_volume_to_mesh.cc
   intern/MOD_warp.cc
   intern/MOD_wave.cc

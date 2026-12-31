@@ -61,6 +61,7 @@ set(SRC
   intern/uv_parametrizer.cc
   intern/uv_texel_pack.cc
   intern/volume_grid_resample.cc
+  intern/volume_smooth.cc
 
   xpbd/intern/xpbd_constraint_coloring.cc
 
@@ -110,6 +111,7 @@ set(SRC
   GEO_uv_parametrizer.hh
   GEO_uv_texel_pack.hh
   GEO_volume_grid_resample.hh
+  GEO_volume_smooth.hh
 
   xpbd/GEO_xpbd_constraint_align_rotations.hh
   xpbd/GEO_xpbd_constraint_collision_edge.hh

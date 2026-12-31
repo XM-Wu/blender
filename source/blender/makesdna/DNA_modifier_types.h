@@ -125,6 +125,7 @@ enum ModifierType : int {
   eModifierType_GreasePencilBuild = 84,
   eModifierType_GreasePencilSimplify = 85,
   eModifierType_GreasePencilTexture = 86,
+  eModifierType_VolumeSmooth = 87,
   NUM_MODIFIER_TYPES,
 };
 
@@ -771,6 +772,26 @@ struct SmoothModifierData {
   char defgrp_name[/*MAX_VGROUP_NAME*/ 64] = "";
   SmoothModifierFlag flag = MOD_SMOOTH_X | MOD_SMOOTH_Y | MOD_SMOOTH_Z;
   short repeat = 1;
+};
+
+/** #VolumeSmoothModifierData.flag */
+enum VolumeSmoothModifierFlag : int {
+  MOD_VOLUME_SMOOTH_X = (1 << 0),
+  MOD_VOLUME_SMOOTH_Y = (1 << 1),
+  MOD_VOLUME_SMOOTH_Z = (1 << 2),
+  MOD_VOLUME_SMOOTH_PIN_BOUNDARY = (1 << 3),
+  MOD_VOLUME_SMOOTH_INVERT_VGROUP = (1 << 4),
+};
+ENUM_OPERATORS(VolumeSmoothModifierFlag);
+
+struct VolumeSmoothModifierData {
+  ModifierData modifier;
+  float strength = 0.8f;
+  float preserve_volume = 1.0f;
+  int iterations = 4;
+  VolumeSmoothModifierFlag flag = MOD_VOLUME_SMOOTH_X | MOD_VOLUME_SMOOTH_Y | MOD_VOLUME_SMOOTH_Z |
+                                  MOD_VOLUME_SMOOTH_PIN_BOUNDARY;
+  char defgrp_name[/*MAX_VGROUP_NAME*/ 64] = "";
 };
 
 /** #CastModifierData.flag */

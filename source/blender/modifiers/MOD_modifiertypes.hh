@@ -31,6 +31,7 @@ extern ModifierTypeInfo modifierType_EdgeSplit;
 extern ModifierTypeInfo modifierType_Displace;
 extern ModifierTypeInfo modifierType_UVProject;
 extern ModifierTypeInfo modifierType_Smooth;
+extern ModifierTypeInfo modifierType_VolumeSmooth;
 extern ModifierTypeInfo modifierType_Cast;
 extern ModifierTypeInfo modifierType_MeshDeform;
 extern ModifierTypeInfo modifierType_ParticleSystem;

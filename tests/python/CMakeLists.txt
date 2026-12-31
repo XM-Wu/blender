@@ -367,6 +367,7 @@ add_blender_test(
 )
 
 foreach(test_name IN ITEMS
+  mesh_volume_smooth
   quick_lattice
   retopology
   retopology_brush_pins

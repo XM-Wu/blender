@@ -223,6 +223,7 @@ class OBJECT_MT_modifier_add_deform(ModifierAddMenu, Menu):
         if ob_type in {'MESH', 'CURVE', 'FONT', 'SURFACE'}:
             self.operator_modifier_add(layout, 'SMOOTH')
         if ob_type == 'MESH':
+            self.operator_modifier_add(layout, 'VOLUME_SMOOTH')
             self.operator_modifier_add(layout, 'CORRECTIVE_SMOOTH')
             self.operator_modifier_add(layout, 'LAPLACIANSMOOTH')
             self.operator_modifier_add(layout, 'SURFACE_DEFORM')
